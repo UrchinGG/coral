@@ -54,15 +54,44 @@ pub struct CoralFacts {
     pub starfish: bool,
 }
 
-pub async fn hypixel(data: &Data, uuid: &str, read: HypixelRead) -> Option<Value> {
+/// The member's Hypixel profile, or `None` when the account has never joined Hypixel.
+/// `Unavailable` when a refresh failed and nothing is stored: unknown is not "never joined".
+pub async fn hypixel(
+    data: &Data,
+    uuid: &str,
+    read: HypixelRead,
+) -> Result<Option<Value>, Unavailable> {
     let cache = CacheRepository::new(data.db.pool());
-    if matches!(read, HypixelRead::Fresh) && is_stale(&cache, uuid).await {
-        match data.api.get_player_stats(uuid).await {
-            Ok(response) => return response.hypixel,
-            Err(e) => tracing::debug!("Hypixel refresh failed for {uuid}, using cache: {e}"),
-        }
+    let fresh = matches!(read, HypixelRead::Fresh);
+    if fresh && is_stale(&cache, uuid).await {
+        return match refresh(data, uuid).await {
+            Ok(profile) => Ok(profile),
+            Err(Unavailable) => stored(&cache, uuid).await?.map(Some).ok_or(Unavailable),
+        };
     }
-    cache.get_latest_snapshot(uuid).await.ok().flatten()
+    match stored(&cache, uuid).await? {
+        // A recent row can be a username saved on its own, with no profile: ask Hypixel.
+        None if fresh => refresh(data, uuid).await,
+        stored => Ok(stored),
+    }
+}
+
+async fn refresh(data: &Data, uuid: &str) -> Result<Option<Value>, Unavailable> {
+    data.api
+        .get_player_stats(uuid)
+        .await
+        .map(|response| response.hypixel)
+        .map_err(|e| {
+            tracing::debug!("Hypixel refresh failed for {uuid}: {e}");
+            Unavailable
+        })
+}
+
+async fn stored(cache: &CacheRepository<'_>, uuid: &str) -> Result<Option<Value>, Unavailable> {
+    cache.get_latest_snapshot(uuid).await.map_err(|e| {
+        tracing::warn!("read the Hypixel snapshot of {uuid}: {e}");
+        Unavailable
+    })
 }
 
 pub async fn coral(data: &Data, discord_id: u64, uuid: &str) -> CoralFacts {
@@ -202,6 +231,12 @@ fn blacklist(tags: &[String]) -> Value {
     bl
 }
 
+/// The Hypixel namespace for a member whose account has never joined Hypixel: an empty
+/// profile, so they still get the link role and are judged like a brand new player.
+pub fn no_hypixel_profile() -> Value {
+    Value::Object(Default::default())
+}
+
 async fn is_stale(cache: &CacheRepository<'_>, uuid: &str) -> bool {
     match cache
         .get_latest_non_migration_timestamp(uuid)
@@ -211,5 +246,41 @@ async fn is_stale(cache: &CacheRepository<'_>, uuid: &str) -> bool {
     {
         Some(ts) => (Utc::now() - ts).num_seconds() > HYPIXEL_MAX_AGE.as_secs() as i64,
         None => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serenity::all::RoleId;
+
+    use super::*;
+    use crate::engine::{self, Current, Rule, Settings};
+
+    #[test]
+    fn a_member_who_never_joined_hypixel_is_still_linked() {
+        let (linked, unlinked, prestige) = (RoleId::new(1), RoleId::new(2), RoleId::new(3));
+        let settings = Settings {
+            nickname_template: None,
+            link_role: Some(linked),
+            unlinked_role: Some(unlinked),
+            rules: vec![Rule {
+                role: prestige,
+                condition: "hypixel.achievements.bedwars_level >= 100".into(),
+            }],
+        };
+        let facts = CoralFacts {
+            access: 0,
+            trusted: false,
+            tags: Vec::new(),
+            nickname_paused: false,
+            starfish: false,
+        };
+        let context = context(&no_hypixel_profile(), Some("kivi"), &facts);
+        let current = Current {
+            roles: &[unlinked, prestige],
+            nick: None,
+        };
+        let changes = engine::linked_changes(&settings, &context, &current, false, false);
+        assert_eq!(changes.roles, Some(vec![linked]));
     }
 }

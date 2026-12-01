@@ -790,9 +790,10 @@ async fn preview_context(data: &Data, discord_id: i64) -> Result<Option<Value>, 
     else {
         return Ok(None);
     };
-    let Some(hypixel) = sources::hypixel(data, &uuid, HypixelRead::Stored).await else {
+    let Ok(hypixel) = sources::hypixel(data, &uuid, HypixelRead::Stored).await else {
         return Ok(None);
     };
+    let hypixel = hypixel.unwrap_or_else(sources::no_hypixel_profile);
     let name = DiscordUsernameCacheRepository::new(data.db.pool())
         .get(discord_id)
         .await?

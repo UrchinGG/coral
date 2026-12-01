@@ -114,12 +114,19 @@ pub async fn handle_member_update(ctx: &Context, data: &Data, member: &Member) {
     let Some(uuid) = linked_uuid(data, member.user.id).await else {
         return;
     };
-    let Some(hypixel) = sources::hypixel(data, &uuid, HypixelRead::Fresh).await else {
+    let Ok(hypixel) = sources::hypixel(data, &uuid, HypixelRead::Fresh).await else {
         return;
     };
 
     if let Err(e) = sync_member(
-        ctx, data, guild_id, member, &uuid, &settings, &hypixel, true,
+        ctx,
+        data,
+        guild_id,
+        member,
+        &uuid,
+        &settings,
+        hypixel.as_ref(),
+        true,
     )
     .await
     {
@@ -202,7 +209,7 @@ async fn sync_in(
     let preserve_custom = matches!(trigger, Trigger::Activity);
     match linked_uuid(data, user_id).await {
         Some(uuid) => {
-            let Some(hypixel) = sources::hypixel(data, &uuid, HypixelRead::Fresh).await else {
+            let Ok(hypixel) = sources::hypixel(data, &uuid, HypixelRead::Fresh).await else {
                 return Ok(());
             };
             sync_member(
@@ -212,7 +219,7 @@ async fn sync_in(
                 &member,
                 &uuid,
                 &server,
-                &hypixel,
+                hypixel.as_ref(),
                 preserve_custom,
             )
             .await?;
@@ -325,17 +332,15 @@ async fn plan_resync(
     uuids: &StdHashMap<i64, String>,
     member: &Member,
 ) -> Option<Changes> {
-    let uuid = uuids.get(&(member.user.id.get() as i64));
-    let hypixel = match uuid {
-        Some(uuid) => sources::hypixel(data, uuid, HypixelRead::Stored).await,
-        None => None,
+    let Some(uuid) = uuids.get(&(member.user.id.get() as i64)) else {
+        return Some(plan_unlinked(member, server));
     };
-    match (uuid, hypixel) {
-        (Some(uuid), Some(hypixel)) => plan_linked(data, member, uuid, server, &hypixel, false)
-            .await
-            .ok(),
-        _ => Some(plan_unlinked(member, server)),
-    }
+    let hypixel = sources::hypixel(data, uuid, HypixelRead::Stored)
+        .await
+        .ok()?;
+    plan_linked(data, member, uuid, server, hypixel.as_ref(), false)
+        .await
+        .ok()
 }
 
 fn sample(member: &Member, changes: Changes) -> ShadowSample {
@@ -444,19 +449,24 @@ async fn sync_member_batch(
         tasks.spawn(async move {
             let _permit = permit;
 
-            let hypixel = match &uuid {
-                Some(uuid) => sources::hypixel(&data, uuid, HypixelRead::Stored).await,
-                None => None,
-            };
-
-            let result = match (uuid, hypixel) {
-                (Some(uuid), Some(hypixel)) => {
-                    sync_member(
-                        &ctx, &data, guild_id, &member, &uuid, &settings, &hypixel, false,
-                    )
-                    .await
-                }
-                _ => sync_unlinked_member(&ctx, &data, guild_id, &member, &settings).await,
+            let result = match uuid {
+                Some(uuid) => match sources::hypixel(&data, &uuid, HypixelRead::Stored).await {
+                    Ok(hypixel) => {
+                        sync_member(
+                            &ctx,
+                            &data,
+                            guild_id,
+                            &member,
+                            &uuid,
+                            &settings,
+                            hypixel.as_ref(),
+                            false,
+                        )
+                        .await
+                    }
+                    Err(Unavailable) => Ok(false),
+                },
+                None => sync_unlinked_member(&ctx, &data, guild_id, &member, &settings).await,
             };
 
             match result {
@@ -490,7 +500,7 @@ pub(crate) async fn sync_member(
     member: &Member,
     uuid: &str,
     server: &ServerSync,
-    hypixel: &Value,
+    hypixel: Option<&Value>,
     preserve_custom: bool,
 ) -> Result<bool> {
     match plan_linked(data, member, uuid, server, hypixel, preserve_custom).await {
@@ -506,13 +516,15 @@ pub(crate) async fn sync_member(
 }
 
 /// What a linked member should change, or `Unavailable` when a source the server uses
-/// has never answered for them.
+/// has never answered for them. `hypixel` is `None` for an account that has never joined
+/// Hypixel: the member is still linked, but the nickname is left alone, since templates
+/// are built from Hypixel fields.
 async fn plan_linked(
     data: &Data,
     member: &Member,
     uuid: &str,
     server: &ServerSync,
-    hypixel: &Value,
+    hypixel: Option<&Value>,
     preserve_custom: bool,
 ) -> Result<Changes, Unavailable> {
     let coral = sources::coral(data, member.user.id.get(), uuid).await;
@@ -521,7 +533,8 @@ async fn plan_linked(
         .global_name
         .as_deref()
         .unwrap_or(&member.user.name);
-    let mut context = sources::context(hypixel, Some(discord_name), &coral);
+    let no_profile = sources::no_hypixel_profile();
+    let mut context = sources::context(hypixel.unwrap_or(&no_profile), Some(discord_name), &coral);
     for source in &server.sources {
         if let Some(value) = sources::external(data, source, member.user.id.get()).await? {
             sources::add_external(&mut context, &source.name, value);
@@ -532,7 +545,7 @@ async fn plan_linked(
         roles: &roles,
         nick: member.nick.as_deref(),
     };
-    let nickname_frozen = coral.nickname_paused || holds_bypass_role(member);
+    let nickname_frozen = coral.nickname_paused || holds_bypass_role(member) || hypixel.is_none();
     Ok(engine::linked_changes(
         &server.settings,
         &context,

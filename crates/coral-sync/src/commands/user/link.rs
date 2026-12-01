@@ -122,10 +122,6 @@ pub async fn handle_guild_join(ctx: &Context, new_member: &Member, data: &Data) 
         Err(_) => return Ok(()),
     };
 
-    let Some(hypixel_data) = stats.hypixel else {
-        return Ok(());
-    };
-
     let Ok(Some(settings)) = crate::service::load_settings(data, new_member.guild_id).await else {
         return Ok(());
     };
@@ -137,7 +133,7 @@ pub async fn handle_guild_join(ctx: &Context, new_member: &Member, data: &Data) 
         new_member,
         &uuid,
         &settings,
-        &hypixel_data,
+        stats.hypixel.as_ref(),
         true,
     )
     .await
