@@ -188,16 +188,14 @@ fn resolve_username(hint: Option<String>, player_data: &Option<Value>, uuid: &st
 #[utoipa::path(
     get,
     path = "/v3/player/tags",
-    description = "Returns the blacklist tags currently active on a player, plus their formatted Hypixel display name. Tags with `hide_username` set omit both `added_by` and `added_by_username`, unless the caller passes `reveal_hidden=true` with a key or session belonging to a member with the Helper rank or higher.",
+    description = "Returns the blacklist tags currently active on a player, plus their formatted Hypixel display name. Tags with `hide_username` set omit both `added_by` and `added_by_username`, unless the caller passes `reveal_hidden=true` with a key or session belonging to a member with the Helper rank or higher. Other callers get the hidden view whatever they pass.",
     params(
         ("player" = String, Query, description = "Player identifier: username, dashed UUID, or undashed UUID"),
-        ("reveal_hidden" = Option<bool>, Query, description = "Include the author of tags with a hidden username. Requires the Helper rank."),
+        ("reveal_hidden" = Option<bool>, Query, description = "Include the author of tags with a hidden username. Ignored without the Helper rank."),
     ),
     responses(
         (status = 200, description = "Player tags retrieved", body = PlayerTagsResponse),
         (status = 400, description = "Invalid identifier", body = ErrorResponse),
-        (status = 401, description = "`reveal_hidden` requested without credentials", body = ErrorResponse),
-        (status = 403, description = "`reveal_hidden` requested without the Helper rank", body = ErrorResponse),
         (status = 404, description = "Player not found", body = ErrorResponse),
         (status = 429, description = "Rate limited", body = ErrorResponse),
         (status = 502, description = "External API error", body = ErrorResponse),
@@ -209,24 +207,10 @@ pub async fn player_tags(
     member: Option<Extension<AuthenticatedMember>>,
     Query(query): Query<PlayerTagsQuery>,
 ) -> Result<Json<PlayerTagsResponse>, ApiError> {
-    if query.reveal_hidden {
-        match member {
-            None => {
-                return Err(ApiError::Unauthorized(
-                    "reveal_hidden requires authentication".into(),
-                ));
-            }
-            Some(Extension(AuthenticatedMember(ref m)))
-                if database::AccessRank::from_level(m.access_level)
-                    < database::AccessRank::Helper =>
-            {
-                return Err(ApiError::Forbidden(
-                    "reveal_hidden requires the Helper rank".into(),
-                ));
-            }
-            Some(_) => {}
-        }
-    }
+    let reveal_hidden = query.reveal_hidden
+        && member.is_some_and(|Extension(AuthenticatedMember(m))| {
+            database::AccessRank::from_level(m.access_level) >= database::AccessRank::Helper
+        });
 
     let identifier = query.identifier()?;
     let (uuid, _) = resolve_identifier(&state, identifier).await?;
@@ -237,7 +221,7 @@ pub async fn player_tags(
         &tags,
         &state.discord,
         &mut HashMap::new(),
-        query.reveal_hidden,
+        reveal_hidden,
     )
     .await;
     let displayname = stored_display_name(&state, &uuid).await;
