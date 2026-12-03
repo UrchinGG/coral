@@ -217,13 +217,7 @@ pub async fn player_tags(
     let tags = BlacklistRepository::new(state.db.pool())
         .get_active_tags(&uuid)
         .await?;
-    let tags = tag_responses(
-        &tags,
-        &state.discord,
-        &mut HashMap::new(),
-        reveal_hidden,
-    )
-    .await;
+    let tags = tag_responses(&tags, &state.discord, &mut HashMap::new(), reveal_hidden).await;
     let displayname = stored_display_name(&state, &uuid).await;
     Ok(Json(PlayerTagsResponse {
         uuid,

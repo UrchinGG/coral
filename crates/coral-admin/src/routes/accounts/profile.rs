@@ -286,6 +286,10 @@ fn assemble(
         .filter(|strike| strike.status == "active")
         .count();
     let counts = sections.counts;
+    let developer_requests = sections
+        .developer
+        .as_ref()
+        .map_or(0, |developer| developer.request_count);
     let keys = KeySummary {
         personal: row.as_ref().and_then(|row| row.member.api_key.clone()),
         personal_id: counts.personal_id,
@@ -306,7 +310,7 @@ fn assemble(
             join_date: row.member.join_date,
             created_at: row.created_at,
             last_request_at: sections.last_request_at,
-            request_count: row.member.request_count,
+            request_count: row.member.request_count + developer_requests,
             config: exact_integers(row.member.config),
             is_owner: state.auth.owner_ids.contains(&discord_id),
             row: exact_integers(row.raw),
