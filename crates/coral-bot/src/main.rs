@@ -76,6 +76,7 @@ async fn init_data() -> Result<Data> {
         skin_provider,
         owner_ids: parse_owner_ids(),
         home_guild_id: parse_guild_id("HOME_GUILD_ID"),
+        guild_member_counts: Arc::new(Mutex::new(HashMap::new())),
         blacklist_channel_id,
         mod_channel_id,
         review_forum_id,

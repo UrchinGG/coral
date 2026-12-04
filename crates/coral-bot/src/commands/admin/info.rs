@@ -101,7 +101,7 @@ async fn build_statistics(ctx: &Context, data: &Data) -> Vec<CreateComponent<'st
         tag_lines.join("\n")
     };
 
-    let (servers, users, user_installs, icon) = bot_stats(ctx).await;
+    let (servers, users, user_installs, icon) = bot_stats(ctx, data).await;
 
     let header = format!(
         "## Info\n**Online**, started <t:{}:R>\n**{}** server installs ({} users)\n**{}** user installs",
@@ -155,32 +155,21 @@ async fn build_statistics(ctx: &Context, data: &Data) -> Vec<CreateComponent<'st
     vec![CreateComponent::Container(CreateContainer::new(parts))]
 }
 
-async fn bot_stats(ctx: &Context) -> (u64, u64, u64, Option<String>) {
-    let (app, guilds) = tokio::join!(
-        ctx.http.get_current_application_info(),
-        ctx.http.get_guilds(None, None),
-    );
-    let guilds = guilds.unwrap_or_default();
-    let (servers, user_installs, icon) = match &app {
+async fn bot_stats(ctx: &Context, data: &Data) -> (u64, u64, u64, Option<String>) {
+    let (known, users) = {
+        let counts = data.guild_member_counts.lock().unwrap();
+        (counts.len() as u64, counts.values().sum())
+    };
+    let (servers, user_installs, icon) = match ctx.http.get_current_application_info().await {
         Ok(a) => (
-            a.approximate_guild_count
-                .map(u64::from)
-                .unwrap_or(guilds.len() as u64),
+            a.approximate_guild_count.map(u64::from).unwrap_or(known),
             a.approximate_user_install_count.map(u64::from).unwrap_or(0),
             a.icon
                 .as_ref()
                 .map(|hash| format!("https://cdn.discordapp.com/app-icons/{}/{hash}.png", a.id)),
         ),
-        Err(_) => (guilds.len() as u64, 0, None),
+        Err(_) => (known, 0, None),
     };
-    let counts =
-        futures_util::future::join_all(guilds.iter().map(|g| ctx.http.get_guild_with_counts(g.id)))
-            .await;
-    let users = counts
-        .into_iter()
-        .filter_map(|r| r.ok().and_then(|g| g.approximate_member_count))
-        .map(|n| n.get())
-        .sum();
     (servers, users, user_installs, icon)
 }
 

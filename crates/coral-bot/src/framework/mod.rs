@@ -52,6 +52,7 @@ pub struct Data {
     pub session_images: Arc<Mutex<HashMap<String, SessionCacheEntry<Bedwars>>>>,
     pub session_duels_images: Arc<Mutex<HashMap<String, SessionCacheEntry<Duels>>>>,
     pub home_guild_id: Option<GuildId>,
+    pub guild_member_counts: Arc<Mutex<HashMap<GuildId, u64>>>,
     pub pending_overwrites: Arc<Mutex<HashMap<String, PendingOverwrite>>>,
     pub guide_thread_id: Arc<RwLock<Option<u64>>>,
     pub sync_cooldowns: Arc<Mutex<HashMap<UserId, Instant>>>,
@@ -801,6 +802,20 @@ impl EventHandler for Handler {
                 // Ready fires again after every session invalidation; the tasks must not stack.
                 self.background_started
                     .call_once(|| self.start_background_tasks(ctx));
+            }
+            FullEvent::GuildCreate { guild, .. } => {
+                self.data
+                    .guild_member_counts
+                    .lock()
+                    .unwrap()
+                    .insert(guild.id, guild.member_count);
+            }
+            FullEvent::GuildDelete { incomplete, .. } if !incomplete.unavailable => {
+                self.data
+                    .guild_member_counts
+                    .lock()
+                    .unwrap()
+                    .remove(&incomplete.id);
             }
             FullEvent::ThreadCreate { thread, .. } => {
                 commands::blacklist::evidence_post::index::on_thread_create(
