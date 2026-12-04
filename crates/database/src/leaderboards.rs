@@ -1,6 +1,8 @@
 use chrono::{DateTime, Utc};
 use sqlx::{FromRow, PgPool};
 
+use crate::blacklist::COUNTS_AS_NEW_TAG;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Leaderboard {
     Taggers,
@@ -43,27 +45,25 @@ impl Leaderboard {
         self != Self::Requesters
     }
 
-    fn ranking_sql(self) -> &'static str {
+    fn ranking_sql(self) -> String {
         match self {
-            Self::Taggers => {
-                "SELECT author, COUNT(*) FROM player_events
-                 WHERE kind = 'tag_set' AND author IS NOT NULL AND author <> 0 AND ts >= $1
-                 GROUP BY author"
-            }
-            Self::Requesters => {
-                "SELECT discord_id, request_count::bigint FROM members
+            Self::Taggers => format!(
+                "SELECT e.author, COUNT(*) FROM player_events e
+                 WHERE e.kind = 'tag_set' AND e.author IS NOT NULL AND e.author <> 0
+                   AND e.ts >= $1 AND {COUNTS_AS_NEW_TAG}
+                 GROUP BY e.author"
+            ),
+            Self::Requesters => "SELECT discord_id, request_count::bigint FROM members
                  WHERE request_count > 0 AND $1::timestamptz IS NOT NULL"
-            }
-            Self::Voters => {
-                "SELECT voter_id, COUNT(DISTINCT review_id) FROM review_vote
+                .into(),
+            Self::Voters => "SELECT voter_id, COUNT(DISTINCT review_id) FROM review_vote
                  WHERE disposition <> 'voided' AND cast_at >= $1
                  GROUP BY voter_id"
-            }
-            Self::AcceptedReviews => {
-                "SELECT submitter_id, COUNT(*) FROM review
+                .into(),
+            Self::AcceptedReviews => "SELECT submitter_id, COUNT(*) FROM review
                  WHERE status = 'accepted' AND COALESCE(resolved_at, created_at) >= $1
                  GROUP BY submitter_id"
-            }
+                .into(),
         }
     }
 }

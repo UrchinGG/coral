@@ -40,7 +40,7 @@ pub enum OverwriteOutcome {
 
 const COLS: &str = "id, uuid, kind, tag_type, reason, hide_username, expires_at, reviewed_by, author, displaced_author, ts";
 
-const COUNTS_AS_NEW_TAG: &str = "(e.displaced_author IS NOT NULL OR NOT EXISTS (
+pub(crate) const COUNTS_AS_NEW_TAG: &str = "(e.displaced_author IS NOT NULL OR NOT EXISTS (
     SELECT 1 FROM player_events c
     WHERE c.uuid = e.uuid AND c.kind = 'tag_clear' AND c.ts = e.ts AND c.id < e.id))";
 
