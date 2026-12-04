@@ -55,7 +55,8 @@ const COUNTS_AS_NEW_TAG: &str = "(e.displaced_author IS NOT NULL OR NOT EXISTS (
 pub(crate) fn tag_ends_sql(authors: &str, since: &str) -> String {
     format!(
         "WITH RECURSIVE sets AS (
-             SELECT e.id, e.author, e.ts, e.expires_at, NOT {COUNTS_AS_NEW_TAG} AS reset,
+             SELECT e.id, e.author, e.tag_type, e.ts, e.expires_at,
+                    NOT {COUNTS_AS_NEW_TAG} AS reset,
                     later.kind AS later_kind, later.ts AS later_ts,
                     (SELECT y.id FROM player_events y
                      WHERE later.kind = 'tag_clear' AND y.uuid = e.uuid AND y.kind = 'tag_set'
@@ -81,7 +82,7 @@ pub(crate) fn tag_ends_sql(authors: &str, since: &str) -> String {
              WHERE s.next_id IS NOT NULL
          ),
          ends AS (
-             SELECT s.author, CASE
+             SELECT s.author, s.tag_type, CASE
                  WHEN s.expires_at <= COALESCE(s.later_ts, NOW()) THEN 'expired'
                  WHEN s.later_kind IS NULL THEN 'active'
                  WHEN s.later_kind = 'tag_set' OR s.paired THEN 'replaced'

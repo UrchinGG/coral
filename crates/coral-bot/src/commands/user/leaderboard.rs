@@ -11,16 +11,62 @@ use crate::{
     utils::{format_number, separator, text},
 };
 
-pub const BOARD_SELECT: &str = "lb_board:";
-pub const PERIOD_SELECT: &str = "lb_period:";
+pub const SELECT_PREFIX: &str = "lb:";
 
 const LIMIT: i64 = 10;
 const CACHE_TTL: Duration = Duration::from_secs(300);
 const PERIODS: [Option<Period>; 3] = [None, Some(Period::Monthly), Some(Period::Weekly)];
 
 type Page = Vec<CreateComponent<'static>>;
-pub type LeaderboardCache =
-    std::collections::HashMap<(Leaderboard, Option<Period>), (Page, Instant)>;
+pub type LeaderboardCache = std::collections::HashMap<View, (Page, Instant)>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct View {
+    board: Leaderboard,
+    period: Option<Period>,
+    tag: Option<&'static str>,
+}
+
+impl View {
+    fn new(board: Leaderboard, period: Option<Period>, tag: Option<&str>) -> Self {
+        Self {
+            board,
+            period: period.filter(|_| board.supports_periods()),
+            tag: tag
+                .and_then(blacklist::lookup)
+                .map(|tag| tag.name)
+                .filter(|_| board.supports_tag_filter()),
+        }
+    }
+
+    fn custom_id(self, slot: &str) -> String {
+        format!(
+            "{SELECT_PREFIX}{slot}:{}:{}:{}",
+            self.board.key(),
+            period_key(self.period),
+            self.tag.unwrap_or(ALL)
+        )
+    }
+
+    fn from_select(custom_id: &str, selected: &str) -> Option<Self> {
+        let mut parts = custom_id.strip_prefix(SELECT_PREFIX)?.split(':');
+        let (slot, board, period, tag) =
+            (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+        let (board, period, tag) = match slot {
+            "board" => (selected, period, tag),
+            "period" => (board, selected, tag),
+            "tag" => (board, period, selected),
+            _ => return None,
+        };
+        Some(Self::new(
+            Leaderboard::from_key(board).unwrap_or(Leaderboard::Taggers),
+            Period::from_str(period),
+            Some(tag),
+        ))
+    }
+}
+
+const ALL: &str = "all";
 
 pub fn register() -> CreateCommand<'static> {
     let category = Leaderboard::ALL.into_iter().fold(
@@ -46,8 +92,9 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, data: &Data) -> Re
         .and_then(|option| option.value.as_str())
         .and_then(Leaderboard::from_key)
         .unwrap_or(Leaderboard::Taggers);
+    let view = View::new(board, None, None);
     command
-        .edit_response(&ctx.http, page_response(page(data, board, None).await))
+        .edit_response(&ctx.http, page_response(page(data, view).await))
         .await?;
     Ok(())
 }
@@ -64,56 +111,54 @@ pub async fn handle_select(
         return Ok(());
     };
     let selected = values.first().map(String::as_str).unwrap_or_default();
-    let id = component.data.custom_id.as_str();
-
-    let (board, period) = if let Some(period) = id.strip_prefix(BOARD_SELECT) {
-        (Leaderboard::from_key(selected), Period::from_str(period))
-    } else if let Some(board) = id.strip_prefix(PERIOD_SELECT) {
-        (Leaderboard::from_key(board), Period::from_str(selected))
-    } else {
+    let Some(view) = View::from_select(&component.data.custom_id, selected) else {
         return Ok(());
     };
-    let board = board.unwrap_or(Leaderboard::Taggers);
-    let period = period.filter(|_| board.supports_periods());
-
     component
-        .edit_response(&ctx.http, page_response(page(data, board, period).await))
+        .edit_response(&ctx.http, page_response(page(data, view).await))
         .await?;
     Ok(())
 }
 
-async fn page(data: &Data, board: Leaderboard, period: Option<Period>) -> Page {
-    let key = (board, period);
-    if let Some((page, at)) = data.leaderboard_cache.lock().unwrap().get(&key)
+async fn page(data: &Data, view: View) -> Page {
+    if let Some((page, at)) = data.leaderboard_cache.lock().unwrap().get(&view)
         && at.elapsed() < CACHE_TTL
     {
         return page.clone();
     }
-    let page = build(data, board, period).await;
+    let page = build(data, view).await;
     data.leaderboard_cache
         .lock()
         .unwrap()
-        .insert(key, (page.clone(), Instant::now()));
+        .insert(view, (page.clone(), Instant::now()));
     page
 }
 
-async fn build(data: &Data, board: Leaderboard, period: Option<Period>) -> Page {
+async fn build(data: &Data, view: View) -> Page {
+    let View { board, period, tag } = view;
     let since = period.map(|p| p.last_reset(Utc::now()));
     let rows = LeaderboardRepository::new(data.db.pool())
-        .top(board, since, LIMIT)
+        .top(board, since, tag, LIMIT)
         .await
         .unwrap_or_else(|e| {
             tracing::warn!("leaderboard {} query failed: {e}", board.key());
             Vec::new()
         });
 
-    let mut subtitle = match (period, since) {
+    let window = match (period, since) {
         (Some(p), Some(since)) => format!("{} · since <t:{}:D>", p.label(), since.timestamp()),
         _ => "All-time".into(),
     };
-    if let Some(note) = board.note() {
-        subtitle = format!("{note} · {subtitle}");
-    }
+    let subtitle = [
+        board.note().map(String::from),
+        tag.and_then(blacklist::lookup)
+            .map(|tag| tag.display_name.to_string()),
+        Some(window),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ");
     let mut parts = vec![
         text(format!(
             "## {}\n-# {subtitle} · updated <t:{}:R>",
@@ -123,10 +168,13 @@ async fn build(data: &Data, board: Leaderboard, period: Option<Period>) -> Page 
         separator(),
         text(format_rows(&rows)),
         separator(),
-        board_select(board, period),
+        board_select(view),
     ];
     if board.supports_periods() {
-        parts.push(period_select(board, period));
+        parts.push(period_select(view));
+    }
+    if board.supports_tag_filter() {
+        parts.push(tag_select(view));
     }
     vec![CreateComponent::Container(CreateContainer::new(parts))]
 }
@@ -155,31 +203,43 @@ fn format_rows(rows: &[LeaderboardRow]) -> String {
 }
 
 fn period_key(period: Option<Period>) -> &'static str {
-    period.map(|p| p.key()).unwrap_or("all")
+    period.map(|p| p.key()).unwrap_or(ALL)
 }
 
-fn board_select(active: Leaderboard, period: Option<Period>) -> CreateContainerComponent<'static> {
+fn board_select(view: View) -> CreateContainerComponent<'static> {
     let options = Leaderboard::ALL
         .into_iter()
         .map(|board| {
             CreateSelectMenuOption::new(board.label(), board.key())
-                .default_selection(board == active)
+                .default_selection(board == view.board)
         })
         .collect::<Vec<_>>();
-    select(format!("{BOARD_SELECT}{}", period_key(period)), options)
+    select(view.custom_id("board"), options)
 }
 
-fn period_select(board: Leaderboard, active: Option<Period>) -> CreateContainerComponent<'static> {
+fn period_select(view: View) -> CreateContainerComponent<'static> {
     let now = Utc::now();
     let options = PERIODS
         .into_iter()
         .map(|period| {
             let label = period.map_or("All-time".into(), |p| p.dropdown_label(now));
             CreateSelectMenuOption::new(label, period_key(period))
-                .default_selection(period == active)
+                .default_selection(period == view.period)
         })
         .collect::<Vec<_>>();
-    select(format!("{PERIOD_SELECT}{}", board.key()), options)
+    select(view.custom_id("period"), options)
+}
+
+fn tag_select(view: View) -> CreateContainerComponent<'static> {
+    let options = std::iter::once(
+        CreateSelectMenuOption::new("All tag types", ALL).default_selection(view.tag.is_none()),
+    )
+    .chain(blacklist::all().iter().map(|tag| {
+        CreateSelectMenuOption::new(tag.display_name, tag.name)
+            .default_selection(view.tag == Some(tag.name))
+    }))
+    .collect::<Vec<_>>();
+    select(view.custom_id("tag"), options)
 }
 
 fn select(

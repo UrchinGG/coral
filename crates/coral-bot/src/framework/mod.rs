@@ -370,9 +370,7 @@ impl Handler {
             _ if id.starts_with("guild_pg:") => {
                 commands::blacklist::guild::handle_page(ctx, component, &self.data).await
             }
-            _ if id.starts_with(commands::user::leaderboard::BOARD_SELECT)
-                || id.starts_with(commands::user::leaderboard::PERIOD_SELECT) =>
-            {
+            _ if id.starts_with(commands::user::leaderboard::SELECT_PREFIX) => {
                 commands::user::leaderboard::handle_select(ctx, component, &self.data).await
             }
             "help_button" => {
