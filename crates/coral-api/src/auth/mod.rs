@@ -4,7 +4,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
 
-use coral_redis::{RateLimitResult, minecraft_session};
+use coral_redis::minecraft_session;
 use database::{
     AccessRank, DeveloperKeyRepository, Member, MemberRepository, MinecraftBlockRepository,
     PluginRegistryRepository, StarfishRepository,
@@ -151,7 +151,13 @@ pub async fn require_moderator(
     next: Next,
 ) -> Result<Response, StatusCode> {
     let api_key = extract_api_key(&request).ok_or(StatusCode::UNAUTHORIZED)?;
-    let member = authenticate_personal_key(&state, &api_key).await?;
+    let member = match authenticate_key(&state, &api_key).await? {
+        AuthResult::Personal(member) => member,
+        AuthResult::Developer(member, permissions) => {
+            require_tag_permission(permissions)?;
+            member
+        }
+    };
     if AccessRank::from_level(member.access_level) < AccessRank::Moderator {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -177,7 +183,27 @@ pub async fn allow_key_or_starfish_session(
             .await
             .map_err(IntoResponse::into_response)?;
     }
+    if is_tag_write(request.method(), request.uri().path())
+        && let Some(discord_id) = tagger_to_verify(&request).map_err(IntoResponse::into_response)?
+    {
+        require_home_guild_membership(&state, discord_id)
+            .await
+            .map_err(IntoResponse::into_response)?;
+    }
     Ok(next.run(request).await)
+}
+
+fn tagger_to_verify(request: &Request) -> Result<Option<i64>, ApiError> {
+    let extensions = request.extensions();
+    if extensions.get::<InternalAuth>().is_some() || extensions.get::<DeveloperKeyAuth>().is_some()
+    {
+        return Ok(None);
+    }
+    extensions
+        .get::<AuthenticatedMember>()
+        .filter(|AuthenticatedMember(member)| member.uuid.is_some())
+        .map(|AuthenticatedMember(member)| Some(member.discord_id))
+        .ok_or_else(|| ApiError::Forbidden("link your Minecraft account to Urchin to tag".into()))
 }
 
 async fn authorize_with_key(
@@ -195,11 +221,21 @@ async fn authorize_with_key(
             request.extensions_mut().insert(AuthenticatedMember(member));
         }
         AuthResult::Developer(member, permissions) => {
+            if is_tag_write(request.method(), request.uri().path()) {
+                require_tag_permission(permissions)?;
+            }
             request.extensions_mut().insert(AuthenticatedMember(member));
             request
                 .extensions_mut()
                 .insert(DeveloperKeyAuth { permissions });
         }
+    }
+    Ok(())
+}
+
+fn require_tag_permission(permissions: i64) -> Result<(), StatusCode> {
+    if permissions & database::permissions::TAGS == 0 {
+        return Err(StatusCode::FORBIDDEN);
     }
     Ok(())
 }
@@ -217,10 +253,6 @@ async fn authorize_with_session(state: &AppState, request: &mut Request) -> Resu
     }
 
     let (discord_id, member) = resolve_session_member(state, &triad).await?;
-    if is_tag_write(&method, &path) {
-        require_home_guild_membership(state, discord_id).await?;
-    }
-
     request.extensions_mut().insert(AuthenticatedMember(member));
     request.extensions_mut().insert(SessionAuth { discord_id });
     Ok(())
@@ -256,12 +288,14 @@ async fn authorize_with_minecraft(
         },
     )?;
     record_caller(Caller::minecraft(member.as_ref().map(|m| m.id), user.uuid));
-    caller_rate_limit(
-        state,
-        &format!("mc:{}", user.uuid.simple()),
-        SESSION_RATE_LIMIT,
-    )
-    .await?;
+    let (bucket, limit) = match &member {
+        Some(member) => (personal_bucket(member.discord_id), PERSONAL_RATE_LIMIT),
+        None => (
+            format!("mc:{}", user.uuid.simple()),
+            UNLINKED_MINECRAFT_RATE_LIMIT,
+        ),
+    };
+    caller_rate_limit(state, &bucket, limit).await?;
 
     if block.is_some() {
         return Err(ApiError::Forbidden("minecraft account blocked".into()));
@@ -269,12 +303,6 @@ async fn authorize_with_minecraft(
 
     if member.as_ref().is_some_and(|m| m.key_locked) {
         return Err(ApiError::Forbidden("account locked".into()));
-    }
-    if is_tag_write(&method, &path) {
-        let member = member.as_ref().ok_or_else(|| {
-            ApiError::Forbidden("link your Minecraft account to Urchin to tag".into())
-        })?;
-        require_home_guild_membership(state, member.discord_id).await?;
     }
 
     if let Some(member) = member {
@@ -312,9 +340,9 @@ async fn resolve_session_member(
     require_starfish(state)?;
     validate_hwid(&triad.hwid)?;
 
-    let sessions = StarfishRepository::new(state.db.pool());
     let verified =
-        resolve_verified_session(&sessions, &triad.token, &triad.hwid, &triad.signature).await?;
+        resolve_verified_session(state, triad.ip, &triad.token, &triad.hwid, &triad.signature)
+            .await?;
     let discord_id = verified.user.discord_id;
 
     let members = MemberRepository::new(state.db.pool());
@@ -323,7 +351,7 @@ async fn resolve_session_member(
         existing.as_ref().map(|member| member.id),
         discord_id,
     ));
-    caller_rate_limit(state, &format!("sf:{discord_id}"), SESSION_RATE_LIMIT).await?;
+    caller_rate_limit(state, &personal_bucket(discord_id), PERSONAL_RATE_LIMIT).await?;
 
     let member = match existing {
         Some(member) => member,
@@ -436,8 +464,8 @@ pub(crate) async fn caller_rate_limit(
     limit: i64,
 ) -> Result<(), ApiError> {
     match state.rate_limiter.check_and_record(key, limit).await {
-        Ok(RateLimitResult::Allowed { .. }) => Ok(()),
-        Ok(RateLimitResult::Exceeded) => Err(ApiError::RateLimited),
+        Ok(result) if crate::rate_limit_headers::admit(result) => Ok(()),
+        Ok(_) => Err(ApiError::RateLimited),
         Err(_) => Ok(()),
     }
 }
@@ -450,13 +478,14 @@ fn session_endpoint_allowed(method: &Method, path: &str) -> bool {
             | ("GET", "/player/sessions/monthly")
             | ("GET", "/player/sessions/custom")
             | ("GET", "/player/winstreaks")
+            | ("GET", "/access")
     ) || is_tag_write(method, path)
 }
 
 fn minecraft_endpoint_allowed(method: &Method, path: &str) -> bool {
     matches!(
         (method.as_str(), path),
-        ("GET", "/player/tags") | ("POST", "/players")
+        ("GET", "/player/tags") | ("POST", "/players") | ("GET", "/access")
     ) || is_tag_write(method, path)
 }
 
@@ -468,6 +497,7 @@ struct SessionTriad {
     token: String,
     hwid: String,
     signature: String,
+    ip: Option<std::net::IpAddr>,
 }
 
 impl SessionTriad {
@@ -476,6 +506,7 @@ impl SessionTriad {
             token: session_header(request, "X-Starfish-Session")?,
             hwid: session_header(request, "X-Starfish-HWID")?,
             signature: session_header(request, "X-Starfish-Signature")?,
+            ip: crate::reqlog::client_ip(request.headers()),
         })
     }
 }
@@ -505,7 +536,12 @@ async fn authenticate_key(state: &AppState, api_key: &str) -> Result<AuthResult,
             return Err(StatusCode::FORBIDDEN);
         }
         refuse_wasteful_key(state, member.id).await?;
-        check_rate_limit(state, api_key, PERSONAL_RATE_LIMIT).await?;
+        check_rate_limit(
+            state,
+            &personal_bucket(member.discord_id),
+            PERSONAL_RATE_LIMIT,
+        )
+        .await?;
         if let Err(e) = MemberRepository::new(state.db.pool())
             .increment_request_count(api_key)
             .await
@@ -545,25 +581,6 @@ async fn authenticate_key(state: &AppState, api_key: &str) -> Result<AuthResult,
     Err(StatusCode::UNAUTHORIZED)
 }
 
-async fn authenticate_personal_key(state: &AppState, api_key: &str) -> Result<Member, StatusCode> {
-    let Some(member) = MemberRepository::new(state.db.pool())
-        .get_by_api_key(api_key)
-        .await
-        .map_err(|e| internal_failure("member key lookup failed", e))?
-    else {
-        record_caller(Caller::anonymous(KeyKind::Invalid));
-        return Err(StatusCode::UNAUTHORIZED);
-    };
-    record_caller(Caller::member(KeyKind::Personal, member.id));
-
-    if member.key_locked {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    refuse_wasteful_key(state, member.id).await?;
-    check_rate_limit(state, api_key, PERSONAL_RATE_LIMIT).await?;
-    Ok(member)
-}
-
 async fn refuse_wasteful_key(state: &AppState, member: i64) -> Result<(), StatusCode> {
     if !is_blocked(state, member).await {
         return Ok(());
@@ -574,8 +591,8 @@ async fn refuse_wasteful_key(state: &AppState, member: i64) -> Result<(), Status
 
 async fn check_rate_limit(state: &AppState, api_key: &str, limit: i64) -> Result<(), StatusCode> {
     match state.rate_limiter.check_and_record(api_key, limit).await {
-        Ok(RateLimitResult::Allowed { .. }) => Ok(()),
-        Ok(RateLimitResult::Exceeded) => {
+        Ok(result) if crate::rate_limit_headers::admit(result) => Ok(()),
+        Ok(_) => {
             record_cause(Cause::CallerLimit);
             Err(StatusCode::TOO_MANY_REQUESTS)
         }
@@ -589,7 +606,8 @@ fn internal_failure(context: &str, error: impl std::fmt::Display) -> StatusCode 
 }
 
 pub use coral_redis::{
-    KEY_DISTINCT_UUID_BUDGET, PERSONAL_RATE_LIMIT, SESSION_RATE_LIMIT, SESSION_UUID_BUDGET,
+    KEY_DISTINCT_UUID_BUDGET, PERSONAL_RATE_LIMIT, SESSION_UUID_BUDGET,
+    UNLINKED_MINECRAFT_RATE_LIMIT, personal_bucket,
 };
 
 fn is_internal_key(state: &AppState, api_key: &str) -> bool {

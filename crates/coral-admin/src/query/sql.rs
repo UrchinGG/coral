@@ -7,6 +7,7 @@ use super::filter::{Bounds, Condition, Keyset};
 use super::players::PlayerKeys;
 use super::{MemberIdentity, MemberRole, Plan, Source};
 use crate::refs::Match;
+use crate::traffic::class::UNMATCHED_ROUTE;
 
 pub const REQUEST_KEY: &str = "coalesce(l.request_id, md5('arl:' || l.id)::uuid)";
 const LEGACY_ROW: &str = "(l.request_id IS NULL OR uuid_extract_version(l.request_id) <> 7)";
@@ -70,6 +71,18 @@ impl Condition {
                 sql.push("l.method = ").push_bind(method.clone());
             }
             Self::Route(template) => push_route(template, era, sql),
+            Self::Routes(templates) => {
+                sql.push("(");
+                for (index, template) in templates.iter().enumerate() {
+                    if index > 0 {
+                        sql.push(" OR ");
+                    }
+                    sql.push("(");
+                    push_route(template, era, sql);
+                    sql.push(")");
+                }
+                sql.push(")");
+            }
             Self::Status(status) => push_status(*status, era, sql),
             Self::Class(class) => {
                 let (low, high) = class.range();
@@ -412,6 +425,12 @@ fn push_limit(limit: Option<i64>, sql: &mut Sql) {
 
 fn push_route(template: &'static str, era: Era, sql: &mut Sql) {
     match era {
+        Era::Attributed if template == UNMATCHED_ROUTE => {
+            sql.push("l.route IS NULL");
+        }
+        Era::Legacy if template == UNMATCHED_ROUTE => {
+            sql.push("FALSE");
+        }
         Era::Attributed => {
             sql.push("l.route = ").push_bind(template);
         }

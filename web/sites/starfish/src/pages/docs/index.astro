@@ -1,0 +1,70 @@
+---
+import { Code } from "astro:components";
+import * as paths from "@/lib/paths";
+import Card from "@shared/components/Card.astro";
+import DocSection from "@/components/DocSection.astro";
+import Prose from "@/components/Prose.astro";
+import DocsLayout from "@/layouts/DocsLayout.astro";
+import { docGroups, docs } from "@/lib/starfish";
+---
+
+<DocsLayout
+  title="Starfish Plugin API"
+  heading="Plugin API"
+  summary="Lua scripting reference for Starfish plugins"
+>
+  <section>
+    <h2>Start Here</h2>
+    <p>
+      <Prose text={docs.introduction} />
+    </p>
+    <p>
+      <Prose text={docs.templateReference} />
+    </p>
+    <Code
+      code={docs.template.trimEnd()}
+      lang="lua"
+      theme="github-dark-default"
+    />
+  </section>
+
+  <DocSection section={docs.sharedTypes} />
+
+  <section>
+    <h2>Reference</h2>
+    {docGroups.map(({ group, pages }) => (
+      <div class="group">
+        <h3 class="label">{group}</h3>
+        {pages.map((page) => (
+          <Card
+            title={page.title}
+            href={paths.page(`/docs/${page.slug}`)}
+            level={4}
+          >
+            {page.summary}
+          </Card>
+        ))}
+      </div>
+    ))}
+  </section>
+
+  <section>
+    <h2>For AI Agents</h2>
+    <p>
+      The whole API as one plain-text file, for pasting into an LLM:{" "}
+      <a href={paths.page("/llms.txt")}>llms.txt</a>
+    </p>
+  </section>
+</DocsLayout>
+
+<style>
+  .group {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+
+    & + .group {
+      margin-top: 1.5rem;
+    }
+  }
+</style>

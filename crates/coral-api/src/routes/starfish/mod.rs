@@ -3,20 +3,24 @@ mod docs;
 mod download;
 mod license;
 pub mod plugins;
+mod purchase;
 pub mod session_auth;
 mod users;
 
 use std::sync::Arc;
 
-use axum::Router;
-use coral_redis::RateLimitResult;
-
 use crate::{
     error::ApiError,
     state::{AppState, StarfishConfig},
 };
+use axum::Router;
 
-pub const MOUNT_PREFIX: &str = "/api/v1/starfish";
+pub(crate) use download::latest_version;
+pub(crate) use purchase::create_checkout;
+
+pub const MOUNT_PREFIX: &str = "/api/v1";
+/// Released Starfish builds call this path for licensing and updates.
+pub const LEGACY_MOUNT_PREFIX: &str = "/api/v1/starfish";
 
 pub(crate) fn require_starfish(state: &AppState) -> Result<Arc<StarfishConfig>, ApiError> {
     state
@@ -27,9 +31,13 @@ pub(crate) fn require_starfish(state: &AppState) -> Result<Arc<StarfishConfig>, 
 
 pub(crate) async fn rate_limit(state: &AppState, key: &str, limit: i64) -> Result<(), ApiError> {
     match state.rate_limiter.check_and_record(key, limit).await {
-        Ok(RateLimitResult::Allowed { .. }) => Ok(()),
-        Ok(RateLimitResult::Exceeded) => Err(ApiError::RateLimited),
-        Err(_) => Ok(()),
+        Ok(result) if crate::rate_limit_headers::admit(result) => Ok(()),
+        Ok(_) => Err(ApiError::RateLimited),
+        Err(e) => {
+            // Failing open keeps sign-in working through a Redis outage.
+            tracing::warn!("Starfish rate limit {key} skipped, Redis failed: {e}");
+            Ok(())
+        }
     }
 }
 
@@ -81,6 +89,7 @@ pub fn router(state: AppState) -> Router<AppState> {
     Router::new()
         .merge(auth::router(state.clone()))
         .merge(license::router())
+        .merge(purchase::router())
         .merge(docs::router())
         .merge(download::router())
         .merge(users::router(state.clone()))

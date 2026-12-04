@@ -1,0 +1,103 @@
+---
+import { PAYNOW_BUYER_AGREEMENT_URL, STARFISH_TERMS_URL } from "../links";
+import Container from "./Container.astro";
+
+interface Props {
+  siteName: string;
+  soldByPayNow?: boolean;
+}
+
+const { siteName, soldByPayNow = false } = Astro.props;
+
+const saleTerms = [
+  [`${siteName} Terms`, STARFISH_TERMS_URL],
+  ["PayNow Terms of Use", "https://paynow.gg/legal/terms-of-use"],
+  ["Buyer Agreement", PAYNOW_BUYER_AGREEMENT_URL],
+  ["Privacy Policy", "https://paynow.gg/legal/privacy-policy"],
+];
+
+const legal = [
+  ["Terms of Service", "/terms"],
+  ["Privacy Policy", "/privacy"],
+];
+---
+
+<footer>
+  <Container width="wide" class="row">
+    <small>
+      &copy; {new Date().getFullYear()} {siteName}
+    </small>
+    <small>
+      {siteName} is not affiliated with Hypixel Inc., Mojang AB, or Microsoft.
+    </small>
+  </Container>
+  {!soldByPayNow && (
+    <Container width="wide" class="row seller">
+      <ul role="list" aria-label="Legal">
+        {legal.map(([label, href]) => (
+          <li>
+            <a href={href}>{label}</a>
+          </li>
+        ))}
+      </ul>
+    </Container>
+  )}
+  {soldByPayNow && (
+    <Container width="wide" class="row seller">
+      <small>
+        {siteName} is sold by PayNow, our authorized reseller and merchant of
+        record.
+      </small>
+      <ul role="list" aria-label="Terms of sale">
+        {saleTerms.map(([label, href]) => (
+          <li>
+            <a href={href}>{label}</a>
+          </li>
+        ))}
+      </ul>
+    </Container>
+  )}
+</footer>
+
+<style>
+  footer {
+    padding-block: 1.5rem;
+    border-top: 1px solid var(--color-divider);
+    color: var(--color-text-faint);
+    font-size: var(--text-xs);
+  }
+
+  .row {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 0.75rem;
+  }
+
+  small {
+    font-size: inherit;
+  }
+
+  .seller {
+    margin-top: 0.75rem;
+  }
+
+  ul {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem 1rem;
+  }
+
+  a {
+    color: var(--color-text-muted);
+    text-decoration: underline;
+    text-decoration-color: var(--color-border-hover);
+    text-underline-offset: 0.2em;
+
+    @media (hover: hover) {
+      &:hover {
+        color: var(--color-text);
+      }
+    }
+  }
+</style>

@@ -1,5 +1,5 @@
-use axum::Json;
 use axum::extract::{Path, State};
+use axum::{Extension, Json};
 use chrono::{DateTime, TimeDelta, Utc};
 use database::{Member, ReviewRulesRepository, Strike, StrikeRepository, StrikeStatus, standing};
 use reqlog::Cause;
@@ -9,7 +9,9 @@ use sqlx::FromRow;
 
 use super::exact_json::exact_integers;
 use super::{FIRST_ERROR_STATUS, parse_discord_id};
+use crate::auth::AdminActor;
 use crate::error::{AdminError, Context};
+use crate::permissions::Permission;
 use crate::refs::{EntityRef, Labels};
 use crate::routes::ref_labels::label_request;
 use crate::serde_ts;
@@ -37,7 +39,6 @@ pub struct AccountCore {
     strikes: Strikes,
     starfish: Option<StarfishSummary>,
     activity: ActivitySummary,
-    counts: Counts,
     labels: Labels,
 }
 
@@ -60,7 +61,7 @@ struct MemberView {
     row: Value,
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 struct KeySummary {
     personal: Option<String>,
     personal_id: Option<i64>,
@@ -151,18 +152,6 @@ pub struct Totals {
     pub errors: i64,
 }
 
-#[derive(Default, Serialize)]
-struct Counts {
-    ips: i64,
-    agents: i64,
-    links: i64,
-    authored_tags: i64,
-    reviewed_tags: i64,
-    reviews: i64,
-    votes: i64,
-    admin_actions: i64,
-}
-
 #[derive(FromRow)]
 struct MemberRow {
     #[sqlx(flatten)]
@@ -198,17 +187,10 @@ struct CountRow {
     personal_id: Option<i64>,
     history_count: i64,
     ip_count: i64,
-    agent_count: i64,
     last_ip: Option<String>,
     last_country: Option<String>,
     last_proxied: Option<bool>,
-    links: i64,
     former_links: i64,
-    authored_tags: i64,
-    reviewed_tags: i64,
-    reviews: i64,
-    votes: i64,
-    admin_actions: i64,
 }
 
 struct Sections {
@@ -224,6 +206,7 @@ struct Sections {
 
 pub async fn account(
     State(state): State<AppState>,
+    Extension(actor): Extension<AdminActor>,
     Path(raw): Path<String>,
 ) -> Result<Json<AccountCore>, AdminError> {
     let discord_id = parse_discord_id(&raw)?;
@@ -233,9 +216,29 @@ pub async fn account(
         .await
         .context("read the member row")?;
     let sections = load_sections(&state, discord_id, row.as_ref()).await?;
-    let core = assemble(&state, discord_id, row, sections);
+    let core = assemble(&state, discord_id, row, sections).visible_to(actor);
     let labels = state.names.cached(&label_request(mentioned(&core))).await?;
     Ok(Json(AccountCore { labels, ..core }))
+}
+
+impl AccountCore {
+    /// Keys, IPs and Starfish details are owner-only; other staff see request counts but no requests.
+    fn visible_to(mut self, actor: AdminActor) -> Self {
+        if !actor.can(Permission::KeysManage) {
+            self.keys = KeySummary::default();
+            if let Some(member) = &mut self.member {
+                member.row = Value::Null;
+            }
+        }
+        if !actor.can(Permission::Traffic) {
+            self.activity.last_ip = None;
+            self.activity.ip_count = 0;
+        }
+        if !actor.can(Permission::Starfish) {
+            self.starfish = None;
+        }
+        self
+    }
 }
 
 async fn load_sections(
@@ -256,7 +259,7 @@ async fn load_sections(
             starfish_summary(state, discord_id),
             activity_totals(state, member_id, discord_id, now),
             last_request_at(state, member_id, discord_id, attribution_from),
-            counts(state, member_id, discord_id, personal_key),
+            counts(state, member_id, personal_key),
         )?;
     Ok(Sections {
         developer,
@@ -283,6 +286,10 @@ fn assemble(
         .filter(|strike| strike.status == "active")
         .count();
     let counts = sections.counts;
+    let developer_requests = sections
+        .developer
+        .as_ref()
+        .map_or(0, |developer| developer.request_count);
     let keys = KeySummary {
         personal: row.as_ref().and_then(|row| row.member.api_key.clone()),
         personal_id: counts.personal_id,
@@ -303,7 +310,7 @@ fn assemble(
             join_date: row.member.join_date,
             created_at: row.created_at,
             last_request_at: sections.last_request_at,
-            request_count: row.member.request_count,
+            request_count: row.member.request_count + developer_requests,
             config: exact_integers(row.member.config),
             is_owner: state.auth.owner_ids.contains(&discord_id),
             row: exact_integers(row.raw),
@@ -337,16 +344,6 @@ fn assemble(
                 proxied: counts.last_proxied.unwrap_or_default(),
             }),
             ip_count: counts.ip_count,
-        },
-        counts: Counts {
-            ips: counts.ip_count,
-            agents: counts.agent_count,
-            links: counts.links,
-            authored_tags: counts.authored_tags,
-            reviewed_tags: counts.reviewed_tags,
-            reviews: counts.reviews,
-            votes: counts.votes,
-            admin_actions: counts.admin_actions,
         },
         labels: Labels::default(),
     }
@@ -502,23 +499,15 @@ async fn last_request_at(
 async fn counts(
     state: &AppState,
     member_id: Option<i64>,
-    discord_id: i64,
     personal_key: Option<&str>,
 ) -> Result<CountRow, AdminError> {
     sqlx::query_as(
         "SELECT
-            (SELECT id FROM member_api_keys WHERE member_id = $1 AND api_key = $4) AS personal_id,
+            (SELECT id FROM member_api_keys WHERE member_id = $1 AND api_key = $2) AS personal_id,
             (SELECT count(*) FROM member_api_keys WHERE member_id = $1 AND retired_at IS NOT NULL) AS history_count,
             (SELECT count(*) FROM api_key_ips WHERE member_id = $1) AS ip_count,
-            (SELECT count(*) FROM api_member_agents WHERE member_id = $1) AS agent_count,
             last.ip AS last_ip, last.country AS last_country, last.proxied AS last_proxied,
-            (SELECT count(*) FROM member_mc_links WHERE member_id = $1) AS links,
-            (SELECT count(*) FROM member_mc_links WHERE member_id = $1 AND unlinked_at IS NOT NULL) AS former_links,
-            (SELECT count(*) FROM player_events WHERE author = $2 AND kind IN ('tag_set', 'tag_clear')) AS authored_tags,
-            (SELECT count(*) FROM player_events WHERE $2 = ANY(reviewed_by)) AS reviewed_tags,
-            (SELECT count(*) FROM review WHERE submitter_id = $2) AS reviews,
-            (SELECT count(*) FROM review_vote WHERE voter_id = $2) AS votes,
-            (SELECT count(*) FROM admin_actions WHERE target = $3 OR actor = $2) AS admin_actions
+            (SELECT count(*) FROM member_mc_links WHERE member_id = $1 AND unlinked_at IS NOT NULL) AS former_links
          FROM (SELECT 1) AS one
          LEFT JOIN LATERAL (
             SELECT host(ip_address) AS ip, country, proxied FROM api_key_ips
@@ -526,8 +515,6 @@ async fn counts(
          ) AS last ON true",
     )
     .bind(member_id)
-    .bind(discord_id)
-    .bind(discord_id.to_string())
     .bind(personal_key)
     .fetch_one(state.db.pool())
     .await

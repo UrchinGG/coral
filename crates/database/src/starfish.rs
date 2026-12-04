@@ -149,17 +149,139 @@ impl<'a> StarfishRepository<'a> {
         .await
     }
 
+    /// Sets a license by hand. Revoking also marks the buyer's orders revoked, so a chargeback
+    /// won later can't quietly restore a license staff took away.
     pub async fn set_license_status(
         &self,
         discord_id: i64,
         status: &str,
     ) -> Result<bool, sqlx::Error> {
-        sqlx::query("UPDATE starfish_users SET license_status = $2, updated_at = NOW() WHERE discord_id = $1")
-            .bind(discord_id)
+        sqlx::query(
+            "WITH revoked_orders AS (
+                 UPDATE starfish_orders SET status = 'revoked', updated_at = NOW()
+                 WHERE discord_id = $1 AND $2 = 'inactive' AND status IN ('paid', 'chargeback')
+             )
+             UPDATE starfish_users SET license_status = $2, updated_at = NOW() WHERE discord_id = $1",
+        )
+        .bind(discord_id)
             .bind(status)
             .execute(self.pool)
             .await
             .map(|r| r.rows_affected() > 0)
+    }
+
+    /// Records that a buyer agreed to a version of the Starfish terms, keeping the first time.
+    pub async fn record_terms_acceptance(
+        &self,
+        discord_id: i64,
+        terms_version: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO starfish_terms_acceptances (discord_id, terms_version)
+             VALUES ($1, $2) ON CONFLICT DO NOTHING",
+        )
+        .bind(discord_id)
+        .bind(terms_version)
+        .execute(self.pool)
+        .await
+        .map(|_| ())
+    }
+
+    /// Records a paid order and activates its buyer's license in one statement,
+    /// so a replayed order can never re-activate a license that was since revoked.
+    pub async fn record_paid_order(
+        &self,
+        order_id: &str,
+        discord_id: i64,
+        total_amount: i64,
+        currency: &str,
+    ) -> Result<bool, sqlx::Error> {
+        sqlx::query(
+            "WITH recorded AS (
+                 INSERT INTO starfish_orders (order_id, discord_id, total_amount, currency)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (order_id) DO NOTHING
+                 RETURNING discord_id
+             )
+             INSERT INTO starfish_users (discord_id, license_status)
+             SELECT discord_id, 'active' FROM recorded
+             ON CONFLICT (discord_id) DO UPDATE SET license_status = 'active', updated_at = NOW()",
+        )
+        .bind(order_id)
+        .bind(discord_id)
+        .bind(total_amount)
+        .bind(currency)
+        .execute(self.pool)
+        .await
+        .map(|r| r.rows_affected() > 0)
+    }
+
+    pub async fn order_buyer(&self, order_id: &str) -> Result<Option<i64>, sqlx::Error> {
+        sqlx::query_scalar("SELECT discord_id FROM starfish_orders WHERE order_id = $1")
+            .bind(order_id)
+            .fetch_optional(self.pool)
+            .await
+    }
+
+    /// Marks an order refunded and deactivates its buyer's license, unless another order of
+    /// theirs is still paid.
+    pub async fn refund_order(&self, order_id: &str) -> Result<bool, sqlx::Error> {
+        sqlx::query(
+            "WITH refunded AS (
+                 UPDATE starfish_orders SET status = 'refunded', updated_at = NOW()
+                 WHERE order_id = $1 AND status IN ('paid', 'chargeback', 'revoked')
+                 RETURNING discord_id
+             )
+             UPDATE starfish_users SET license_status = 'inactive', updated_at = NOW()
+             FROM refunded WHERE starfish_users.discord_id = refunded.discord_id
+               AND NOT EXISTS (
+                   SELECT 1 FROM starfish_orders other
+                   WHERE other.discord_id = refunded.discord_id
+                     AND other.order_id <> $1 AND other.status = 'paid'
+               )",
+        )
+        .bind(order_id)
+        .execute(self.pool)
+        .await
+        .map(|r| r.rows_affected() > 0)
+    }
+
+    /// Applies one chargeback lifecycle step: an open dispute revokes the license, a won one
+    /// restores it. PayNow may deliver steps out of order, so a step no newer than the last
+    /// applied one is ignored.
+    pub async fn apply_chargeback(
+        &self,
+        order_id: &str,
+        sequence: i64,
+        disputed: bool,
+    ) -> Result<bool, sqlx::Error> {
+        let (order_status, license_status) = match disputed {
+            true => ("chargeback", "inactive"),
+            false => ("paid", "active"),
+        };
+        sqlx::query(
+            "WITH changed AS (
+                 UPDATE starfish_orders
+                 SET status = $2, chargeback_sequence = $3, updated_at = NOW()
+                 WHERE order_id = $1 AND status IN ('paid', 'chargeback')
+                   AND COALESCE(chargeback_sequence, -1) < $3
+                 RETURNING discord_id
+             )
+             UPDATE starfish_users SET license_status = $4, updated_at = NOW()
+             FROM changed WHERE starfish_users.discord_id = changed.discord_id
+               AND ($4 = 'active' OR NOT EXISTS (
+                   SELECT 1 FROM starfish_orders other
+                   WHERE other.discord_id = changed.discord_id
+                     AND other.order_id <> $1 AND other.status = 'paid'
+               ))",
+        )
+        .bind(order_id)
+        .bind(order_status)
+        .bind(sequence)
+        .bind(license_status)
+        .execute(self.pool)
+        .await
+        .map(|r| r.rows_affected() > 0)
     }
 
     pub async fn delete_user(&self, discord_id: i64) -> Result<bool, sqlx::Error> {
@@ -908,12 +1030,12 @@ mod tests {
             .await
             .unwrap();
 
-        repo.set_license_status(did, "suspended").await.unwrap();
+        repo.set_license_status(did, "inactive").await.unwrap();
         repo.delete_user_sessions(user.id).await.unwrap();
         repo.delete_user_refresh_tokens(user.id).await.unwrap();
 
         let updated = repo.get_user_by_discord_id(did).await.unwrap().unwrap();
-        assert_eq!(updated.license_status, "suspended");
+        assert_eq!(updated.license_status, "inactive");
         assert!(
             repo.get_session_by_token("revoke_sess")
                 .await
@@ -929,5 +1051,126 @@ mod tests {
         assert!(repo.get_user_by_discord_id(did).await.unwrap().is_some());
 
         cleanup(&repo, did).await;
+    }
+
+    #[tokio::test]
+    async fn order_lifecycle_drives_license() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let repo = StarfishRepository::new(&pool);
+        let did = test_discord_id(20);
+        let order_id = format!("test-order-{did}");
+        let status = async |repo: &StarfishRepository<'_>| {
+            let user = repo.get_user_by_discord_id(did).await.unwrap().unwrap();
+            user.license_status
+        };
+        cleanup(&repo, did).await;
+        sqlx::query("DELETE FROM starfish_orders WHERE order_id = $1")
+            .bind(&order_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert!(
+            repo.record_paid_order(&order_id, did, 1500, "usd")
+                .await
+                .unwrap()
+        );
+        assert_eq!(status(&repo).await, "active");
+
+        assert!(repo.apply_chargeback(&order_id, 1, true).await.unwrap());
+        assert_eq!(status(&repo).await, "inactive");
+        assert!(repo.apply_chargeback(&order_id, 3, false).await.unwrap());
+        assert_eq!(status(&repo).await, "active");
+        assert!(!repo.apply_chargeback(&order_id, 2, true).await.unwrap());
+        assert_eq!(status(&repo).await, "active");
+
+        assert!(repo.refund_order(&order_id).await.unwrap());
+        assert_eq!(status(&repo).await, "inactive");
+
+        assert!(
+            !repo
+                .record_paid_order(&order_id, did, 1500, "usd")
+                .await
+                .unwrap()
+        );
+        assert!(!repo.apply_chargeback(&order_id, 4, true).await.unwrap());
+        assert_eq!(status(&repo).await, "inactive");
+
+        let disputed = format!("{order_id}-disputed");
+        let newer = format!("{order_id}-newer");
+        assert!(
+            repo.record_paid_order(&disputed, did, 1499, "usd")
+                .await
+                .unwrap()
+        );
+        assert!(repo.apply_chargeback(&disputed, 1, true).await.unwrap());
+        repo.set_license_status(did, "inactive").await.unwrap();
+        assert!(!repo.apply_chargeback(&disputed, 2, false).await.unwrap());
+        assert_eq!(
+            status(&repo).await,
+            "inactive",
+            "a won dispute keeps a staff revoke"
+        );
+
+        assert!(
+            repo.record_paid_order(&newer, did, 1499, "usd")
+                .await
+                .unwrap()
+        );
+        assert!(!repo.refund_order(&disputed).await.unwrap());
+        assert_eq!(
+            status(&repo).await,
+            "active",
+            "refunding an old order keeps a newer one"
+        );
+        sqlx::query("DELETE FROM starfish_orders WHERE order_id = ANY($1)")
+            .bind([disputed, newer])
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        sqlx::query("DELETE FROM starfish_orders WHERE order_id = $1")
+            .bind(&order_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        cleanup(&repo, did).await;
+    }
+
+    #[tokio::test]
+    async fn the_first_acceptance_of_a_terms_version_is_kept() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let repo = StarfishRepository::new(&pool);
+        let did = test_discord_id(21);
+        let accepted_at = async || -> Vec<chrono::DateTime<chrono::Utc>> {
+            sqlx::query_scalar(
+                "SELECT accepted_at FROM starfish_terms_acceptances WHERE discord_id = $1",
+            )
+            .bind(did)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        };
+        sqlx::query("DELETE FROM starfish_terms_acceptances WHERE discord_id = $1")
+            .bind(did)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        repo.record_terms_acceptance(did, "test").await.unwrap();
+        let first = accepted_at().await;
+        repo.record_terms_acceptance(did, "test").await.unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(accepted_at().await, first);
+
+        sqlx::query("DELETE FROM starfish_terms_acceptances WHERE discord_id = $1")
+            .bind(did)
+            .execute(&pool)
+            .await
+            .unwrap();
     }
 }

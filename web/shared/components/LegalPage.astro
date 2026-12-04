@@ -1,0 +1,86 @@
+---
+import Container from "./Container.astro";
+
+interface Props {
+  title: string;
+  updated: string;
+}
+
+const { title, updated } = Astro.props;
+---
+
+<Container width="narrow" class="legal">
+  <h1>{title}</h1>
+  <p class="updated">Last updated: {updated}</p>
+  <slot />
+</Container>
+
+<style>
+  .legal {
+    display: grid;
+    gap: 1.5rem;
+    padding-block: 4rem 6rem;
+    color: var(--color-text-secondary);
+    line-height: 1.7;
+  }
+
+  h1 {
+    color: var(--color-text-strong);
+    font-size: var(--text-2xl);
+    font-weight: 600;
+  }
+
+  .updated {
+    margin-top: -1rem;
+    color: var(--color-text-muted);
+    font-size: var(--text-sm);
+  }
+
+  .legal :global(section) {
+    display: grid;
+    gap: 0.5rem;
+  }
+
+  .legal :global(h2) {
+    color: var(--color-text);
+    font-size: var(--text-base);
+    font-weight: 600;
+  }
+
+  .legal :global(h3) {
+    margin-top: 0.5rem;
+    color: var(--color-text);
+    font-size: var(--text-sm);
+    font-weight: 600;
+  }
+
+  .legal :global(:is(p, ul)) {
+    max-width: 40rem;
+    text-wrap: pretty;
+  }
+
+  .legal :global(ul) {
+    display: grid;
+    gap: 0.25rem;
+    padding-left: 1.25rem;
+    list-style: disc;
+  }
+
+  .legal :global(strong) {
+    color: var(--color-text);
+    font-weight: 600;
+  }
+
+  .legal :global(a) {
+    color: inherit;
+    text-decoration: underline;
+    text-decoration-color: var(--color-border-hover);
+    text-underline-offset: 0.2em;
+
+    @media (hover: hover) {
+      &:hover {
+        color: var(--color-text);
+      }
+    }
+  }
+</style>

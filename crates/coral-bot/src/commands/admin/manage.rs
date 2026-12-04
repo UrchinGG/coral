@@ -4,6 +4,7 @@ use serenity::all::*;
 
 use database::{DeveloperKeyRepository, MemberRepository, StrikeRepository, permissions};
 
+use crate::api::{ApiError, LinkProof, LinkRefusal};
 use crate::{
     audit,
     commands::blacklist::channel,
@@ -16,7 +17,7 @@ const NEW_DEV_KEY_LABEL: &str = "Developer Key";
 const NEW_DEV_KEY_PERMISSIONS: i64 = 0;
 const NEW_DEV_KEY_RATE_LIMIT: i32 = 600;
 const LICENSE_ACTIVE: &str = "active";
-const LICENSE_SUSPENDED: &str = "suspended";
+const LICENSE_INACTIVE: &str = "inactive";
 const VERIFIED_LINK_ACTION: &str = "link_member";
 const FORCED_LINK_ACTION: &str = "force_link_member";
 
@@ -55,7 +56,7 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, data: &Data) -> Re
         })
         .ok_or_else(|| anyhow!("Missing user"))?;
 
-    let components = build_main_view(data, invoker_rank, target_id).await;
+    let components = build_main_view(data, invoker_id, invoker_rank, target_id).await;
     command
         .create_response(
             &ctx.http,
@@ -71,6 +72,7 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, data: &Data) -> Re
 
 pub(crate) async fn build_main_view(
     data: &Data,
+    invoker_id: u64,
     invoker_rank: AccessRank,
     target_id: u64,
 ) -> Vec<CreateComponent<'static>> {
@@ -320,7 +322,9 @@ pub(crate) async fn build_main_view(
                         .label("Tag Reviews")
                         .style(ButtonStyle::Secondary)
                         .disabled(!super::review_scores::can_correct(
+                            invoker_id,
                             invoker_rank,
+                            target_id,
                             target_rank,
                         )),
                 ]),
@@ -381,7 +385,6 @@ pub(crate) async fn build_main_view(
             Some(u) => {
                 let status_label = match u.license_status.as_str() {
                     LICENSE_ACTIVE => "Active",
-                    LICENSE_SUSPENDED => "Suspended",
                     _ => "Inactive",
                 };
                 parts.push(text(format!(
@@ -476,7 +479,7 @@ async fn refresh_main(
     interact::update_message(
         ctx,
         component,
-        build_main_view(data, invoker_rank, target_id).await,
+        build_main_view(data, component.user.id.get(), invoker_rank, target_id).await,
     )
     .await
 }
@@ -491,7 +494,7 @@ async fn refresh_main_from_modal(
     interact::update_modal(
         ctx,
         modal,
-        build_main_view(data, invoker_rank, target_id).await,
+        build_main_view(data, modal.user.id.get(), invoker_rank, target_id).await,
     )
     .await
 }
@@ -500,11 +503,18 @@ async fn link_member(
     data: &Data,
     invoker_id: u64,
     target_id: u64,
-    uuid: &str,
+    proof: LinkProof<'_>,
     action: &str,
-) -> Result<()> {
-    crate::accounts::link_primary(data, target_id, uuid).await?;
-    audit::record(data, invoker_id, action, target_id, json!({"uuid": uuid})).await;
+) -> Result<(), ApiError> {
+    let linked = data.api.link_account(target_id, proof, true).await?.linked;
+    audit::record(
+        data,
+        invoker_id,
+        action,
+        target_id,
+        json!({"uuid": linked.uuid}),
+    )
+    .await;
     Ok(())
 }
 
@@ -676,39 +686,34 @@ pub async fn handle_register_modal(
         return interact::send_modal_error(ctx, modal, "Error", "Insufficient permissions").await;
     }
 
-    let stats = match data.api.get_player_stats(&username).await {
-        Ok(s) => s,
-        Err(_) => {
-            return interact::send_modal_error(
-                ctx,
-                modal,
-                "Error",
-                &format!("Could not find player: {username}"),
-            )
-            .await;
-        }
-    };
-
-    let uuid = stats.uuid.replace('-', "");
-    let discord_user = UserId::new(target_id).to_user(&ctx.http).await;
-    let discord_name = discord_user.as_ref().map(|u| u.name.as_str()).unwrap_or("");
-
-    let verified = stats
-        .hypixel
-        .as_ref()
-        .map(|h| crate::accounts::is_discord_linked(h, discord_name))
-        .unwrap_or(false);
-
-    if verified {
-        link_member(data, invoker_id, target_id, &uuid, VERIFIED_LINK_ACTION).await?;
-        return refresh_main_from_modal(ctx, modal, data, invoker_rank, target_id).await;
+    let proof = LinkProof::Social(&username);
+    match link_member(data, invoker_id, target_id, proof, VERIFIED_LINK_ACTION).await {
+        Ok(()) => return refresh_main_from_modal(ctx, modal, data, invoker_rank, target_id).await,
+        Err(error) => match error.link_refusal() {
+            Some(LinkRefusal::AlreadyLinked) => {
+                return refresh_main_from_modal(ctx, modal, data, invoker_rank, target_id).await;
+            }
+            Some(_) => {}
+            None => return Err(error.into()),
+        },
     }
+
+    let Ok(player) = data.api.resolve(&username).await else {
+        return interact::send_modal_error(
+            ctx,
+            modal,
+            "Error",
+            &format!("Could not find player: {username}"),
+        )
+        .await;
+    };
+    let uuid = player.uuid.replace('-', "");
 
     let container = CreateComponent::Container(
         CreateContainer::new(vec![
             text(format!(
                 "## Discord Mismatch\n**{}** (`{uuid}`) does not have <@{target_id}>'s Discord linked in Hypixel social settings.\n\nForce link anyway?",
-                stats.username
+                player.username
             )),
             separator(),
             CreateContainerComponent::ActionRow(CreateActionRow::buttons(vec![
@@ -748,7 +753,12 @@ pub async fn handle_force_link(
             .await;
     }
 
-    link_member(data, invoker_id, target_id, &uuid, FORCED_LINK_ACTION).await?;
+    let proof = LinkProof::Force(&uuid);
+    match link_member(data, invoker_id, target_id, proof, FORCED_LINK_ACTION).await {
+        Ok(()) => {}
+        Err(error) if error.link_refusal() == Some(LinkRefusal::AlreadyLinked) => {}
+        Err(error) => return Err(error.into()),
+    }
     refresh_main(ctx, component, data, invoker_rank, target_id).await
 }
 
@@ -994,7 +1004,7 @@ pub async fn handle_dev_rate_limit_modal(
     )
     .await;
 
-    let components = build_main_view(data, invoker_rank, target_id).await;
+    let components = build_main_view(data, invoker_id, invoker_rank, target_id).await;
     modal
         .create_response(
             &ctx.http,
@@ -1064,6 +1074,7 @@ pub async fn handle_sf_grant(
     repo.upsert_user(target_id as i64).await?;
     repo.set_license_status(target_id as i64, LICENSE_ACTIVE)
         .await?;
+    resync_member(data, target_id).await;
     audit::record(
         data,
         invoker_id,
@@ -1096,14 +1107,15 @@ pub async fn handle_sf_revoke(
             .await;
     };
 
-    repo.set_license_status(target_id as i64, LICENSE_SUSPENDED)
+    repo.set_license_status(target_id as i64, LICENSE_INACTIVE)
         .await?;
+    resync_member(data, target_id).await;
     audit::record(
         data,
         invoker_id,
         "set_license_status",
         target_id,
-        json!({"status": LICENSE_SUSPENDED}),
+        json!({"status": LICENSE_INACTIVE}),
     )
     .await;
 
@@ -1242,4 +1254,10 @@ pub async fn handle_toggle_name_updates(
 
     repo.update_config(member.discord_id, &new_config).await?;
     refresh_main(ctx, component, data, invoker_rank, target_id).await
+}
+
+async fn resync_member(data: &Data, discord_id: u64) {
+    data.sync_event_publisher
+        .publish(&coral_redis::SyncEvent::SyncUser { discord_id })
+        .await;
 }

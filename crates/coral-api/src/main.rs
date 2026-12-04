@@ -6,19 +6,18 @@ use anyhow::Result;
 use axum::Router;
 use axum::extract::State;
 use axum::http::{StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 use utoipa::OpenApi;
-use utoipa_scalar::{Scalar, Servable};
 
 use clients::{HypixelClient, LocalSkinProvider, MojangClient, SkinProvider};
 use coral_redis::RedisPool;
 use database::Database;
 
-const SCALAR_HTML: &str = include_str!("scalar.html");
+const DOCS_URL: &str = "https://urchin.gg/docs";
 
 mod auth;
 mod cache;
@@ -26,13 +25,14 @@ mod discord;
 mod error;
 mod openapi;
 mod player_uuid;
+mod rate_limit_headers;
 mod reqlog;
 mod responses;
 mod routes;
 mod state;
 mod waste;
 
-use state::{AppState, StarfishConfig};
+use state::{AppState, PayNowConfig, StarfishConfig};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -138,8 +138,22 @@ fn parse_starfish_config() -> Option<StarfishConfig> {
             .expect("STARFISH_GITHUB_TOKEN required when Starfish is enabled"),
         github_repo: env::var("STARFISH_GITHUB_REPO")
             .expect("STARFISH_GITHUB_REPO required when Starfish is enabled"),
+        paynow: parse_paynow_config(),
     };
     tracing::info!("Starfish licensing enabled");
+    Some(config)
+}
+
+fn parse_paynow_config() -> Option<PayNowConfig> {
+    // Compose passes unset variables through as empty strings.
+    let var = |name| env::var(name).ok().filter(|value| !value.is_empty());
+    let config = PayNowConfig {
+        store_id: var("PAYNOW_STORE_ID")?,
+        product_id: var("PAYNOW_PRODUCT_ID")?,
+        api_key: var("PAYNOW_API_KEY")?,
+        webhook_secret: var("PAYNOW_WEBHOOK_SECRET")?,
+    };
+    tracing::info!("Starfish purchases enabled");
     Some(config)
 }
 
@@ -161,10 +175,14 @@ fn build_router(state: AppState, request_log: reqlog::RequestLog) -> Router {
                 move || async move { ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], body) }
             }),
         )
-        .merge(Scalar::with_url("/", api).custom_html(SCALAR_HTML))
+        .route("/", get(|| async { Redirect::permanent(DOCS_URL) }))
         .nest("/v3", routes::router(state.clone()))
         .nest(
             routes::starfish::MOUNT_PREFIX,
+            routes::starfish::router(state.clone()),
+        )
+        .nest(
+            routes::starfish::LEGACY_MOUNT_PREFIX,
             routes::starfish::router(state.clone()),
         )
         .merge(routes::web::router())
@@ -172,6 +190,7 @@ fn build_router(state: AppState, request_log: reqlog::RequestLog) -> Router {
             request_log,
             reqlog::log_requests,
         ))
+        .layer(axum::middleware::from_fn(rate_limit_headers::add_headers))
         .with_state(state)
 }
 

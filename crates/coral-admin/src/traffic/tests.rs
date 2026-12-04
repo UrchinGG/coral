@@ -3,7 +3,7 @@ use coral_redis::minute_history::{
     CHANGED_SNAPSHOTS, FIRST_SNAPSHOTS, HYPIXEL_ERRORS, HYPIXEL_HISTORY, HYPIXEL_REQUESTS,
     SNAPSHOT_HISTORY,
 };
-use coral_redis::{PERSONAL_RATE_LIMIT, RedisPool, key};
+use coral_redis::{PERSONAL_RATE_LIMIT, RedisPool, key, personal_bucket};
 use database::Database;
 use redis::AsyncCommands;
 use reqlog::rollup::Span;
@@ -286,6 +286,7 @@ async fn summaries_read_whole_hours_from_the_hour_table_and_edges_from_minutes()
         .unwrap();
     assert_eq!(mixed.totals.requests, 10);
     assert_eq!(mixed.prev.unwrap().requests, 10);
+    assert_eq!(whole.callers, 2);
     clear(&pool).await;
 }
 
@@ -338,6 +339,14 @@ async fn series_fill_every_bucket_and_apply_their_filters() {
     assert_eq!(member.points.len(), 2);
     assert_eq!(member.points[0].requests, 3);
     assert_eq!(member.points[0].p95, None);
+    let by_key = SeriesFilter {
+        key_prefix: Some("1a2b3c4d".into()),
+        ..SeriesFilter::default()
+    };
+    let key = series(&pool, range(at(10, 0), at(11, 0)), by_key)
+        .await
+        .unwrap();
+    assert_eq!(key.points[0].requests, 6);
     clear(&pool).await;
 }
 
@@ -395,6 +404,7 @@ async fn callers_are_ranked_by_the_chosen_measure_over_whole_hours() {
         (member.requests, member.rate_limited, member.subjects),
         (13, 3, 900)
     );
+    assert_eq!(member.last_hour, at(10, 0));
     let by_errors = top_callers(
         &pool,
         range(at(10, 20), at(10, 40)),
@@ -451,7 +461,11 @@ async fn clear_pressed(pool: &PgPool, redis: &RedisPool) {
         .execute(pool)
         .await
         .unwrap();
-    let () = redis.connection().del(key(PRESSED_KEY)).await.unwrap();
+    let () = redis
+        .connection()
+        .del(key(&personal_bucket(PRESSED_DISCORD)))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -485,7 +499,7 @@ async fn pressure_counts_the_limits_of_recent_callers_and_keeps_those_near_one()
         .collect();
     let () = redis
         .connection()
-        .zadd_multiple(key(PRESSED_KEY), &entries)
+        .zadd_multiple(key(&personal_bucket(PRESSED_DISCORD)), &entries)
         .await
         .unwrap();
     let found = pressure(&pool, &redis, now()).await;

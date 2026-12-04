@@ -5,9 +5,14 @@ use crate::{
     error::ErrorResponse,
     responses::*,
     routes::{
+        access::{AccessResponse, MemberAccess},
         batch::{BatchRequest, BatchResponse},
         cubelify::CubelifyQuery,
         guild::{GuildSessionResponse, GuildSnapshotDataResponse, GuildSnapshotListResponse},
+        links::{
+            LinkMethodsResponse, LinkProof, LinkRequest, LinkResponse, LinkedAccount, LinkedAs,
+            LinksResponse, SetPrimaryRequest,
+        },
         minecraft_auth::{ChallengeResponse, SignInRequest, SignInResponse},
         resolve::ResolveResponse,
         session::*,
@@ -24,6 +29,7 @@ use crate::{
 
         crate::routes::minecraft_auth::challenge,
         crate::routes::minecraft_auth::sign_in,
+        crate::routes::access::access,
 
         crate::routes::player::player_tags,
         crate::routes::player::player_face,
@@ -60,6 +66,12 @@ use crate::{
         crate::routes::resolve::resolve_player,
         crate::routes::verify::store_code,
         crate::routes::verify::redeem_code,
+
+        crate::routes::links::get_links,
+        crate::routes::links::link_methods,
+        crate::routes::links::link_account,
+        crate::routes::links::set_primary,
+        crate::routes::links::unlink_account,
         crate::health_check,
     ),
     components(
@@ -79,20 +91,24 @@ use crate::{
             ResolveResponse,
             StoreCodeRequest, RedeemCodeResponse,
             ChallengeResponse, SignInRequest, SignInResponse,
+            AccessResponse, MemberAccess,
+            LinksResponse, LinkedAccount, LinkMethodsResponse, LinkRequest, LinkProof,
+            LinkResponse, LinkedAs, SetPrimaryRequest,
         )
     ),
     tags(
-        (name = "Authentication", description = "Sign in with a Minecraft account instead of an API key."),
+        (name = "Authentication", description = "Sign in with a Minecraft account instead of an API key, and check what your credentials can do."),
         (name = "Cubelify", description = "Blacklist data formatted for the Cubelify overlay."),
         (name = "Player", description = "Hypixel player data, including tags, sessions, markers, winstreaks, and batch lookups."),
         (name = "Guild", description = "Historical guild snapshots and session deltas for guilds you are a member of."),
         (name = "Blacklist", description = "Blacklist write operations: adding, removing, and overwriting tags, and locking players."),
         (name = "Internal", description = "Privileged endpoints that require a developer permission or an Admin key."),
         (name = "Hypixel", description = "Unmodified passthrough to the Hypixel API."),
+        (name = "Links", description = "Linking Minecraft accounts to Discord users. Coral checks every proof itself."),
     ),
     modifiers(&DocsAddon),
     info(
-        title = "Coral API",
+        title = "Urchin API",
         version = "0.1.0",
     ),
     servers(
@@ -124,11 +140,22 @@ X-API-Key: <your-key>
 
 Minecraft mods can sign in with the player's account instead. Request a challenge from `POST /v3/auth/minecraft/challenge`, pass its `server_id` to Mojang's `joinServer`, then exchange it at `POST /v3/auth/minecraft` for a token sent as `Authorization: Bearer <token>`. A token lasts 24 hours and reaches tag lookups and, for accounts linked to an Urchin member, tag writes.
 
-A personal key is issued through the Discord bot and carries the access rank of your Urchin account. A developer key carries an explicit set of permissions: Player Data, Hypixel, and All Sessions. Each endpoint states the rank or permission it requires. An endpoint without such a note accepts any valid key. A locked key is rejected with a 403, and a missing or unknown key returns a 401.
+A personal key is issued through the Discord bot and carries the access rank of your Urchin account. A developer key carries an explicit set of permissions: Player Data, Hypixel, All Sessions, Link Accounts, and Tags. Adding, removing, overwriting, and locking tags with a developer key requires the Tags permission, and the key then acts with the access rank of the account it belongs to. Tag writes with a personal key, a Minecraft sign-in, or a Starfish session also require the account to have a linked Minecraft account and to be in the Urchin Discord server. A developer key with the Tags permission does not. Each endpoint states the rank or permission it requires. An endpoint without such a note accepts any valid key. A locked key is rejected with a 403, and a missing or unknown key returns a 401.
 
 ## Rate limits
 
-Each key is rate limited within a rolling five-minute window. A personal key allows 600 requests per window, while a developer key uses the limit assigned when it was issued. Once that limit is reached, further requests receive a 429 response until the window resets. Blacklist writes count against a separate per-account allowance that is determined by your rank.
+Limits apply within a rolling five-minute window. Your personal key, Starfish and your linked Minecraft accounts share one personal limit of 600 requests per window, while a developer key has its own limit, assigned when it was issued. Once that limit is reached, further requests receive a 429 response until the window resets. Blacklist writes count against a separate per-account allowance that is determined by your rank.
+
+Responses from rate limited endpoints carry these headers. When a request is subject to more than one limit, they describe the tightest:
+
+| Header | Meaning |
+| ------ | ------- |
+| `X-RateLimit-Limit` | Requests allowed per window |
+| `X-RateLimit-Remaining` | Requests left in the current window |
+| `X-RateLimit-Reset` | Seconds until a request in the window expires and frees a slot |
+| `Retry-After` | On a 429 only: seconds to wait before the next request can succeed |
+
+Requests refused with a 429 still count toward the window, so retry no sooner than `Retry-After`.
 
 ## Players and timestamps
 

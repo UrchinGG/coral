@@ -2,14 +2,7 @@
     auto_https off
 }
 
-(site) {
-    encode zstd gzip
-    header /_astro/* Cache-Control "public, max-age=31536000, immutable"
-    try_files {path}.html {path} {path}/index.html
-    file_server
-}
-
-:8080 {
+(coral-api) {
     reverse_proxy {
         dynamic a {
             name coral-api
@@ -26,14 +19,69 @@
     }
 }
 
+(site) {
+    encode zstd gzip
+    header /_astro/* Cache-Control "public, max-age=31536000, immutable"
+    try_files {path}.html {path} {path}/index.html
+    file_server
+}
+
+(urchin) {
+    @account path /auth/* /me/*
+    handle @account {
+        import coral-api
+    }
+    handle /dashboard* {
+        reverse_proxy coral-admin:8080
+    }
+    @starfish_site path /starfish /starfish/*
+    handle @starfish_site {
+        uri strip_prefix /starfish
+        root * {args[1]}
+        import site
+    }
+    handle {
+        root * {args[0]}
+        import site
+    }
+}
+
+(starfish) {
+    @backend path /api/* /auth/*
+    handle @backend {
+        import coral-api
+    }
+    handle / {
+        redir {args[0]}/starfish permanent
+    }
+    handle {
+        redir {args[0]}/starfish{uri} permanent
+    }
+}
+
+:8080 {
+    @site_only {
+        path /auth/* /me/* /api/*
+        not path /api/v1/starfish/*
+    }
+    respond @site_only 404
+    import coral-api
+}
+
 http://urchin.gg {
-    root * /srv/web/live/urchin
-    import site
+    import urchin /srv/web/live/urchin /srv/web/live/starfish
 }
 
 http://starfish.urchin.gg {
-    root * /srv/web/live/starfish
-    import site
+    import starfish https://urchin.gg
+}
+
+http://admin.urchin.gg {
+    redir https://urchin.gg/dashboard{uri} permanent
+}
+
+http://starfish.hexze.dev {
+    redir https://urchin.gg/starfish{uri} permanent
 }
 
 http://*.urchin.gg {
@@ -42,12 +90,10 @@ http://*.urchin.gg {
     header X-Robots-Tag noindex
 
     handle @urchin {
-        root * /srv/web/previews/pr-{re.urchin.1}/urchin
-        import site
+        import urchin /srv/web/previews/pr-{re.urchin.1}/urchin /srv/web/previews/pr-{re.urchin.1}/starfish
     }
     handle @starfish {
-        root * /srv/web/previews/pr-{re.starfish.1}/starfish
-        import site
+        import starfish https://pr-{re.starfish.1}.urchin.gg
     }
     respond 404
 }

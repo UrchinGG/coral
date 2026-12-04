@@ -25,6 +25,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_HOME: /home/ci-runner/.cargo
+  RUSTUP_HOME: /home/ci-runner/.rustup
+  # Every cargo command holds this shared; .github/rust-toolchain.sh takes it exclusively.
+  RUST_LOCK: /tmp/coral-ci-rustup.lock
   REGISTRY: infra-vm:5000
   VM: debian@coral-vm.tailde25ae.ts.net
 
@@ -38,15 +42,16 @@ jobs:
       rust: ${{ steps.affected.outputs.rust }}
       packages: ${{ steps.affected.outputs.packages }}
       services: ${{ steps.affected.outputs.services }}
-      admin_panel: ${{ steps.affected.outputs.admin_panel }}
-      coral_web: ${{ steps.affected.outputs.coral_web }}
       web: ${{ steps.affected.outputs.web }}
+      replay: ${{ steps.affected.outputs.replay }}
       deploy: ${{ steps.affected.outputs.deploy }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
+      - run: echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+      - name: Update the shared Rust toolchain if a new stable is out
+        run: .github/rust-toolchain.sh
       - name: Find the last push that passed
         id: passed
         if: github.event_name == 'push'
@@ -58,7 +63,7 @@ jobs:
             | python3 -c 'import json, sys; runs = json.load(sys.stdin)["workflow_runs"]; print("sha=" + (runs[0]["head_sha"] if runs else ""))' \
             | tee -a "$GITHUB_OUTPUT"
       - id: affected
-        run: python3 .github/affected.py "$BASE" | tee -a "$GITHUB_OUTPUT"
+        run: flock -s "$RUST_LOCK" python3 .github/affected.py "$BASE" | tee -a "$GITHUB_OUTPUT"
         env:
           BASE: ${{ github.event.pull_request.base.sha || steps.passed.outputs.sha || github.event.before }}
           CLIENTS: ${{ inputs.clients }}
@@ -71,10 +76,8 @@ jobs:
     runs-on: [self-hosted, linux, coral]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-      - run: cargo fmt --all -- --check
+      - run: echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+      - run: flock -s "$RUST_LOCK" cargo fmt --all -- --check
 
   clippy:
     needs: changes
@@ -85,11 +88,9 @@ jobs:
       PACKAGES: ${{ needs.changes.outputs.packages }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - run: mkdir -p crates/coral-admin/ui/dist
-      - run: cargo clippy --all-targets $(printf -- '-p %s ' $PACKAGES)
+      - run: echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+      - run: mkdir -p web/sites/admin/dist
+      - run: flock -s "$RUST_LOCK" cargo clippy --all-targets $(printf -- '-p %s ' $PACKAGES)
 
   test:
     needs: changes
@@ -100,49 +101,33 @@ jobs:
       PACKAGES: ${{ needs.changes.outputs.packages }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - run: echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
       - uses: actions/setup-node@v4
         if: contains(env.PACKAGES, 'coral-admin')
         with:
           node-version: 22
-      - name: Build the admin panel that coral-admin's tests serve
+      - name: Build the admin site that coral-admin's tests serve
         if: contains(env.PACKAGES, 'coral-admin')
-        working-directory: crates/coral-admin/ui
-        run: npm ci && npm run build
-      - run: mkdir -p crates/coral-admin/ui/dist
-      - run: cargo test $(printf -- '-p %s ' $PACKAGES)
+        working-directory: web
+        run: npm ci && npm run build:admin
+      - run: mkdir -p web/sites/admin/dist
+      - run: flock -s "$RUST_LOCK" cargo test $(printf -- '-p %s ' $PACKAGES)
 
-  admin-panel:
+  replay:
     needs: changes
-    if: needs.changes.outputs.admin_panel == 'true'
+    if: needs.changes.outputs.replay == 'true'
     runs-on: [self-hosted, linux, coral]
     defaults:
       run:
-        working-directory: crates/coral-admin/ui
+        working-directory: replay
+    env:
+      CARGO_TARGET_DIR: /srv/ci/coral/replay
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - run: npm ci
-      - run: npm run build
-      - run: npm run lint
-      - run: npm test
-
-  coral-web:
-    needs: changes
-    if: needs.changes.outputs.coral_web == 'true'
-    runs-on: [self-hosted, linux, coral]
-    defaults:
-      run:
-        working-directory: coral-web
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - run: npm ci
-      - run: npm run build
+      - run: echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+      - run: flock -s "$RUST_LOCK" cargo fmt --all -- --check
+      - run: flock -s "$RUST_LOCK" cargo clippy --workspace --exclude xtask --target wasm32-unknown-unknown
+      - run: flock -s "$RUST_LOCK" cargo clippy -p xtask
 
   web:
     needs: changes
@@ -165,6 +150,13 @@ jobs:
           node-version: 22
       - run: npm ci
       - run: npx prettier --check .
+      - run: echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+      - name: Build the replay viewer
+        env:
+          CARGO_TARGET_DIR: /srv/ci/coral/replay
+        run: |
+          command -v wasm-pack >/dev/null || flock -x "$RUST_LOCK" cargo install wasm-pack --version 0.13.1 --locked
+          flock -s "$RUST_LOCK" npm run build:viewer
       - name: Build
         env:
           URCHIN_URL: ${{ github.event_name == 'pull_request' && format('https://pr-{0}.urchin.gg', github.event.pull_request.number) || 'https://urchin.gg' }}
@@ -196,13 +188,13 @@ jobs:
         run: |
           curl -fsS -X POST -H "Authorization: Bearer $GH_TOKEN" \
             "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
-            -d "{\"body\":\"Preview: https://pr-$PR.urchin.gg and https://pr-$PR-starfish.urchin.gg\"}"
+            -d "{\"body\":\"Preview: https://pr-$PR.urchin.gg (Starfish at /starfish)\"}"
 
   images:
     needs: changes
     if: >-
       github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
-      && (needs.changes.outputs.services != '' || needs.changes.outputs.coral_web == 'true')
+      && needs.changes.outputs.services != ''
     runs-on: [self-hosted, linux, coral]
     outputs:
       targets: ${{ steps.targets.outputs.targets }}
@@ -213,7 +205,7 @@ jobs:
       - name: Run this runner's build hook, if it has one
         run: '[ -z "${BUILD_HOOK:-}" ] || "$BUILD_HOOK"'
       - id: targets
-        run: echo "targets=$SERVICES${{ needs.changes.outputs.coral_web == 'true' && ' coral-web' || '' }}" | tee -a "$GITHUB_OUTPUT"
+        run: echo "targets=$SERVICES" | tee -a "$GITHUB_OUTPUT"
       - name: Build and push
         env:
           TARGETS: ${{ steps.targets.outputs.targets }}
@@ -227,7 +219,7 @@ jobs:
           done
 
   deploy:
-    needs: [changes, fmt, clippy, test, admin-panel, coral-web, images]
+    needs: [changes, fmt, clippy, test, web, images]
     if: >-
       !cancelled() && !contains(needs.*.result, 'failure')
       && github.event_name != 'pull_request' && github.ref == 'refs/heads/master'

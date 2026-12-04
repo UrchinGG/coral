@@ -6,10 +6,12 @@ use crate::{
     state::AppState,
 };
 
+pub mod access;
 pub mod batch;
 pub mod cubelify;
 pub mod guild;
 pub mod hypixel;
+pub mod links;
 pub mod minecraft_auth;
 pub mod player;
 pub mod resolve;
@@ -22,6 +24,7 @@ pub mod winstreaks;
 
 pub fn router(state: AppState) -> Router<AppState> {
     let public = Router::new()
+        .merge(access::router())
         .merge(player::public_router())
         .merge(batch::router())
         .merge(tags::router())
@@ -36,6 +39,7 @@ pub fn router(state: AppState) -> Router<AppState> {
     let internal = Router::new()
         .merge(player::internal_router())
         .merge(hypixel::router())
+        .merge(links::router())
         .merge(resolve::router())
         .merge(verify::router())
         .route_layer(middleware::from_fn_with_state(

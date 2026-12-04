@@ -46,19 +46,45 @@ impl DiscordResolver {
         }
     }
 
+    pub async fn is_recent_guild_member(&self, guild_id: u64, user_id: u64) -> Option<bool> {
+        let cache_key = guild_member_cache_key(guild_id, user_id);
+        if self.redis.clone().exists(&cache_key).await.unwrap_or(false) {
+            return Some(true);
+        }
+        let member = self.is_guild_member(guild_id, user_id).await;
+        if member == Some(true) {
+            let _: Result<(), _> = self
+                .redis
+                .clone()
+                .set_ex(&cache_key, 1, CACHE_TTL_SECS)
+                .await;
+        }
+        member
+    }
+
     pub async fn resolve_username(&self, user_id: u64) -> Option<String> {
         self.resolve_profile(user_id)
             .await
             .map(|profile| profile.username)
     }
 
+    /// Skips the cache: a link proof must match the name the user holds now, not
+    /// one they gave up minutes ago.
+    pub async fn current_username(&self, user_id: u64) -> Option<String> {
+        self.fetch_profile(user_id)
+            .await
+            .map(|profile| profile.username)
+    }
+
     pub async fn resolve_profile(&self, user_id: u64) -> Option<DiscordProfile> {
-        let cache_key = format!("cache:discord:profile:{user_id}");
-
-        if let Some(cached) = self.cached_profile(&cache_key).await {
-            return Some(cached);
+        match self.cached_profile(&profile_cache_key(user_id)).await {
+            Some(cached) => Some(cached),
+            None => self.fetch_profile(user_id).await,
         }
+    }
 
+    async fn fetch_profile(&self, user_id: u64) -> Option<DiscordProfile> {
+        let cache_key = profile_cache_key(user_id);
         let profile = self
             .http
             .get(format!("https://discord.com/api/v10/users/{user_id}"))
@@ -85,6 +111,14 @@ impl DiscordResolver {
         let json = self.redis.clone().get::<_, String>(cache_key).await.ok()?;
         serde_json::from_str(&json).ok()
     }
+}
+
+fn profile_cache_key(user_id: u64) -> String {
+    format!("cache:discord:profile:{user_id}")
+}
+
+fn guild_member_cache_key(guild_id: u64, user_id: u64) -> String {
+    format!("cache:discord:guild_member:{guild_id}:{user_id}")
 }
 
 #[cfg(test)]

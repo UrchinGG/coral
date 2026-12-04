@@ -1,0 +1,244 @@
+---
+import LegalPage from "@shared/components/LegalPage.astro";
+import { DISCORD_URL } from "@shared/links";
+import Layout from "@/layouts/Layout.astro";
+---
+
+<Layout
+  title="Privacy Policy"
+  description="What data Urchin collects, why, and how long it keeps it"
+>
+  <LegalPage title="Privacy Policy" updated="November 30, 2026">
+    <p>
+      This Privacy Policy explains what information the Urchin team ("we", "us"
+      or "our") collects when you use Urchin, including the Urchin Discord bot,
+      the Urchin blacklist, the Urchin API and the urchin.gg website (together,
+      the "Service"), and what we do with it. Starfish purchases are handled by
+      PayNow, whose own privacy policy covers your payment details.
+    </p>
+
+    <section>
+      <h2>1. Information We Collect</h2>
+
+      <h3>Your Discord account</h3>
+      <p>
+        When you use the bot or sign in on urchin.gg, we receive your Discord
+        user ID and username. We only ask Discord for the <code>identify</code>{" "}
+        scope: we never see your email address, password or list of servers.
+      </p>
+
+      <h3>Linked Minecraft accounts</h3>
+      <p>
+        When you link a Minecraft account, we store its UUID and the history of
+        accounts you have linked and unlinked. We verify ownership through
+        Mojang's authentication servers; we never see your Microsoft or Mojang
+        password.
+      </p>
+
+      <h3>Tags, reports and moderation</h3>
+      <p>
+        When you tag a player, we store the tag, its reason, any evidence you
+        submit, and your Discord ID as its author. Evidence is posted in threads
+        on our Discord server and is stored by Discord. We also keep records of
+        staff reviews and votes, strikes issued to members, and appeals.
+      </p>
+
+      <h3>Players who are looked up or tagged</h3>
+      <p>
+        The Service processes information about Minecraft players whether or not
+        they use Urchin: their UUID and username, public statistics and guild
+        membership from the Hypixel API, tags placed on them, and snapshots of
+        their statistics over time so that changes can be tracked.
+      </p>
+
+      <h3>Discord servers</h3>
+      <p>
+        When the bot is added to a server, we store the server's ID and the
+        settings its administrators choose, such as link roles, role rules and
+        nickname templates. The bot does not request access to the content of
+        messages in your server.
+      </p>
+
+      <h3>API and website usage</h3>
+      <p>
+        When you call the API or use urchin.gg, we log each request: your IP
+        address, approximate country, user agent, the request's method, path,
+        query, headers and body, the players it looked up, the response status
+        and timing, and the API key used. For each API key we also record which
+        IP addresses and user agents have used it and when, so we can detect
+        shared or stolen keys.
+      </p>
+    </section>
+
+    <section>
+      <h2>2. Cookies and Local Storage</h2>
+      <p>
+        Signing in on urchin.gg sets a session cookie that keeps you signed in,
+        and a short-lived cookie (ten minutes) that protects the sign-in flow.
+        The replay viewer stores your display preferences in your browser's
+        local storage. We do not use advertising or analytics trackers.
+      </p>
+      <p>
+        Replay files you open in the replay viewer are read in your browser and
+        are not uploaded to us. To draw player skins, your browser loads them
+        directly from Mojang's texture servers, which see your IP address.
+      </p>
+    </section>
+
+    <section>
+      <h2>3. How We Use Information</h2>
+      <ul>
+        <li>
+          to run the Service: link accounts, show stats and tags, and answer API
+          requests;
+        </li>
+        <li>
+          to maintain the blacklist: review tags, handle appeals and keep a
+          record of past decisions;
+        </li>
+        <li>
+          to enforce rate limits and our <a href="/terms">Terms of Service</a>,
+          including detecting shared keys, abusive reports and attacks;
+        </li>
+        <li>to debug problems and understand how the Service is used; and</li>
+        <li>to respond to you when you contact us.</li>
+      </ul>
+      <p>We do not sell your information or use it for advertising.</p>
+    </section>
+
+    <section>
+      <h2>4. Legal Bases</h2>
+      <p>
+        Where laws such as the GDPR apply, we rely on the following legal bases:
+      </p>
+      <ul>
+        <li>
+          <strong>Providing the Service</strong> you asked for: your Discord
+          account, linked Minecraft accounts, API keys and server settings.
+        </li>
+        <li>
+          <strong>Our legitimate interest</strong> in keeping an accurate
+          blacklist and preventing cheating: tags, evidence, moderation records,
+          and information about Minecraft players who do not use Urchin.
+        </li>
+        <li>
+          <strong>Our legitimate interest</strong> in securing the Service and
+          preventing abuse: request logs and the IP addresses and user agents
+          seen on API keys.
+        </li>
+      </ul>
+    </section>
+
+    <section>
+      <h2>5. What Others Can See</h2>
+      <p>
+        The blacklist is meant to be shared. Tags, their reasons and their dates
+        are visible to other users through the bot, the API and Starfish. A
+        tag's author is shown alongside it unless the author chose to hide their
+        name, in which case only staff can see it. Your linked Minecraft
+        accounts are visible to staff and, where a server has configured the bot
+        to do so, reflected in your roles and nickname on that server.
+      </p>
+    </section>
+
+    <section>
+      <h2>6. Service Providers</h2>
+      <p>
+        We rely on a small number of providers to run the Service: Discord (the
+        bot, sign-in and evidence threads), Cloudflare (network delivery and
+        protection, which sees request metadata such as your IP address), the
+        Hypixel API and Mojang (player data and account verification). We share
+        only what each needs to do its job. We may also disclose information if
+        required by law or to protect the Service and its users.
+      </p>
+      <p>
+        We run our own servers, located in the United States. If you use the
+        Service from elsewhere, your information is transferred to and processed
+        in the United States.
+      </p>
+    </section>
+
+    <section>
+      <h2>7. How Long We Keep It</h2>
+      <ul>
+        <li>
+          <strong>Request logs</strong>, including IP addresses, headers and
+          bodies: 14 days.
+        </li>
+        <li>
+          <strong>Aggregated usage statistics</strong> per API key: up to 400
+          days.
+        </li>
+        <li>
+          <strong>Account data</strong>, linked accounts and the IP addresses
+          and user agents seen on your API keys: while your account exists.
+        </li>
+        <li>
+          <strong>Tags, reviews, strikes and appeals</strong>: as long as they
+          are needed to keep the blacklist accurate and prevent abuse, which can
+          outlast your account.
+        </li>
+      </ul>
+    </section>
+
+    <section>
+      <h2>8. Your Choices and Rights</h2>
+      <p>
+        You can unlink Minecraft accounts and manage your API keys from your
+        dashboard. You can ask us for a copy of the information we hold about
+        you, to correct it or to delete your account by opening a ticket in the{" "}
+        <a href={DISCORD_URL}>Urchin Discord</a>. Depending on where you live,
+        you may have further rights under laws such as the GDPR, and you can
+        complain to your local data protection authority. We respond to requests
+        within 30 days.
+      </p>
+      <p>
+        Some records are kept even after a deletion request, where we have a
+        legitimate interest in doing so: in particular, tags on Minecraft
+        players and the moderation history behind them, since removing them
+        would let the blacklist be evaded. We still consider every such request
+        individually, including from Minecraft players who do not use Urchin:
+        you can object to how we process information about you or ask us to
+        erase it, and we will weigh your request against the purpose of the
+        blacklist rather than refuse it automatically. If you believe a tag
+        about you is wrong, appeal it as described in our{" "}
+        <a href="/terms">Terms of Service</a>.
+      </p>
+    </section>
+
+    <section>
+      <h2>9. Security</h2>
+      <p>
+        We protect your information with access controls and encrypted
+        connections, and limit staff access to what they need. No service is
+        perfectly secure, so please keep your API keys private.
+      </p>
+    </section>
+
+    <section>
+      <h2>10. Children</h2>
+      <p>
+        The Service is not intended for anyone under 13 or under the minimum age
+        to hold a Discord account in their country.
+      </p>
+    </section>
+
+    <section>
+      <h2>11. Changes</h2>
+      <p>
+        We may update this Privacy Policy from time to time. The date of the
+        current version is shown above.
+      </p>
+    </section>
+
+    <section>
+      <h2>12. Contact</h2>
+      <p>
+        For privacy questions or requests, open a ticket in the{" "}
+        <a href={DISCORD_URL}>Urchin Discord</a>. This is the only way to
+        contact us, and being banned from the server removes it, as set out in
+        our <a href="/terms">Terms of Service</a>.
+      </p>
+    </section>
+  </LegalPage>
+</Layout>

@@ -246,12 +246,14 @@ async fn authorize_download(
     headers: &axum::http::HeaderMap,
     query: &DownloadQuery,
 ) -> Result<(), ApiError> {
-    let repo = database::StarfishRepository::new(state.db.pool());
     if let Some((token, hwid, signature)) = starfish_session_headers(headers) {
         super::auth::validate_hwid(&hwid)?;
-        session_auth::resolve_verified_session(&repo, &token, &hwid, &signature).await?;
+        let ip = crate::reqlog::client_ip(headers);
+        session_auth::resolve_verified_session(state, ip, &token, &hwid, &signature).await?;
         return Ok(());
     }
+
+    let repo = database::StarfishRepository::new(state.db.pool());
 
     if let Some(signed_in) = web::session::current_user(state, headers).await {
         return require_license(repo.get_user_by_discord_id(signed_in.discord_id).await?);
@@ -287,6 +289,18 @@ fn starfish_session_headers(headers: &axum::http::HeaderMap) -> Option<(String, 
         get("X-Starfish-HWID")?,
         get("X-Starfish-Signature")?,
     ))
+}
+
+/// The latest public release's tag, or None when Starfish or GitHub can't answer.
+pub(crate) async fn latest_version(state: &AppState) -> Option<String> {
+    let config = require_starfish(state).ok()?;
+    match fetch_latest_release(&config).await {
+        Ok(release) => Some(release.tag_name),
+        Err(error) => {
+            tracing::warn!("could not read the latest Starfish release: {error:?}");
+            None
+        }
+    }
 }
 
 pub(super) async fn fetch_latest_release(

@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use anyhow::Result;
 use serenity::all::*;
 
@@ -8,8 +10,12 @@ use database::{
 use crate::{
     framework::{AccessRank, AccessRankExt, Data},
     interact::{self, section_text},
-    utils::{format_number, generate_api_key, resolve_username, separator, standing_view, text},
+    utils::{
+        format_number, generate_api_key, resolve_username_or_fetch, separator, standing_view, text,
+    },
 };
+
+const NAME_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub fn register() -> CreateCommand<'static> {
     CreateCommand::new("dashboard").description("View your account dashboard and settings")
@@ -173,7 +179,12 @@ pub(crate) async fn build_dashboard_view(
     parts.push(separator());
     match &member.uuid {
         Some(uuid) => {
-            let username = resolve_username(uuid, data).await;
+            // The reply is not deferred: a slow name lookup shows the UUID instead.
+            let username =
+                tokio::time::timeout(NAME_LOOKUP_TIMEOUT, resolve_username_or_fetch(uuid, data))
+                    .await
+                    .ok()
+                    .flatten();
             let name = username.as_deref().unwrap_or(uuid);
             parts.push(CreateContainerComponent::Section(CreateSection::new(
                 vec![section_text(&format!("### Account\n**{name}**\n-# {uuid}"))],
