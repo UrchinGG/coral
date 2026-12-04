@@ -76,6 +76,7 @@ async fn init_data() -> Result<Data> {
         skin_provider,
         owner_ids: parse_owner_ids(),
         home_guild_id: parse_guild_id("HOME_GUILD_ID"),
+        guild_member_counts: Arc::new(Mutex::new(HashMap::new())),
         blacklist_channel_id,
         mod_channel_id,
         review_forum_id,
@@ -97,6 +98,7 @@ async fn init_data() -> Result<Data> {
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0),
         info_cache: Arc::new(Mutex::new(Default::default())),
+        leaderboard_cache: Arc::new(Mutex::new(Default::default())),
     })
 }
 

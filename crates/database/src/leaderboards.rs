@@ -1,0 +1,375 @@
+use chrono::{DateTime, Utc};
+use sqlx::{FromRow, PgPool};
+
+use crate::blacklist::tag_ends_sql;
+
+const PERSONAL_KEY: i16 = 1;
+const DEVELOPER_KEY: i16 = 2;
+const CALLER_LIMIT: i16 = 1;
+const AUTH: i16 = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Leaderboard {
+    Taggers,
+    Requesters,
+    Voters,
+    CorrectVotes,
+    AcceptedReviews,
+    StaffResolutions,
+}
+
+impl Leaderboard {
+    pub const ALL: [Self; 6] = [
+        Self::Taggers,
+        Self::Requesters,
+        Self::Voters,
+        Self::CorrectVotes,
+        Self::AcceptedReviews,
+        Self::StaffResolutions,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Taggers => "taggers",
+            Self::Requesters => "requesters",
+            Self::Voters => "voters",
+            Self::CorrectVotes => "correct",
+            Self::AcceptedReviews => "accepted",
+            Self::StaffResolutions => "staff",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|board| board.key() == key)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Taggers => "Top Taggers",
+            Self::Requesters => "Top Requesters",
+            Self::Voters => "Top Voters",
+            Self::CorrectVotes => "Most Correct Votes",
+            Self::AcceptedReviews => "Most Accepted Reviews",
+            Self::StaffResolutions => "Top Staff Reviewers",
+        }
+    }
+
+    pub fn note(self) -> Option<&'static str> {
+        match self {
+            Self::Taggers => Some("Active tags only"),
+            Self::CorrectVotes => Some("Votes that matched the review's outcome"),
+            Self::StaffResolutions => Some("Reviews resolved by staff"),
+            _ => None,
+        }
+    }
+
+    pub fn supports_periods(self) -> bool {
+        self != Self::CorrectVotes
+    }
+
+    pub fn supports_tag_filter(self) -> bool {
+        self == Self::Taggers
+    }
+
+    fn ranking_sql(self, windowed: bool) -> String {
+        match self {
+            Self::Taggers => format!(
+                "{}
+                 SELECT author, COUNT(*) FROM ends
+                 WHERE state = 'active' AND ($3::text IS NULL OR tag_type = $3)
+                 GROUP BY author",
+                tag_ends_sql("e.author IS NOT NULL AND e.author <> 0", "$1")
+            ),
+            Self::Requesters if windowed => format!(
+                "SELECT m.discord_id, SUM(c.requests)::bigint FROM api_caller_hour c
+                 JOIN members m ON m.id = c.member_id
+                 WHERE c.hour >= $1 AND c.key_kind IN ({PERSONAL_KEY}, {DEVELOPER_KEY})
+                   AND c.cause NOT IN ({CALLER_LIMIT}, {AUTH})
+                 GROUP BY m.discord_id"
+            ),
+            Self::Requesters => {
+                "SELECT m.discord_id, m.request_count + COALESCE(d.request_count, 0)
+                 FROM members m LEFT JOIN developer_keys d ON d.member_id = m.id
+                 WHERE m.request_count + COALESCE(d.request_count, 0) > 0
+                   AND $1::timestamptz IS NOT NULL"
+                    .into()
+            }
+            Self::Voters => "SELECT voter_id, COUNT(DISTINCT review_id) FROM review_vote
+                 WHERE disposition <> 'voided' AND cast_at >= $1
+                 GROUP BY voter_id"
+                .into(),
+            Self::CorrectVotes => "SELECT discord_id, accurate_verdicts FROM members
+                 WHERE accurate_verdicts > 0 AND $1::timestamptz IS NOT NULL"
+                .into(),
+            Self::AcceptedReviews => "SELECT submitter_id, COUNT(*) FROM review
+                 WHERE status = 'accepted' AND COALESCE(resolved_at, created_at) >= $1
+                 GROUP BY submitter_id"
+                .into(),
+            Self::StaffResolutions => "SELECT resolved_by, COUNT(*) FROM review
+                 WHERE staff_resolved AND resolved_by IS NOT NULL
+                   AND status IN ('accepted', 'rejected') AND resolved_at >= $1
+                 GROUP BY resolved_by"
+                .into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct LeaderboardRow {
+    pub discord_id: i64,
+    pub total: i64,
+    pub username: Option<String>,
+}
+
+pub struct LeaderboardRepository<'a> {
+    pool: &'a PgPool,
+}
+
+impl<'a> LeaderboardRepository<'a> {
+    pub fn new(pool: &'a PgPool) -> Self {
+        Self { pool }
+    }
+
+    pub async fn top(
+        &self,
+        board: Leaderboard,
+        since: Option<DateTime<Utc>>,
+        tag_type: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<LeaderboardRow>, sqlx::Error> {
+        let sql = format!(
+            "WITH ranked (discord_id, total) AS ({} ORDER BY 2 DESC LIMIT $2)
+             SELECT r.discord_id, r.total, c.username
+             FROM ranked r LEFT JOIN discord_username_cache c USING (discord_id)
+             ORDER BY r.total DESC",
+            board.ranking_sql(since.is_some())
+        );
+        let query = sqlx::query_as(&sql)
+            .bind(since.unwrap_or(DateTime::UNIX_EPOCH))
+            .bind(limit);
+        let query = if board.supports_tag_filter() {
+            query.bind(tag_type)
+        } else {
+            query
+        };
+        query.fetch_all(self.pool).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Duration;
+
+    use super::*;
+    use crate::BlacklistRepository;
+
+    async fn test_pool() -> Option<PgPool> {
+        dotenvy::dotenv().ok();
+        PgPool::connect(&std::env::var("DATABASE_URL").ok()?)
+            .await
+            .ok()
+    }
+
+    #[tokio::test]
+    async fn a_period_only_counts_tags_placed_inside_it() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let author = 930_000_000_000_000_000 + Utc::now().timestamp_subsec_nanos() as i64;
+        for days_ago in [1, 2, 40] {
+            sqlx::query(
+                "INSERT INTO player_events (uuid, kind, tag_type, reason, author, ts)
+                 VALUES ($1, 'tag_set', 'sniper', 'r', $2, NOW() - make_interval(days => $3))",
+            )
+            .bind(format!("lb{author:x}{days_ago}"))
+            .bind(author)
+            .bind(days_ago)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let repo = LeaderboardRepository::new(&pool);
+        let count_for = |rows: Vec<LeaderboardRow>| {
+            rows.into_iter()
+                .find(|row| row.discord_id == author)
+                .map(|row| row.total)
+        };
+        let weekly = repo
+            .top(
+                Leaderboard::Taggers,
+                Some(Utc::now() - Duration::days(7)),
+                None,
+                1000,
+            )
+            .await
+            .unwrap();
+        let all_time = repo
+            .top(Leaderboard::Taggers, None, None, 1000)
+            .await
+            .unwrap();
+
+        assert_eq!(count_for(weekly), Some(2));
+        assert_eq!(count_for(all_time), Some(3));
+    }
+
+    #[tokio::test]
+    async fn taggers_count_only_tags_that_are_still_active() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let author = 940_000_000_000_000_000 + Utc::now().timestamp_subsec_nanos() as i64;
+        let other = author + 1;
+        let player = |name: &str| format!("lb{author:x}{name}");
+        let tags = BlacklistRepository::new(&pool);
+        let place = |uuid: String, days_ago: i32, expires_in_days: Option<i32>| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO player_events (uuid, kind, tag_type, reason, author, ts, expires_at)
+                     VALUES ($1, 'tag_set', 'sniper', 'r', $2, NOW() - make_interval(days => $3),
+                             NOW() + make_interval(days => $4))",
+                )
+                .bind(uuid)
+                .bind(author)
+                .bind(days_ago)
+                .bind(expires_in_days)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        };
+        let overwrite = |uuid: String, by: i64| {
+            let tags = &tags;
+            async move {
+                tags.overwrite_event(
+                    &uuid,
+                    "sniper",
+                    "replays_needed",
+                    "r",
+                    false,
+                    None,
+                    None,
+                    None,
+                    Some(by),
+                    None,
+                    &[],
+                    None,
+                )
+                .await
+                .unwrap();
+            }
+        };
+
+        place(player("kept"), 1, None).await;
+        place(player("expiring"), 1, Some(30)).await;
+        place(player("edited"), 1, None).await;
+        overwrite(player("edited"), author).await;
+        place(player("oldedit"), 40, None).await;
+        overwrite(player("oldedit"), author).await;
+        place(player("taken"), 1, None).await;
+        overwrite(player("taken"), other).await;
+        place(player("expired"), 2, Some(-1)).await;
+        place(player("removed"), 1, None).await;
+        tags.remove_event(&player("removed"), "sniper", Some(author))
+            .await
+            .unwrap();
+
+        let repo = LeaderboardRepository::new(&pool);
+        let count_with_tag = async |who: i64, since: Option<DateTime<Utc>>, tag: Option<&str>| {
+            repo.top(Leaderboard::Taggers, since, tag, 1000)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|row| row.discord_id == who)
+                .map(|row| row.total)
+        };
+        let count =
+            async |who: i64, since: Option<DateTime<Utc>>| count_with_tag(who, since, None).await;
+        let week = Some(Utc::now() - Duration::days(7));
+
+        assert_eq!(count(author, None).await, Some(4));
+        assert_eq!(count(author, week).await, Some(3));
+        assert_eq!(count(other, week).await, Some(1));
+        assert_eq!(count_with_tag(author, None, Some("sniper")).await, Some(2));
+        assert_eq!(
+            count_with_tag(author, None, Some("replays_needed")).await,
+            Some(2)
+        );
+        assert_eq!(count_with_tag(author, None, Some("caution")).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_requests_window_counts_only_requests_the_counters_would() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let discord_id = 950_000_000_000_000_000 + Utc::now().timestamp_subsec_nanos() as i64;
+        let (member_id,): (i64,) =
+            sqlx::query_as("INSERT INTO members (discord_id) VALUES ($1) RETURNING id")
+                .bind(discord_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let rows = [
+            (1, PERSONAL_KEY, 0, 5),
+            (1, DEVELOPER_KEY, 0, 7),
+            (1, PERSONAL_KEY, CALLER_LIMIT, 100),
+            (1, PERSONAL_KEY, AUTH, 100),
+            (40, PERSONAL_KEY, 0, 1000),
+        ];
+        for (days_ago, key_kind, cause, requests) in rows {
+            sqlx::query(
+                "INSERT INTO api_caller_hour (hour, key_kind, member_id, service, method,
+                     status, cause, requests, latency_sum_ms, subjects)
+                 VALUES (date_trunc('hour', NOW()) - make_interval(days => $1), $2, $3, 0,
+                     'GET', 200, $4, $5, 0, 0)",
+            )
+            .bind(days_ago)
+            .bind(key_kind)
+            .bind(member_id)
+            .bind(cause)
+            .bind(requests)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let week = LeaderboardRepository::new(&pool)
+            .top(
+                Leaderboard::Requesters,
+                Some(Utc::now() - Duration::days(7)),
+                None,
+                1000,
+            )
+            .await
+            .unwrap();
+        let total = week
+            .into_iter()
+            .find(|row| row.discord_id == discord_id)
+            .map(|row| row.total);
+        assert_eq!(total, Some(12));
+    }
+
+    #[test]
+    fn request_codes_match_reqlog() {
+        assert_eq!(PERSONAL_KEY, reqlog::KeyKind::Personal.code());
+        assert_eq!(DEVELOPER_KEY, reqlog::KeyKind::Developer.code());
+        assert_eq!(CALLER_LIMIT, reqlog::Cause::CallerLimit.code());
+        assert_eq!(AUTH, reqlog::Cause::Auth.code());
+    }
+
+    #[tokio::test]
+    async fn every_board_query_runs() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let repo = LeaderboardRepository::new(&pool);
+        for board in Leaderboard::ALL {
+            repo.top(board, None, None, 10).await.unwrap();
+            repo.top(board, Some(Utc::now()), Some("sniper"), 10)
+                .await
+                .unwrap();
+        }
+    }
+}

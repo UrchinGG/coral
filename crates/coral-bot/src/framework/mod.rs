@@ -52,12 +52,14 @@ pub struct Data {
     pub session_images: Arc<Mutex<HashMap<String, SessionCacheEntry<Bedwars>>>>,
     pub session_duels_images: Arc<Mutex<HashMap<String, SessionCacheEntry<Duels>>>>,
     pub home_guild_id: Option<GuildId>,
+    pub guild_member_counts: Arc<Mutex<HashMap<GuildId, u64>>>,
     pub pending_overwrites: Arc<Mutex<HashMap<String, PendingOverwrite>>>,
     pub guide_thread_id: Arc<RwLock<Option<u64>>>,
     pub sync_cooldowns: Arc<Mutex<HashMap<UserId, Instant>>>,
     pub active_interactions: Arc<std::sync::atomic::AtomicUsize>,
     pub started_at: i64,
     pub info_cache: Arc<Mutex<commands::admin::info::InfoCache>>,
+    pub leaderboard_cache: Arc<Mutex<commands::user::leaderboard::LeaderboardCache>>,
 }
 
 impl Data {
@@ -164,6 +166,7 @@ impl Handler {
             commands::user::dashboard::register(),
             commands::user::help::register(),
             commands::admin::info::register(),
+            commands::user::leaderboard::register(),
             commands::admin::manage::register(),
             commands::admin::strike::register(),
             commands::blacklist::evidence_post::confirm::register(),
@@ -241,6 +244,7 @@ impl Handler {
             "dashboard" => commands::user::dashboard::run(ctx, command, &self.data).await,
             "help" => commands::user::help::run(ctx, command, &self.data).await,
             "info" => commands::admin::info::run(ctx, command, &self.data).await,
+            "leaderboard" => commands::user::leaderboard::run(ctx, command, &self.data).await,
             "manage" => commands::admin::manage::run(ctx, command, &self.data).await,
             "strike" => commands::admin::strike::run(ctx, command, &self.data).await,
             "confirm" => {
@@ -360,17 +364,14 @@ impl Handler {
                 )
                 .await
             }
-            "info_taggers" => {
-                commands::admin::info::handle_taggers(ctx, component, &self.data).await
-            }
             "prestige_color_codes" => {
                 commands::stats::prestiges::handle_color_codes(ctx, component, &self.data).await
             }
             _ if id.starts_with("guild_pg:") => {
                 commands::blacklist::guild::handle_page(ctx, component, &self.data).await
             }
-            _ if id.starts_with("info_page:") => {
-                commands::admin::info::handle_page(ctx, component, &self.data).await
+            _ if id.starts_with(commands::user::leaderboard::SELECT_PREFIX) => {
+                commands::user::leaderboard::handle_select(ctx, component, &self.data).await
             }
             "help_button" => {
                 commands::user::help::handle_help_button(ctx, component, &self.data).await
@@ -799,6 +800,20 @@ impl EventHandler for Handler {
                 // Ready fires again after every session invalidation; the tasks must not stack.
                 self.background_started
                     .call_once(|| self.start_background_tasks(ctx));
+            }
+            FullEvent::GuildCreate { guild, .. } => {
+                self.data
+                    .guild_member_counts
+                    .lock()
+                    .unwrap()
+                    .insert(guild.id, guild.member_count);
+            }
+            FullEvent::GuildDelete { incomplete, .. } if !incomplete.unavailable => {
+                self.data
+                    .guild_member_counts
+                    .lock()
+                    .unwrap()
+                    .remove(&incomplete.id);
             }
             FullEvent::ThreadCreate { thread, .. } => {
                 commands::blacklist::evidence_post::index::on_thread_create(
