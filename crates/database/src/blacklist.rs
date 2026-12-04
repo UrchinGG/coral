@@ -40,6 +40,10 @@ pub enum OverwriteOutcome {
 
 const COLS: &str = "id, uuid, kind, tag_type, reason, hide_username, expires_at, reviewed_by, author, displaced_author, ts";
 
+const COUNTS_AS_NEW_TAG: &str = "(e.displaced_author IS NOT NULL OR NOT EXISTS (
+    SELECT 1 FROM player_events c
+    WHERE c.uuid = e.uuid AND c.kind = 'tag_clear' AND c.ts = e.ts AND c.id < e.id))";
+
 pub struct BlacklistRepository<'a> {
     pool: &'a PgPool,
 }
@@ -384,36 +388,23 @@ impl<'a> BlacklistRepository<'a> {
         since: Option<DateTime<Utc>>,
         limit: i64,
     ) -> Result<Vec<(i64, i64)>, sqlx::Error> {
-        match since {
-            Some(ts) => {
-                sqlx::query_as(
-                    "SELECT author, COUNT(*) FROM player_events
-                 WHERE kind = 'tag_set' AND author IS NOT NULL AND author <> 0 AND ts >= $1
-                 GROUP BY author ORDER BY COUNT(*) DESC LIMIT $2",
-                )
-                .bind(ts)
-                .bind(limit)
-                .fetch_all(self.pool)
-                .await
-            }
-            None => {
-                sqlx::query_as(
-                    "SELECT author, COUNT(*) FROM player_events
-                 WHERE kind = 'tag_set' AND author IS NOT NULL AND author <> 0
-                 GROUP BY author ORDER BY COUNT(*) DESC LIMIT $1",
-                )
-                .bind(limit)
-                .fetch_all(self.pool)
-                .await
-            }
-        }
+        sqlx::query_as(&format!(
+            "SELECT e.author, COUNT(*) FROM player_events e
+             WHERE e.kind = 'tag_set' AND e.author IS NOT NULL AND e.author <> 0
+               AND ($1::timestamptz IS NULL OR e.ts >= $1) AND {COUNTS_AS_NEW_TAG}
+             GROUP BY e.author ORDER BY COUNT(*) DESC LIMIT $2",
+        ))
+        .bind(since)
+        .bind(limit)
+        .fetch_all(self.pool)
+        .await
     }
 
     pub async fn count_events_by_author(&self, author: i64) -> Result<i64, sqlx::Error> {
-        let (count,): (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM player_events
-             WHERE author = $1 AND kind = 'tag_set'",
-        )
+        let (count,): (i64,) = sqlx::query_as(&format!(
+            "SELECT COUNT(*) FROM player_events e
+             WHERE e.author = $1 AND e.kind = 'tag_set' AND {COUNTS_AS_NEW_TAG}",
+        ))
         .bind(author)
         .fetch_one(self.pool)
         .await?;
@@ -576,6 +567,58 @@ mod tests {
             return;
         };
         assert_eq!((new.author, new.displaced_author), (Some(111), None));
+    }
+
+    fn fresh_author() -> i64 {
+        -(Utc::now().timestamp_nanos_opt().unwrap() % 1_000_000_000_000)
+    }
+
+    async fn tag_count_after_overwrite(by_original: bool) -> Option<(i64, i64)> {
+        let pool = test_pool().await?;
+        let repo = BlacklistRepository::new(&pool);
+        let original = fresh_author();
+        let other = original - 1;
+        let uuid = format!("tc{:030x}", Utc::now().timestamp_nanos_opt().unwrap());
+        repo.add_event(&uuid, "sniper", "r", false, None, None, Some(original), &[])
+            .await
+            .unwrap();
+        let tag_author = if by_original { original } else { other };
+        repo.overwrite_event(
+            &uuid,
+            "sniper",
+            "replays_needed",
+            "r",
+            false,
+            None,
+            None,
+            None,
+            Some(tag_author),
+            None,
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        Some((
+            repo.count_events_by_author(original).await.unwrap(),
+            repo.count_events_by_author(other).await.unwrap(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn replacing_a_tag_under_its_author_is_not_a_new_tag() {
+        let Some(counts) = tag_count_after_overwrite(true).await else {
+            return;
+        };
+        assert_eq!(counts, (1, 0));
+    }
+
+    #[tokio::test]
+    async fn taking_over_a_tag_counts_for_the_new_author() {
+        let Some(counts) = tag_count_after_overwrite(false).await else {
+            return;
+        };
+        assert_eq!(counts, (1, 1));
     }
 
     #[tokio::test]
