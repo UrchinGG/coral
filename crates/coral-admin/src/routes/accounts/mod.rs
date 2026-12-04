@@ -20,6 +20,7 @@ mod profile;
 mod rail;
 mod requests;
 mod starfish;
+mod tag_outcomes;
 #[cfg(test)]
 pub mod test_db;
 mod timeline;
@@ -60,6 +61,10 @@ pub fn router() -> Router<AppState> {
         .route("/{discord_id}/lookups/top", get(lookups::top))
         .route("/{discord_id}/lookups", get(lookups::stream))
         .route("/{discord_id}/timeline", get(timeline::timeline))
+        .route(
+            "/{discord_id}/tag-outcomes",
+            get(tag_outcomes::tag_outcomes),
+        )
         .route("/{discord_id}/keys", get(rail::keys))
         .route("/{discord_id}/limits", get(rail::limits))
         .route("/{discord_id}/waste", get(rail::waste))

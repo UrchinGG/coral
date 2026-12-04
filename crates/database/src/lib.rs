@@ -34,7 +34,9 @@ mod transfer;
 pub use access::AccessRank;
 pub use accounts::{AccountRepository, LinkRole, MinecraftAccount};
 pub use admin_actions::{AdminAction, AdminActionRepository};
-pub use blacklist::{AddOutcome, BlacklistRepository, LockState, OverwriteOutcome, PlayerEvent};
+pub use blacklist::{
+    AddOutcome, BlacklistRepository, LockState, OverwriteOutcome, PlayerEvent, TagOutcomes,
+};
 pub use cache::{CacheRepository, SnapshotResult, calculate_delta, reconstruct};
 pub use delta::session_delta;
 pub use developer_keys::{DeveloperKey, DeveloperKeyRepository, permissions};
