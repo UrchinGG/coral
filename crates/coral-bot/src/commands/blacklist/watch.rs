@@ -26,6 +26,11 @@ pub fn register() -> CreateCommand<'static> {
             .min_int_value(0)
             .max_int_value(365),
         )
+        .add_option(CreateCommandOption::new(
+            CommandOptionType::Boolean,
+            "hide",
+            "Hide your username",
+        ))
 }
 
 pub async fn run(ctx: &Context, command: &CommandInteraction, data: &Data) -> Result<()> {
@@ -79,6 +84,9 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, data: &Data) -> Re
             _ => None,
         })
         .unwrap_or(DEFAULT_EXPIRY_DAYS);
+    let hide = opts
+        .iter()
+        .any(|o| matches!((&*o.name, &o.value), ("hide", ResolvedValue::Boolean(true))));
 
     let player_info = match data.api.resolve(player).await {
         Ok(info) => info,
@@ -99,7 +107,7 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, data: &Data) -> Re
             "",
             discord_id as i64,
             rank.to_level(),
-            false,
+            hide,
             None,
             expires_at,
         )
