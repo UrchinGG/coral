@@ -433,17 +433,6 @@ impl<'a> BlacklistRepository<'a> {
         Ok(count)
     }
 
-    pub async fn count_events_by_author(&self, author: i64) -> Result<i64, sqlx::Error> {
-        let (count,): (i64,) = sqlx::query_as(&format!(
-            "SELECT COUNT(*) FROM player_events e
-             WHERE e.author = $1 AND e.kind = 'tag_set' AND {COUNTS_AS_NEW_TAG}",
-        ))
-        .bind(author)
-        .fetch_one(self.pool)
-        .await?;
-        Ok(count)
-    }
-
     pub async fn tag_outcomes(
         &self,
         author: i64,
@@ -626,7 +615,7 @@ mod tests {
         -(Utc::now().timestamp_nanos_opt().unwrap() % 1_000_000_000_000)
     }
 
-    async fn tag_count_after_overwrite(by_original: bool) -> Option<(i64, i64)> {
+    async fn active_tags_after_overwrite(by_original: bool) -> Option<(i64, i64)> {
         let pool = test_pool().await?;
         let repo = BlacklistRepository::new(&pool);
         let original = fresh_author();
@@ -653,25 +642,25 @@ mod tests {
         .await
         .unwrap();
         Some((
-            repo.count_events_by_author(original).await.unwrap(),
-            repo.count_events_by_author(other).await.unwrap(),
+            repo.tag_outcomes(original, None).await.unwrap().active,
+            repo.tag_outcomes(other, None).await.unwrap().active,
         ))
     }
 
     #[tokio::test]
-    async fn replacing_a_tag_under_its_author_is_not_a_new_tag() {
-        let Some(counts) = tag_count_after_overwrite(true).await else {
+    async fn replacing_a_tag_under_its_author_keeps_it_theirs() {
+        let Some(counts) = active_tags_after_overwrite(true).await else {
             return;
         };
         assert_eq!(counts, (1, 0));
     }
 
     #[tokio::test]
-    async fn taking_over_a_tag_counts_for_the_new_author() {
-        let Some(counts) = tag_count_after_overwrite(false).await else {
+    async fn taking_over_a_tag_moves_it_to_the_new_author() {
+        let Some(counts) = active_tags_after_overwrite(false).await else {
             return;
         };
-        assert_eq!(counts, (1, 1));
+        assert_eq!(counts, (0, 1));
     }
 
     #[tokio::test]

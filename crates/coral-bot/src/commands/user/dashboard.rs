@@ -285,13 +285,14 @@ pub(crate) async fn build_dashboard_view(
     }
 
     parts.push(separator());
-    let total_tags = BlacklistRepository::new(data.db.pool())
-        .count_events_by_author(member.discord_id)
+    let active_tags = BlacklistRepository::new(data.db.pool())
+        .tag_outcomes(member.discord_id, None)
         .await
+        .map(|o| o.active)
         .unwrap_or(0);
     let rules = crate::utils::standing::display_rules(data).await;
     parts.push(standing_view::standing_section(member, rank, &rules));
-    parts.push(standing_view::public_record_section(member, total_tags));
+    parts.push(standing_view::public_record_section(member, active_tags));
     if rank < AccessRank::Helper {
         let strikes = StrikeRepository::new(data.db.pool())
             .list_for_member(member.discord_id)

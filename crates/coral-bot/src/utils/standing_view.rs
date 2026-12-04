@@ -64,25 +64,25 @@ pub fn standing_section(
     text(lines.join("\n"))
 }
 
-pub fn record_section(member: &Member, tags_added: i64) -> CreateContainerComponent<'static> {
+pub fn record_section(member: &Member, active_tags: i64) -> CreateContainerComponent<'static> {
     let resolved = match member.bonus_verdicts {
         0 => String::new(),
         1 => " (1 on a review staff resolved)".to_string(),
         n => format!(" ({n} on reviews staff resolved)"),
     };
-    record(member, tags_added, &resolved)
+    record(member, active_tags, &resolved)
 }
 
 pub fn public_record_section(
     member: &Member,
-    tags_added: i64,
+    active_tags: i64,
 ) -> CreateContainerComponent<'static> {
-    record(member, tags_added, "")
+    record(member, active_tags, "")
 }
 
-fn record(member: &Member, tags_added: i64, resolved: &str) -> CreateContainerComponent<'static> {
+fn record(member: &Member, active_tags: i64, resolved: &str) -> CreateContainerComponent<'static> {
     text(format!(
-        "-# Tags added: {tags_added}\n\
+        "-# Active tags: {active_tags}\n\
          -# Submissions: {} accepted, {} rejected\n\
          -# Votes: {} correct{resolved}, {} incorrect",
         member.accepted_tags,

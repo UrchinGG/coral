@@ -307,13 +307,14 @@ pub(crate) async fn build_main_view(
         }
         parts.push(separator());
 
-        let total_tags = database::BlacklistRepository::new(data.db.pool())
-            .count_events_by_author(m.discord_id)
+        let active_tags = database::BlacklistRepository::new(data.db.pool())
+            .tag_outcomes(m.discord_id, None)
             .await
+            .map(|o| o.active)
             .unwrap_or(0);
         let rules = crate::utils::standing::display_rules(data).await;
         parts.push(standing_view::standing_section(m, target_rank, &rules));
-        parts.push(standing_view::record_section(m, total_tags));
+        parts.push(standing_view::record_section(m, active_tags));
 
         if invoker_rank >= AccessRank::Admin {
             parts.push(CreateContainerComponent::ActionRow(
