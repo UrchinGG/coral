@@ -107,10 +107,13 @@ async fn build(data: &Data, board: Leaderboard, period: Option<Period>) -> Page 
             Vec::new()
         });
 
-    let subtitle = match (period, since) {
+    let mut subtitle = match (period, since) {
         (Some(p), Some(since)) => format!("{} · since <t:{}:D>", p.label(), since.timestamp()),
         _ => "All-time".into(),
     };
+    if let Some(note) = board.note() {
+        subtitle = format!("{note} · {subtitle}");
+    }
     let mut parts = vec![
         text(format!(
             "## {}\n-# {subtitle} · updated <t:{}:R>",

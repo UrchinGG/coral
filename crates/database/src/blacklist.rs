@@ -48,9 +48,50 @@ pub enum OverwriteOutcome {
 
 const COLS: &str = "id, uuid, kind, tag_type, reason, hide_username, expires_at, reviewed_by, author, displaced_author, ts";
 
-pub(crate) const COUNTS_AS_NEW_TAG: &str = "(e.displaced_author IS NOT NULL OR NOT EXISTS (
+const COUNTS_AS_NEW_TAG: &str = "(e.displaced_author IS NOT NULL OR NOT EXISTS (
     SELECT 1 FROM player_events c
     WHERE c.uuid = e.uuid AND c.kind = 'tag_clear' AND c.ts = e.ts AND c.id < e.id))";
+
+pub(crate) fn tag_ends_sql(authors: &str, since: &str) -> String {
+    format!(
+        "WITH RECURSIVE sets AS (
+             SELECT e.id, e.author, e.ts, e.expires_at, NOT {COUNTS_AS_NEW_TAG} AS reset,
+                    later.kind AS later_kind, later.ts AS later_ts,
+                    (SELECT y.id FROM player_events y
+                     WHERE later.kind = 'tag_clear' AND y.uuid = e.uuid AND y.kind = 'tag_set'
+                       AND y.ts = later.ts AND y.id > later.id
+                       AND y.author = e.author AND y.displaced_author IS NULL
+                     ORDER BY y.id LIMIT 1) AS next_id,
+                    EXISTS (SELECT 1 FROM player_events p
+                            WHERE later.kind = 'tag_clear' AND p.uuid = e.uuid AND p.kind = 'tag_set'
+                              AND p.ts = later.ts AND p.id > later.id) AS paired
+             FROM player_events e
+             LEFT JOIN LATERAL (
+                 SELECT l.id, l.kind, l.ts FROM player_events l
+                 WHERE l.uuid = e.uuid AND l.tag_type = e.tag_type
+                   AND l.kind IN ('tag_set', 'tag_clear') AND (l.ts, l.id) > (e.ts, e.id)
+                 ORDER BY l.ts, l.id LIMIT 1
+             ) later ON true
+             WHERE {authors} AND e.kind = 'tag_set' AND e.ts >= {since}
+         ),
+         chains AS (
+             SELECT ts AS start_ts, id AS cur_id FROM sets WHERE NOT reset
+             UNION ALL
+             SELECT c.start_ts, s.next_id FROM chains c JOIN sets s ON s.id = c.cur_id
+             WHERE s.next_id IS NOT NULL
+         ),
+         ends AS (
+             SELECT s.author, CASE
+                 WHEN s.expires_at <= COALESCE(s.later_ts, NOW()) THEN 'expired'
+                 WHEN s.later_kind IS NULL THEN 'active'
+                 WHEN s.later_kind = 'tag_set' OR s.paired THEN 'replaced'
+                 ELSE 'removed'
+             END AS state
+             FROM chains c JOIN sets s ON s.id = c.cur_id
+             WHERE s.next_id IS NULL
+         )"
+    )
+}
 
 pub struct BlacklistRepository<'a> {
     pool: &'a PgPool,
@@ -408,50 +449,16 @@ impl<'a> BlacklistRepository<'a> {
         since: Option<DateTime<Utc>>,
     ) -> Result<TagOutcomes, sqlx::Error> {
         sqlx::query_as(&format!(
-            "WITH RECURSIVE sets AS (
-                 SELECT e.id, e.ts, e.expires_at, NOT {COUNTS_AS_NEW_TAG} AS reset,
-                        later.kind AS later_kind, later.ts AS later_ts,
-                        (SELECT y.id FROM player_events y
-                         WHERE later.kind = 'tag_clear' AND y.uuid = e.uuid AND y.kind = 'tag_set'
-                           AND y.ts = later.ts AND y.id > later.id
-                           AND y.author = e.author AND y.displaced_author IS NULL
-                         ORDER BY y.id LIMIT 1) AS next_id,
-                        EXISTS (SELECT 1 FROM player_events p
-                                WHERE later.kind = 'tag_clear' AND p.uuid = e.uuid AND p.kind = 'tag_set'
-                                  AND p.ts = later.ts AND p.id > later.id) AS paired
-                 FROM player_events e
-                 LEFT JOIN LATERAL (
-                     SELECT l.id, l.kind, l.ts FROM player_events l
-                     WHERE l.uuid = e.uuid AND l.tag_type = e.tag_type
-                       AND l.kind IN ('tag_set', 'tag_clear') AND (l.ts, l.id) > (e.ts, e.id)
-                     ORDER BY l.ts, l.id LIMIT 1
-                 ) later ON true
-                 WHERE e.author = $1 AND e.kind = 'tag_set'
-             ),
-             chains AS (
-                 SELECT ts AS start_ts, id AS cur_id FROM sets WHERE NOT reset
-                 UNION ALL
-                 SELECT c.start_ts, s.next_id FROM chains c JOIN sets s ON s.id = c.cur_id
-                 WHERE s.next_id IS NOT NULL
-             ),
-             ends AS (
-                 SELECT CASE
-                     WHEN s.expires_at <= COALESCE(s.later_ts, NOW()) THEN 'expired'
-                     WHEN s.later_kind IS NULL THEN 'active'
-                     WHEN s.later_kind = 'tag_set' OR s.paired THEN 'replaced'
-                     ELSE 'removed'
-                 END AS state
-                 FROM chains c JOIN sets s ON s.id = c.cur_id
-                 WHERE s.next_id IS NULL AND ($2::timestamptz IS NULL OR c.start_ts >= $2)
-             )
+            "{}
              SELECT COUNT(*) FILTER (WHERE state = 'active') AS active,
                     COUNT(*) FILTER (WHERE state = 'expired') AS expired,
                     COUNT(*) FILTER (WHERE state = 'removed') AS removed,
                     COUNT(*) FILTER (WHERE state = 'replaced') AS replaced
              FROM ends",
+            tag_ends_sql("e.author = $1", "$2"),
         ))
         .bind(author)
-        .bind(since)
+        .bind(since.unwrap_or(DateTime::UNIX_EPOCH))
         .fetch_one(self.pool)
         .await
     }
