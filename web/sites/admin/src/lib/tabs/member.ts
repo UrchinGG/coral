@@ -38,6 +38,20 @@ interface AddedTag {
   state: string;
 }
 
+interface TagOutcomes {
+  active: number;
+  expired: number;
+  removed: number;
+  replaced: number;
+}
+
+interface AddedTags {
+  tags: AddedTag[];
+  labels: Labels;
+  outcomes: TagOutcomes;
+  complete: boolean;
+}
+
 const DEFAULT_RANGE = "30d";
 const TAG_PAGE = 200;
 const MAX_TAG_PAGES = 5;
@@ -108,14 +122,18 @@ export function tagsTab(id: string) {
   const state: FilterState = { q: "", picks: {}, range: DEFAULT_RANGE };
   const body = el("div", { className: "stack" });
   let loadedRange: string | null = null;
-  let tags: AddedTag[] = [];
-  let labels: Labels = { discord: {}, minecraft: {} };
-  const render = () => body.replaceChildren(...tagsView(tags, labels, state));
+  let added: AddedTags = {
+    tags: [],
+    labels: { discord: {}, minecraft: {} },
+    outcomes: { active: 0, expired: 0, removed: 0, replaced: 0 },
+    complete: true,
+  };
+  const render = () => body.replaceChildren(...tagsView(added, state));
   const reload = async () => {
     loadedRange = state.range;
     body.replaceChildren(el("p", { className: "muted" }, "Loading…"));
     try {
-      [tags, labels] = await addedTags(id, state.range);
+      added = await addedTags(id, state.range);
       render();
     } catch (error) {
       body.replaceChildren(
@@ -132,7 +150,7 @@ export function tagsTab(id: string) {
         key: "tag",
         label: "Tag",
         values: () =>
-          [...new Set(tags.map((tag) => tag.tagType))].map((type) => ({
+          [...new Set(added.tags.map((tag) => tag.tagType))].map((type) => ({
             value: type,
             label: titleCase(type),
           })),
@@ -157,15 +175,24 @@ function timelineQuery(state: FilterState) {
   return query;
 }
 
-async function addedTags(
+async function addedTags(id: string, range: string | null): Promise<AddedTags> {
+  const from = rangeStart(range);
+  const outcomesQuery = new URLSearchParams(from ? { from } : {});
+  const [list, outcomes] = await Promise.all([
+    taggedPages(id, from),
+    load<TagOutcomes>(`/accounts/${id}/tag-outcomes?${outcomesQuery}`),
+  ]);
+  return { ...list, outcomes };
+}
+
+async function taggedPages(
   id: string,
-  range: string | null,
-): Promise<[AddedTag[], Labels]> {
+  from: string | null,
+): Promise<Omit<AddedTags, "outcomes">> {
   const query = new URLSearchParams({
     kinds: "tag_authored",
     limit: String(TAG_PAGE),
   });
-  const from = rangeStart(range);
   if (from) query.set("from", from);
   const events: TimelineEvent[] = [];
   const labels: Labels = { discord: {}, minecraft: {} };
@@ -190,7 +217,7 @@ async function addedTags(
       tagType: event.data!.tag_type!,
       state: tagState(event),
     }));
-  return [tags, labels];
+  return { tags, labels, complete: !cursor };
 }
 
 const ENDED_STATES: Record<string, string> = {
@@ -203,7 +230,10 @@ function tagState(event: TimelineEvent) {
   return ENDED_STATES[event.data?.ended_by ?? ""] ?? "Active";
 }
 
-function tagsView(tags: AddedTag[], labels: Labels, state: FilterState) {
+function tagsView(
+  { tags, labels, outcomes, complete }: AddedTags,
+  state: FilterState,
+) {
   const { tag: tagPick, state: statePick } = state.picks;
   const shown = tags.filter(
     (tag) =>
@@ -220,10 +250,12 @@ function tagsView(tags: AddedTag[], labels: Labels, state: FilterState) {
     ])
     .map((cells) => gridRow(TAG_COLUMNS, "table-row", cells))
     .filter((line) => matchesText(line, state.q));
-  const counts = TAG_STATES.map(
-    (state) =>
-      [state, tags.filter((tag) => tag.state === state).length] as const,
-  );
+  const counts = [
+    ["Active", outcomes.active],
+    ["Expired", outcomes.expired],
+    ["Removed", outcomes.removed],
+    ["Replaced", outcomes.replaced],
+  ] as const;
   return [
     el(
       "div",
@@ -249,6 +281,15 @@ function tagsView(tags: AddedTag[], labels: Labels, state: FilterState) {
       ]),
       ...rows,
     ),
+    ...(complete
+      ? []
+      : [
+          el(
+            "p",
+            { className: "muted" },
+            `Showing the ${FORMATS.number(tags.length)} newest tags. The totals above count all of them.`,
+          ),
+        ]),
     ...(rows.length
       ? []
       : [

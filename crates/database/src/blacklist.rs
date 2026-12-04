@@ -31,6 +31,14 @@ pub enum AddOutcome {
     Conflict(PlayerEvent),
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, FromRow, serde::Serialize)]
+pub struct TagOutcomes {
+    pub active: i64,
+    pub expired: i64,
+    pub removed: i64,
+    pub replaced: i64,
+}
+
 #[derive(Debug)]
 pub enum OverwriteOutcome {
     Inserted { old: PlayerEvent, new: PlayerEvent },
@@ -394,6 +402,60 @@ impl<'a> BlacklistRepository<'a> {
         Ok(count)
     }
 
+    pub async fn tag_outcomes(
+        &self,
+        author: i64,
+        since: Option<DateTime<Utc>>,
+    ) -> Result<TagOutcomes, sqlx::Error> {
+        sqlx::query_as(&format!(
+            "WITH RECURSIVE sets AS (
+                 SELECT e.id, e.ts, e.expires_at, NOT {COUNTS_AS_NEW_TAG} AS reset,
+                        later.kind AS later_kind, later.ts AS later_ts,
+                        (SELECT y.id FROM player_events y
+                         WHERE later.kind = 'tag_clear' AND y.uuid = e.uuid AND y.kind = 'tag_set'
+                           AND y.ts = later.ts AND y.id > later.id
+                           AND y.author = e.author AND y.displaced_author IS NULL
+                         ORDER BY y.id LIMIT 1) AS next_id,
+                        EXISTS (SELECT 1 FROM player_events p
+                                WHERE later.kind = 'tag_clear' AND p.uuid = e.uuid AND p.kind = 'tag_set'
+                                  AND p.ts = later.ts AND p.id > later.id) AS paired
+                 FROM player_events e
+                 LEFT JOIN LATERAL (
+                     SELECT l.id, l.kind, l.ts FROM player_events l
+                     WHERE l.uuid = e.uuid AND l.tag_type = e.tag_type
+                       AND l.kind IN ('tag_set', 'tag_clear') AND (l.ts, l.id) > (e.ts, e.id)
+                     ORDER BY l.ts, l.id LIMIT 1
+                 ) later ON true
+                 WHERE e.author = $1 AND e.kind = 'tag_set'
+             ),
+             chains AS (
+                 SELECT ts AS start_ts, id AS cur_id FROM sets WHERE NOT reset
+                 UNION ALL
+                 SELECT c.start_ts, s.next_id FROM chains c JOIN sets s ON s.id = c.cur_id
+                 WHERE s.next_id IS NOT NULL
+             ),
+             ends AS (
+                 SELECT CASE
+                     WHEN s.expires_at <= COALESCE(s.later_ts, NOW()) THEN 'expired'
+                     WHEN s.later_kind IS NULL THEN 'active'
+                     WHEN s.later_kind = 'tag_set' OR s.paired THEN 'replaced'
+                     ELSE 'removed'
+                 END AS state
+                 FROM chains c JOIN sets s ON s.id = c.cur_id
+                 WHERE s.next_id IS NULL AND ($2::timestamptz IS NULL OR c.start_ts >= $2)
+             )
+             SELECT COUNT(*) FILTER (WHERE state = 'active') AS active,
+                    COUNT(*) FILTER (WHERE state = 'expired') AS expired,
+                    COUNT(*) FILTER (WHERE state = 'removed') AS removed,
+                    COUNT(*) FILTER (WHERE state = 'replaced') AS replaced
+             FROM ends",
+        ))
+        .bind(author)
+        .bind(since)
+        .fetch_one(self.pool)
+        .await
+    }
+
     pub async fn get_players_batch(
         &self,
         uuids: &[String],
@@ -602,6 +664,64 @@ mod tests {
             return;
         };
         assert_eq!(counts, (1, 1));
+    }
+
+    #[tokio::test]
+    async fn outcomes_follow_each_tag_to_its_final_state() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let repo = BlacklistRepository::new(&pool);
+        let author = fresh_author();
+        let player = |n: u8| {
+            format!(
+                "to{n}{:029x}",
+                Utc::now().timestamp_nanos_opt().unwrap() % (1 << 60)
+            )
+        };
+        let (edited, taken, removed) = (player(1), player(2), player(3));
+        for uuid in [&edited, &taken, &removed] {
+            repo.add_event(uuid, "sniper", "r", false, None, None, Some(author), &[])
+                .await
+                .unwrap();
+        }
+        for (uuid, new_author) in [(&edited, author), (&taken, author - 1)] {
+            repo.overwrite_event(
+                uuid,
+                "sniper",
+                "replays_needed",
+                "r",
+                false,
+                None,
+                None,
+                None,
+                Some(new_author),
+                None,
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        repo.remove_event(&removed, "sniper", Some(author))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            repo.tag_outcomes(author, None).await.unwrap(),
+            TagOutcomes {
+                active: 1,
+                expired: 0,
+                removed: 1,
+                replaced: 1,
+            }
+        );
+        assert_eq!(
+            repo.tag_outcomes(author, Some(Utc::now() + chrono::Duration::days(1)))
+                .await
+                .unwrap(),
+            TagOutcomes::default()
+        );
     }
 
     #[tokio::test]

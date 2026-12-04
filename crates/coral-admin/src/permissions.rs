@@ -67,6 +67,7 @@ const ROUTES: &[(Option<Method>, &str, Permission)] = &[
     (GET, "/accounts/by-member/*", Permission::MembersRead),
     (GET, "/accounts/*", Permission::MembersRead),
     (GET, "/accounts/*/timeline", Permission::MembersRead),
+    (GET, "/accounts/*/tag-outcomes", Permission::MembersRead),
     (POST, "/accounts/*/tagging", Permission::TaggingWrite),
     (POST, "/accounts/*/strikes", Permission::StrikesWrite),
     (DELETE, "/accounts/*/strikes/*", Permission::StrikesWrite),
