@@ -40,6 +40,7 @@ const PROXY_SCHEME: &str = "socks5h://";
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const RESTART_DELAY: Duration = Duration::from_secs(60);
 const RECORDINGS_DIRECTORY: &str = "RECORDINGS_DIR";
+const RECORD_REVIEW_REPLAYS: &str = "RECORD_REVIEW_REPLAYS";
 const DEFAULT_RECORDINGS_DIRECTORY: &str = "/recordings";
 const RECORDING_EXTENSION: &str = "mcpr";
 const SWEEP_EVERY_TICKS: u32 = 15;
@@ -154,9 +155,11 @@ impl Service {
 
     async fn sweep(&self) -> Outcome<()> {
         let queue = self.queue();
-        queue
-            .enqueue_from_reviews(REVIEW_WINDOW_DAYS, WAITING_PER_SUBMITTER)
-            .await?;
+        if std::env::var(RECORD_REVIEW_REPLAYS).is_ok_and(|value| value == "1") {
+            queue
+                .enqueue_from_reviews(REVIEW_WINDOW_DAYS, WAITING_PER_SUBMITTER)
+                .await?;
+        }
         queue.requeue_abandoned(ABANDONED_AFTER_HOURS).await?;
         Ok(())
     }
