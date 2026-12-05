@@ -45,6 +45,7 @@ const ROUTES: &[(Option<Method>, &str, Permission)] = &[
     (GET, "/overview", Permission::Staff),
     (GET, "/traffic/upstream", Permission::Staff),
     (GET, "/moderation/recent", Permission::Staff),
+    (ANY, "/recorder/recordings", Permission::Staff),
     (ANY, "/recorder/accounts", Permission::Staff),
     (ANY, "/recorder/accounts/*", Permission::Staff),
     (POST, "/recorder/accounts/*/enabled", Permission::Staff),

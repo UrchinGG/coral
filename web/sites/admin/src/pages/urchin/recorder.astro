@@ -25,6 +25,19 @@ import Admin from "@/layouts/Admin.astro";
     <h2 class="group-title">Your Accounts</h2>
     <p class="muted" data-online></p>
     <div class="table" data-accounts></div>
+    <h2 class="group-title">Recordings</h2>
+    <p class="muted">
+      Replays cited in tag reviews are recorded by themselves. Paste a replay
+      here to record one that isn't in a review.
+    </p>
+    <form class="inline-form" data-new-recording>
+      <label class="ffield">
+        <span class="label">Replay Command or ID</span>
+        <input class="field" name="replay" required />
+      </label>
+      <button class="button">Record</button>
+    </form>
+    <div class="table" data-recordings></div>
     <div data-owner hidden>
       <h2 class="group-title">Exit Pool</h2>
       <p class="muted">
@@ -70,6 +83,15 @@ import Admin from "@/layouts/Admin.astro";
     min-width: 620px;
   }
 
+  #recorder .table-row.recording {
+    grid-template-columns: minmax(280px, 1.4fr) 110px minmax(200px, 2fr) 110px;
+    min-width: 760px;
+
+    & > span:nth-child(3) {
+      white-space: normal;
+    }
+  }
+
   #recorder .bot-actions {
     display: flex;
     gap: 8px;
@@ -107,6 +129,15 @@ import Admin from "@/layouts/Admin.astro";
     accounts: Account[];
     online: number;
     total: number;
+  }
+
+  interface Recording {
+    replay_id: string;
+    state: string;
+    state_detail: string;
+    duration_ms: number | null;
+    queued_at: string;
+    finished_at: string | null;
   }
 
   interface Proxy {
@@ -261,6 +292,44 @@ import Admin from "@/layouts/Admin.astro";
     );
   }
 
+  const RECORDING_CLASS: Record<string, string> = {
+    ready: "ok",
+    failed: "bad",
+  };
+  const MINUTE_MS = 60_000;
+
+  function recordingRow(recording: Recording) {
+    const length =
+      recording.duration_ms === null
+        ? ""
+        : `${Math.round(recording.duration_ms / MINUTE_MS)} min game`;
+    return el(
+      "div",
+      { className: "table-row recording" },
+      el("span", { className: "code", textContent: recording.replay_id }),
+      el("span", {
+        className: RECORDING_CLASS[recording.state] ?? "dim",
+        textContent: titleCase(recording.state),
+      }),
+      el("span", {
+        className: "dim",
+        textContent: recording.state_detail || length,
+      }),
+      el("span", {
+        className: "dim",
+        textContent: ago(recording.finished_at ?? recording.queued_at),
+      }),
+    );
+  }
+
+  async function refreshRecordings() {
+    const recordings = await load<Recording[]>("/recorder/recordings");
+    part("recordings").replaceChildren(
+      head("recording", ["Replay", "State", "Detail", "When"]),
+      ...recordings.map(recordingRow),
+    );
+  }
+
   async function refreshProxies() {
     const proxies = await load<Proxy[]>("/recorder/proxies");
     part("proxies").replaceChildren(
@@ -278,6 +347,7 @@ import Admin from "@/layouts/Admin.astro";
       head("bot", ["Account", "Rank", "Level", "State", ""]),
       ...list.accounts.map(accountRow),
     );
+    await refreshRecordings();
     if (owner) await refreshProxies();
     const signingIn = list.accounts.some((account) =>
       SIGNING_IN.includes(account.state),
@@ -312,6 +382,20 @@ import Admin from "@/layouts/Admin.astro";
         );
       part("status").textContent = failures.join(" ");
       if (!failures.length) form.reset();
+      refresh();
+    },
+  );
+
+  part<HTMLFormElement>("new-recording").addEventListener(
+    "submit",
+    async (event) => {
+      event.preventDefault();
+      const form = event.target as HTMLFormElement;
+      const replay = String(new FormData(form).get("replay"));
+      await call("/recorder/recordings", "POST", { replay }).then(
+        () => form.reset(),
+        (error: Error) => (part("status").textContent = error.message),
+      );
       refresh();
     },
   );

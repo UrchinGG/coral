@@ -2,7 +2,10 @@ use axum::extract::{Path, State};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use chrono::{DateTime, Utc};
-use database::{RecorderAccount, RecorderProxy, RecorderRepository, RecorderState};
+use database::{
+    RecorderAccount, RecorderProxy, RecorderRepository, RecorderState, ReplayRecording,
+    ReplayRecordingRepository,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
@@ -20,6 +23,8 @@ const ENABLE_ACTION: &str = "recorder_account_enable";
 const SIGN_IN_ACTION: &str = "recorder_account_sign_in";
 const PROXY_ADD_ACTION: &str = "recorder_proxy_add";
 const PROXY_REMOVE_ACTION: &str = "recorder_proxy_remove";
+const RECORD_ACTION: &str = "replay_recording_request";
+const RECENT_RECORDINGS: i64 = 50;
 const ONLINE_STATES: [RecorderState; 2] = [RecorderState::Ready, RecorderState::Busy];
 const MAX_ADDRESS_CHARS: usize = 255;
 const MAX_NOTE_CHARS: usize = 200;
@@ -63,6 +68,25 @@ struct ProxyView {
     enabled: bool,
     account_id: Option<i64>,
     note: String,
+}
+
+#[derive(Serialize)]
+struct RecordingView {
+    replay_id: Uuid,
+    #[serde(serialize_with = "serde_id::discord_id")]
+    requested_by: i64,
+    state: String,
+    state_detail: String,
+    duration_ms: Option<i32>,
+    #[serde(serialize_with = "serde_ts::micros")]
+    queued_at: DateTime<Utc>,
+    #[serde(serialize_with = "serde_ts::micros_opt")]
+    finished_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Deserialize)]
+struct NewRecordingBody {
+    replay: String,
 }
 
 #[derive(Deserialize)]
@@ -120,6 +144,20 @@ impl From<RecorderProxy> for ProxyView {
     }
 }
 
+impl From<ReplayRecording> for RecordingView {
+    fn from(recording: ReplayRecording) -> Self {
+        RecordingView {
+            replay_id: recording.replay_id,
+            requested_by: recording.requested_by,
+            state: recording.state,
+            state_detail: recording.state_detail,
+            duration_ms: recording.duration_ms,
+            queued_at: recording.queued_at,
+            finished_at: recording.finished_at,
+        }
+    }
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/accounts", get(list_accounts).post(add_account))
@@ -128,6 +166,7 @@ pub fn router() -> Router<AppState> {
         .route("/accounts/{id}/sign-in", post(request_sign_in))
         .route("/proxies", get(list_proxies).post(add_proxy))
         .route("/proxies/{id}", delete(remove_proxy))
+        .route("/recordings", get(list_recordings).post(request_recording))
 }
 
 async fn list_accounts(
@@ -297,6 +336,39 @@ async fn remove_proxy(
     )
     .await;
     Ok(Json(()))
+}
+
+async fn list_recordings(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<RecordingView>>, AdminError> {
+    let recordings = ReplayRecordingRepository::new(state.db.pool())
+        .recent(RECENT_RECORDINGS)
+        .await?;
+    Ok(Json(
+        recordings.into_iter().map(RecordingView::from).collect(),
+    ))
+}
+
+async fn request_recording(
+    State(state): State<AppState>,
+    Extension(actor): Extension<AdminActor>,
+    Json(body): Json<NewRecordingBody>,
+) -> Result<Json<RecordingView>, AdminError> {
+    let replay_id = blacklist::parse_replay(&body.replay)
+        .and_then(|replay| Uuid::parse_str(&replay.id).ok())
+        .ok_or_else(|| {
+            AdminError::BadRequest("Paste a /replay command or a replay ID.".to_owned())
+        })?;
+    let repo = ReplayRecordingRepository::new(state.db.pool());
+    if repo.enqueue(replay_id, actor.discord_id).await? {
+        let target = replay_id.to_string();
+        audit::log(&state, actor.discord_id, RECORD_ACTION, &target, json!({})).await;
+    }
+    let recording = repo
+        .get(replay_id)
+        .await?
+        .ok_or_else(|| AdminError::Internal(format!("recording {replay_id} vanished")))?;
+    Ok(Json(recording.into()))
 }
 
 async fn managed_account(
