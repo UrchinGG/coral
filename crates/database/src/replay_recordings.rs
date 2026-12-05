@@ -1,0 +1,358 @@
+use chrono::{DateTime, Utc};
+use sqlx::{FromRow, PgPool};
+use uuid::Uuid;
+
+const COLUMNS: &str = "replay_id, requested_by, state, state_detail, account_id, attempts, \
+     needs_rank_above, duration_ms, size_bytes, queued_at, started_at, finished_at";
+const RANK_ORDER: &str = "ARRAY['none', 'vip', 'vip_plus', 'mvp', 'mvp_plus', 'mvp_plus_plus']";
+const DASHED_UUID: &str = "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$";
+
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct ReplayRecording {
+    pub replay_id: Uuid,
+    pub requested_by: i64,
+    pub state: String,
+    pub state_detail: String,
+    pub account_id: Option<i64>,
+    pub attempts: i16,
+    pub needs_rank_above: Option<String>,
+    pub duration_ms: Option<i32>,
+    pub size_bytes: Option<i64>,
+    pub queued_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+pub struct ReplayRecordingRepository<'a> {
+    pool: &'a PgPool,
+}
+
+impl<'a> ReplayRecordingRepository<'a> {
+    pub fn new(pool: &'a PgPool) -> Self {
+        Self { pool }
+    }
+
+    pub async fn enqueue(&self, replay_id: Uuid, requested_by: i64) -> Result<bool, sqlx::Error> {
+        let inserted = sqlx::query(
+            "INSERT INTO replay_recordings (replay_id, requested_by) VALUES ($1, $2)
+             ON CONFLICT (replay_id) DO NOTHING",
+        )
+        .bind(replay_id)
+        .bind(requested_by)
+        .execute(self.pool)
+        .await?;
+        Ok(inserted.rows_affected() == 1)
+    }
+
+    pub async fn enqueue_from_reviews(
+        &self,
+        added_within_days: i32,
+        waiting_per_submitter: i64,
+    ) -> Result<u64, sqlx::Error> {
+        let inserted = sqlx::query(&format!(
+            "WITH cited AS (
+                 SELECT CASE WHEN e.replay_id ~* '{DASHED_UUID}' THEN e.replay_id::uuid END
+                            AS replay_id,
+                        e.added_by, e.added_at
+                 FROM review_evidence e
+                 JOIN review_revision v ON v.review_id = e.review_id AND v.revision = e.revision
+                 WHERE e.kind = 'replay' AND v.published_at IS NOT NULL
+                   AND e.added_at > NOW() - make_interval(days => $1)
+             ),
+             fresh AS (
+                 SELECT DISTINCT ON (replay_id) replay_id, added_by, added_at
+                 FROM cited
+                 WHERE replay_id IS NOT NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM replay_recordings r WHERE r.replay_id = cited.replay_id
+                   )
+                 ORDER BY replay_id, added_at
+             ),
+             placed AS (
+                 SELECT replay_id, added_by,
+                        ROW_NUMBER() OVER (PARTITION BY added_by ORDER BY added_at) AS place,
+                        (SELECT COUNT(*) FROM replay_recordings r
+                         WHERE r.requested_by = fresh.added_by
+                           AND r.state IN ('queued', 'recording')) AS waiting
+                 FROM fresh
+             )
+             INSERT INTO replay_recordings (replay_id, requested_by)
+             SELECT replay_id, added_by FROM placed WHERE place + waiting <= $2
+             ON CONFLICT (replay_id) DO NOTHING"
+        ))
+        .bind(added_within_days)
+        .bind(waiting_per_submitter)
+        .execute(self.pool)
+        .await?;
+        Ok(inserted.rows_affected())
+    }
+
+    pub async fn claim(
+        &self,
+        account_id: i64,
+        account_rank: &str,
+    ) -> Result<Option<ReplayRecording>, sqlx::Error> {
+        sqlx::query_as(&format!(
+            "UPDATE replay_recordings
+             SET state = 'recording', state_detail = '', account_id = $1,
+                 attempts = attempts + 1, started_at = NOW()
+             WHERE replay_id = (
+                 SELECT replay_id FROM replay_recordings
+                 WHERE state = 'queued' AND retry_at <= NOW()
+                   AND (needs_rank_above IS NULL
+                        OR array_position({RANK_ORDER}, $2)
+                           > array_position({RANK_ORDER}, needs_rank_above))
+                 ORDER BY queued_at LIMIT 1 FOR UPDATE SKIP LOCKED
+             )
+             RETURNING {COLUMNS}"
+        ))
+        .bind(account_id)
+        .bind(account_rank)
+        .fetch_optional(self.pool)
+        .await
+    }
+
+    pub async fn mark_ready(
+        &self,
+        replay_id: Uuid,
+        duration_ms: i32,
+        size_bytes: i64,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE replay_recordings
+             SET state = 'ready', state_detail = '', duration_ms = $2, size_bytes = $3,
+                 finished_at = NOW()
+             WHERE replay_id = $1",
+        )
+        .bind(replay_id)
+        .bind(duration_ms)
+        .bind(size_bytes)
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn mark_failed(&self, replay_id: Uuid, detail: &str) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE replay_recordings
+             SET state = 'failed', state_detail = $2, finished_at = NOW()
+             WHERE replay_id = $1",
+        )
+        .bind(replay_id)
+        .bind(detail)
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn requeue(
+        &self,
+        replay_id: Uuid,
+        detail: &str,
+        retry_after_seconds: f64,
+        needs_rank_above: Option<&str>,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE replay_recordings
+             SET state = 'queued', state_detail = $2, account_id = NULL,
+                 retry_at = NOW() + make_interval(secs => $3),
+                 needs_rank_above = COALESCE($4, needs_rank_above)
+             WHERE replay_id = $1",
+        )
+        .bind(replay_id)
+        .bind(detail)
+        .bind(retry_after_seconds)
+        .bind(needs_rank_above)
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn requeue_abandoned(&self, started_before_hours: i32) -> Result<u64, sqlx::Error> {
+        let requeued = sqlx::query(
+            "UPDATE replay_recordings r
+             SET state = 'queued', account_id = NULL
+             WHERE r.state = 'recording'
+               AND (r.started_at < NOW() - make_interval(hours => $1)
+                    OR NOT EXISTS (
+                        SELECT 1 FROM recorder_accounts a
+                        WHERE a.id = r.account_id AND a.enabled AND a.state <> 'stopped'
+                    ))",
+        )
+        .bind(started_before_hours)
+        .execute(self.pool)
+        .await?;
+        Ok(requeued.rows_affected())
+    }
+
+    pub async fn requeue_all_recording(&self) -> Result<u64, sqlx::Error> {
+        let requeued = sqlx::query(
+            "UPDATE replay_recordings SET state = 'queued', account_id = NULL
+             WHERE state = 'recording'",
+        )
+        .execute(self.pool)
+        .await?;
+        Ok(requeued.rows_affected())
+    }
+
+    pub async fn started_recently(
+        &self,
+        account_id: i64,
+        within_hours: i32,
+    ) -> Result<i64, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM replay_recordings
+             WHERE account_id = $1 AND started_at > NOW() - make_interval(hours => $2)",
+        )
+        .bind(account_id)
+        .bind(within_hours)
+        .fetch_one(self.pool)
+        .await
+    }
+
+    pub async fn get(&self, replay_id: Uuid) -> Result<Option<ReplayRecording>, sqlx::Error> {
+        sqlx::query_as(&format!(
+            "SELECT {COLUMNS} FROM replay_recordings WHERE replay_id = $1"
+        ))
+        .bind(replay_id)
+        .fetch_optional(self.pool)
+        .await
+    }
+
+    pub async fn recent(&self, limit: i64) -> Result<Vec<ReplayRecording>, sqlx::Error> {
+        sqlx::query_as(&format!(
+            "SELECT {COLUMNS} FROM replay_recordings ORDER BY queued_at DESC LIMIT $1"
+        ))
+        .bind(limit)
+        .fetch_all(self.pool)
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RecorderRepository;
+
+    async fn test_pool() -> Option<PgPool> {
+        dotenvy::dotenv().ok();
+        let url = std::env::var("DATABASE_URL").ok()?;
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .ok()
+    }
+
+    async fn publish_review_citing(pool: &PgPool, submitter: i64, replays: &[String]) -> i64 {
+        let player = Uuid::new_v4().simple().to_string();
+        let review: i64 = sqlx::query_scalar(
+            "INSERT INTO review (player_uuid, submitter_id, status) VALUES ($1, $2, 'open')
+             RETURNING id",
+        )
+        .bind(player)
+        .bind(submitter)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO review_revision (review_id, revision, reason, tag_type, published_at)
+             VALUES ($1, 1, 'test', 'closet', NOW())",
+        )
+        .bind(review)
+        .execute(pool)
+        .await
+        .unwrap();
+        for (position, replay) in replays.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO review_evidence
+                     (review_id, revision, kind, replay_id, added_by, position)
+                 VALUES ($1, 1, 'replay', $2, $3, $4)",
+            )
+            .bind(review)
+            .bind(replay)
+            .bind(submitter)
+            .bind(position as i32)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        review
+    }
+
+    #[tokio::test]
+    async fn published_review_replays_are_queued_once_up_to_the_submitter_cap() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let repo = ReplayRecordingRepository::new(&pool);
+        let submitter = Utc::now().timestamp_micros();
+        let mut cited: Vec<String> = (0..3).map(|_| Uuid::new_v4().to_string()).collect();
+        cited.push("not-a-replay-id".to_owned());
+        let review = publish_review_citing(&pool, submitter, &cited).await;
+
+        repo.enqueue_from_reviews(3, 2).await.unwrap();
+        repo.enqueue_from_reviews(3, 2).await.unwrap();
+        let queued: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM replay_recordings WHERE requested_by = $1")
+                .bind(submitter)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(queued, 2);
+
+        sqlx::query("DELETE FROM replay_recordings WHERE requested_by = $1")
+            .bind(submitter)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM review WHERE id = $1")
+            .bind(review)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_rank_refusal_waits_for_a_higher_ranked_account() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let repo = ReplayRecordingRepository::new(&pool);
+        let accounts = RecorderRepository::new(&pool);
+        let account = accounts.request_account(42).await.unwrap();
+        let replay = Uuid::new_v4();
+        sqlx::query("UPDATE replay_recordings SET retry_at = NOW() + INTERVAL '1 day' WHERE state = 'queued'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(repo.enqueue(replay, 42).await.unwrap());
+        assert!(!repo.enqueue(replay, 42).await.unwrap());
+
+        let claimed = repo.claim(account.id, "vip").await.unwrap().unwrap();
+        assert_eq!((claimed.replay_id, claimed.attempts), (replay, 1));
+        assert_eq!(repo.started_recently(account.id, 24).await.unwrap(), 1);
+        repo.requeue(replay, "rank too low", 0.0, Some("vip"))
+            .await
+            .unwrap();
+        assert_eq!(repo.claim(account.id, "vip").await.unwrap(), None);
+        let higher = repo.claim(account.id, "mvp_plus").await.unwrap().unwrap();
+        assert_eq!(higher.attempts, 2);
+
+        assert_eq!(repo.requeue_all_recording().await.unwrap(), 1);
+        repo.claim(account.id, "mvp_plus").await.unwrap().unwrap();
+        repo.mark_ready(replay, 714_000, 1_726_423).await.unwrap();
+        let ready = repo.get(replay).await.unwrap().unwrap();
+        assert_eq!(
+            (ready.state.as_str(), ready.duration_ms),
+            ("ready", Some(714_000))
+        );
+
+        sqlx::query("DELETE FROM replay_recordings WHERE replay_id = $1")
+            .bind(replay)
+            .execute(&pool)
+            .await
+            .unwrap();
+        accounts.remove_account(account.id).await.unwrap();
+    }
+}
