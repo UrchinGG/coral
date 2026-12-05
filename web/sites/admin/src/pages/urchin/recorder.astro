@@ -52,20 +52,37 @@ import Admin from "@/layouts/Admin.astro";
 
 <style is:global>
   #recorder .table-row.bot {
-    grid-template-columns:
-      minmax(140px, 1.2fr) 90px 70px minmax(200px, 2fr)
-      300px;
-    min-width: 840px;
+    grid-template-columns: minmax(200px, 1.4fr) 70px minmax(200px, 2fr) 300px;
+    min-width: 800px;
 
     &.owned {
       grid-template-columns:
-        minmax(140px, 1.2fr) minmax(120px, 1fr) 90px 70px minmax(200px, 2fr)
+        minmax(200px, 1.4fr) minmax(120px, 1fr) 70px minmax(200px, 2fr)
         300px;
-      min-width: 980px;
+      min-width: 940px;
     }
 
     & > span:nth-last-child(2) {
       white-space: normal;
+    }
+  }
+
+  #recorder .bot-name {
+    display: flex;
+    gap: 12px;
+    align-items: center;
+    min-width: 0;
+    font-weight: 600;
+
+    & img {
+      flex: none;
+      border-radius: var(--radius-xs);
+      image-rendering: pixelated;
+    }
+
+    & .mc-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
   }
 
@@ -103,6 +120,7 @@ import Admin from "@/layouts/Admin.astro";
   import { call, load } from "@/lib/api";
   import { el } from "@/lib/dom";
   import { MISSING, titleCase } from "@/lib/format";
+  import { displayName, head as headImage } from "@/lib/minecraft";
   import { refLink, type Ref } from "@/lib/refs";
   import { can, session } from "@/lib/session";
   import { ago, time } from "@/lib/time";
@@ -116,6 +134,7 @@ import Admin from "@/layouts/Admin.astro";
   interface Account {
     id: number;
     added_by: string;
+    minecraft_uuid: string | null;
     minecraft_name: string | null;
     hypixel_rank: string | null;
     network_level: number | null;
@@ -156,14 +175,16 @@ import Admin from "@/layouts/Admin.astro";
   const ONLINE = ["ready", "busy"];
   const SIGN_IN_POLL_MS = 3_000;
   const IDLE_POLL_MS = 15_000;
-  const RANKS: Record<string, string> = {
-    none: "None",
-    vip: "VIP",
-    vip_plus: "VIP+",
-    mvp: "MVP",
-    mvp_plus: "MVP+",
-    mvp_plus_plus: "MVP++",
+  const RANK_PREFIXES: Record<string, string> = {
+    none: "§7",
+    vip: "§a[VIP] ",
+    vip_plus: "§a[VIP§6+§a] ",
+    mvp: "§b[MVP] ",
+    mvp_plus: "§b[MVP§c+§b] ",
+    mvp_plus_plus: "§6[MVP§c++§6] ",
   };
+  const HEAD_PIXELS = 32;
+  const PREFILLED_CODE = "otc";
   const root = document.getElementById("recorder")!;
   const part = <T extends HTMLElement = HTMLElement>(name: string) =>
     root.querySelector<T>(`[data-${name}]`)!;
@@ -211,33 +232,7 @@ import Admin from "@/layouts/Admin.astro";
   }
 
   function stateCell(account: Account) {
-    if (account.sign_in)
-      return el(
-        "span",
-        {},
-        el(
-          "span",
-          { className: "block" },
-          "Open ",
-          el("a", {
-            className: "ref",
-            href: account.sign_in.url,
-            target: "_blank",
-            rel: "noopener",
-            textContent: account.sign_in.url,
-          }),
-        ),
-        el(
-          "span",
-          { className: "block" },
-          "Enter the code ",
-          el("b", { className: "strong", textContent: account.sign_in.code }),
-        ),
-        el("span", {
-          className: "muted block",
-          textContent: `The code runs out at ${time(account.sign_in.expires_at)}.`,
-        }),
-      );
+    if (account.sign_in) return signInCell(account.sign_in);
     return el(
       "span",
       {},
@@ -251,6 +246,45 @@ import Admin from "@/layouts/Admin.astro";
         className: "muted block",
         textContent: account.state_detail || ago(account.state_since),
       }),
+    );
+  }
+
+  function signInCell({ code, url, expires_at }: SignIn) {
+    const prefilled = new URL(url);
+    prefilled.searchParams.set(PREFILLED_CODE, code);
+    return el(
+      "span",
+      {},
+      el("a", {
+        className: "button small",
+        href: prefilled.href,
+        target: "_blank",
+        rel: "noopener",
+        textContent: "Sign In with Microsoft",
+      }),
+      el("span", {
+        className: "muted block",
+        textContent: `Code ${code}, until ${time(expires_at)}`,
+      }),
+    );
+  }
+
+  function nameCell(account: Account) {
+    if (!account.minecraft_uuid || !account.minecraft_name)
+      return el("span", { className: "bot-name", textContent: "Signing in…" });
+    return el(
+      "span",
+      { className: "bot-name" },
+      el("img", {
+        src: headImage(account.minecraft_uuid, HEAD_PIXELS),
+        alt: "",
+        width: HEAD_PIXELS,
+        height: HEAD_PIXELS,
+      }),
+      displayName(
+        RANK_PREFIXES[account.hypixel_rank ?? "none"] ?? null,
+        account.minecraft_name,
+      ),
     );
   }
 
@@ -281,16 +315,8 @@ import Admin from "@/layouts/Admin.astro";
     return el(
       "div",
       { className: `table-row bot${owner ? " owned" : ""}` },
-      el("b", {
-        className: "strong",
-        textContent: account.minecraft_name ?? "Signing in…",
-      }),
+      nameCell(account),
       ...(owner ? [el("span", {}, refLink(contributor, NO_LABELS))] : []),
-      el("span", {
-        textContent: account.hypixel_rank
-          ? (RANKS[account.hypixel_rank] ?? account.hypixel_rank)
-          : MISSING,
-      }),
       el("span", {
         textContent:
           account.network_level === null
@@ -412,7 +438,7 @@ import Admin from "@/layouts/Admin.astro";
         minecraft_name ? [[id, minecraft_name] as const] : [],
       ),
     );
-    const columns = ["Rank", "Level", "State", ""];
+    const columns = ["Level", "State", ""];
     table(
       "accounts",
       head(`bot${owner ? " owned" : ""}`, [
