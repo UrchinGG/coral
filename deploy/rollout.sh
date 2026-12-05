@@ -48,7 +48,7 @@ fi
 
 if changed deploy/egress/Dockerfile egress/Dockerfile; then
     install deploy/egress/Dockerfile egress/Dockerfile
-    docker compose build socks-1 socks-2 verify-tunnel
+    docker compose build socks-1 socks-2 socks-3 verify-tunnel
 fi
 
 if changed deploy/Caddyfile Caddyfile; then
