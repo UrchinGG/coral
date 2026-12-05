@@ -7,15 +7,7 @@ import Admin from "@/layouts/Admin.astro";
     <section class="panel wide">
       <h2 class="panel-title">Contribute an Account</h2>
       <p class="muted">
-        Replay bots are spare Minecraft accounts that open Hypixel replays so
-        staff can watch them on Urchin. Add an alt you don't play on: while it
-        is switched on, logging in to it yourself kicks the bot, and the bot
-        kicks you when it reconnects.
-      </p>
-      <p class="muted">
-        The account needs Hypixel network level 25 or above. A bot can be banned
-        or security-blocked by Hypixel, so don't add an account you can't afford
-        to lose.
+        Use an alt at Hypixel level 25 or above that you can afford to lose.
       </p>
       <button type="button" class="button" data-add>
         Add Account
@@ -28,10 +20,6 @@ import Admin from "@/layouts/Admin.astro";
     <p class="muted" data-online></p>
     <div class="table" data-accounts></div>
     <h2 class="group-title">Recordings</h2>
-    <p class="muted">
-      Paste a replay to have a bot record it. The recording stays private to
-      staff and to people you send its link, until you make it public.
-    </p>
     <form class="inline-form" data-new-recording>
       <label class="ffield">
         <span class="label">Replay Command or ID</span>
@@ -42,10 +30,6 @@ import Admin from "@/layouts/Admin.astro";
     <div class="table" data-recordings></div>
     <div class="stack" data-owner hidden>
       <h2 class="group-title">Exit Pool</h2>
-      <p class="muted">
-        Each account connects through one exit, and an exit serves one account
-        at a time. An account with no free exit stays offline.
-      </p>
       <form class="inline-form" data-new-proxy>
         <label class="ffield">
           <span class="label">Addresses, one per line</span>
@@ -417,15 +401,14 @@ import Admin from "@/layouts/Admin.astro";
       "proxies",
       head("exit", ["Address", "Note", "Held By", ""]),
       proxies.map(proxyRow),
-      "No exits yet. Bots stay offline until there is one each.",
+      "No exits yet.",
     );
   }
 
   async function refresh() {
     clearTimeout(poll);
     const list = await load<AccountList>("/recorder/accounts");
-    part("online").textContent =
-      `${list.online} of ${list.total} bots are online across all staff.`;
+    part("online").textContent = `${list.online} of ${list.total} bots online`;
     botNames = new Map(
       list.accounts.flatMap(({ id, minecraft_name }) =>
         minecraft_name ? [[id, minecraft_name] as const] : [],
@@ -452,9 +435,7 @@ import Admin from "@/layouts/Admin.astro";
 
   part("add").addEventListener("click", async () => {
     await call("/recorder/accounts", "POST", {}).then(
-      () =>
-        (part("status").textContent =
-          "Requesting a sign-in code. It appears below in a few seconds."),
+      () => (part("status").textContent = "Requesting a sign-in code…"),
       (error: Error) => (part("status").textContent = error.message),
     );
     refresh();
