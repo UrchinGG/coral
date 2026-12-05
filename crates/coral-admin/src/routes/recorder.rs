@@ -1,0 +1,391 @@
+use axum::extract::{Path, State};
+use axum::routing::{delete, get, post};
+use axum::{Extension, Json, Router};
+use chrono::{DateTime, Utc};
+use database::{RecorderAccount, RecorderProxy, RecorderRepository, RecorderState};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::audit;
+use crate::auth::AdminActor;
+use crate::error::AdminError;
+use crate::permissions::Permission;
+use crate::state::AppState;
+use crate::{serde_id, serde_ts};
+
+const ADD_ACTION: &str = "recorder_account_add";
+const REMOVE_ACTION: &str = "recorder_account_remove";
+const ENABLE_ACTION: &str = "recorder_account_enable";
+const SIGN_IN_ACTION: &str = "recorder_account_sign_in";
+const PROXY_ADD_ACTION: &str = "recorder_proxy_add";
+const PROXY_REMOVE_ACTION: &str = "recorder_proxy_remove";
+const ONLINE_STATES: [RecorderState; 2] = [RecorderState::Ready, RecorderState::Busy];
+const MAX_ADDRESS_CHARS: usize = 255;
+const MAX_NOTE_CHARS: usize = 200;
+
+#[derive(Serialize)]
+struct AccountList {
+    accounts: Vec<AccountView>,
+    online: usize,
+    total: usize,
+}
+
+#[derive(Serialize)]
+struct AccountView {
+    id: i64,
+    #[serde(serialize_with = "serde_id::discord_id")]
+    added_by: i64,
+    minecraft_uuid: Option<Uuid>,
+    minecraft_name: Option<String>,
+    hypixel_rank: Option<String>,
+    network_level: Option<f32>,
+    enabled: bool,
+    state: String,
+    state_detail: String,
+    #[serde(serialize_with = "serde_ts::micros")]
+    state_since: DateTime<Utc>,
+    sign_in: Option<SignInView>,
+}
+
+#[derive(Serialize)]
+struct SignInView {
+    code: String,
+    url: String,
+    #[serde(serialize_with = "serde_ts::micros")]
+    expires_at: DateTime<Utc>,
+}
+
+#[derive(Serialize)]
+struct ProxyView {
+    id: i64,
+    address: String,
+    enabled: bool,
+    account_id: Option<i64>,
+    note: String,
+}
+
+#[derive(Deserialize)]
+struct EnabledBody {
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct NewProxyBody {
+    address: String,
+    #[serde(default)]
+    note: String,
+}
+
+impl From<RecorderAccount> for AccountView {
+    fn from(account: RecorderAccount) -> Self {
+        let awaiting = account.state == RecorderState::AwaitingApproval.as_str();
+        let sign_in = match (
+            account.sign_in_code,
+            account.sign_in_url,
+            account.sign_in_expires_at,
+        ) {
+            (Some(code), Some(url), Some(expires_at)) if awaiting => Some(SignInView {
+                code,
+                url,
+                expires_at,
+            }),
+            _ => None,
+        };
+        AccountView {
+            id: account.id,
+            added_by: account.added_by,
+            minecraft_uuid: account.minecraft_uuid,
+            minecraft_name: account.minecraft_name,
+            hypixel_rank: account.hypixel_rank,
+            network_level: account.network_level,
+            enabled: account.enabled,
+            state: account.state,
+            state_detail: account.state_detail,
+            state_since: account.state_since,
+            sign_in,
+        }
+    }
+}
+
+impl From<RecorderProxy> for ProxyView {
+    fn from(proxy: RecorderProxy) -> Self {
+        ProxyView {
+            id: proxy.id,
+            address: proxy.address,
+            enabled: proxy.enabled,
+            account_id: proxy.account_id,
+            note: proxy.note,
+        }
+    }
+}
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/accounts", get(list_accounts).post(add_account))
+        .route("/accounts/{id}", delete(remove_account))
+        .route("/accounts/{id}/enabled", post(set_enabled))
+        .route("/accounts/{id}/sign-in", post(request_sign_in))
+        .route("/proxies", get(list_proxies).post(add_proxy))
+        .route("/proxies/{id}", delete(remove_proxy))
+}
+
+async fn list_accounts(
+    State(state): State<AppState>,
+    Extension(actor): Extension<AdminActor>,
+) -> Result<Json<AccountList>, AdminError> {
+    let all = RecorderRepository::new(state.db.pool()).accounts().await?;
+    let online = all
+        .iter()
+        .filter(|account| {
+            ONLINE_STATES
+                .iter()
+                .any(|online| account.state == online.as_str())
+        })
+        .count();
+    let total = all.len();
+    let accounts = all
+        .into_iter()
+        .filter(|account| may_manage(&actor, account))
+        .map(AccountView::from)
+        .collect();
+    Ok(Json(AccountList {
+        accounts,
+        online,
+        total,
+    }))
+}
+
+async fn add_account(
+    State(state): State<AppState>,
+    Extension(actor): Extension<AdminActor>,
+) -> Result<Json<AccountView>, AdminError> {
+    let repo = RecorderRepository::new(state.db.pool());
+    let unfinished = repo
+        .accounts_added_by(actor.discord_id)
+        .await?
+        .into_iter()
+        .find(is_unfinished_sign_in);
+    if let Some(account) = unfinished {
+        return Ok(Json(account.into()));
+    }
+    let account = repo.request_account(actor.discord_id).await?;
+    audit::log(
+        &state,
+        actor.discord_id,
+        ADD_ACTION,
+        &account.id.to_string(),
+        json!({}),
+    )
+    .await;
+    Ok(Json(account.into()))
+}
+
+async fn remove_account(
+    State(state): State<AppState>,
+    Extension(actor): Extension<AdminActor>,
+    Path(id): Path<i64>,
+) -> Result<Json<()>, AdminError> {
+    let account = managed_account(&state, &actor, id).await?;
+    RecorderRepository::new(state.db.pool())
+        .remove_account(id)
+        .await?;
+    let details = json!({ "minecraft_name": account.minecraft_name, "added_by": account.added_by.to_string() });
+    audit::log(
+        &state,
+        actor.discord_id,
+        REMOVE_ACTION,
+        &id.to_string(),
+        details,
+    )
+    .await;
+    Ok(Json(()))
+}
+
+async fn set_enabled(
+    State(state): State<AppState>,
+    Extension(actor): Extension<AdminActor>,
+    Path(id): Path<i64>,
+    Json(body): Json<EnabledBody>,
+) -> Result<Json<()>, AdminError> {
+    managed_account(&state, &actor, id).await?;
+    RecorderRepository::new(state.db.pool())
+        .set_enabled(id, body.enabled)
+        .await?;
+    let details = json!({ "enabled": body.enabled });
+    audit::log(
+        &state,
+        actor.discord_id,
+        ENABLE_ACTION,
+        &id.to_string(),
+        details,
+    )
+    .await;
+    Ok(Json(()))
+}
+
+async fn request_sign_in(
+    State(state): State<AppState>,
+    Extension(actor): Extension<AdminActor>,
+    Path(id): Path<i64>,
+) -> Result<Json<()>, AdminError> {
+    managed_account(&state, &actor, id).await?;
+    RecorderRepository::new(state.db.pool())
+        .request_sign_in(id)
+        .await?;
+    audit::log(
+        &state,
+        actor.discord_id,
+        SIGN_IN_ACTION,
+        &id.to_string(),
+        json!({}),
+    )
+    .await;
+    Ok(Json(()))
+}
+
+async fn list_proxies(State(state): State<AppState>) -> Result<Json<Vec<ProxyView>>, AdminError> {
+    let proxies = RecorderRepository::new(state.db.pool()).proxies().await?;
+    Ok(Json(proxies.into_iter().map(ProxyView::from).collect()))
+}
+
+async fn add_proxy(
+    State(state): State<AppState>,
+    Extension(actor): Extension<AdminActor>,
+    Json(body): Json<NewProxyBody>,
+) -> Result<Json<ProxyView>, AdminError> {
+    let address = body.address.trim();
+    let note = body.note.trim();
+    if !is_proxy_address(address) || note.chars().count() > MAX_NOTE_CHARS {
+        return Err(AdminError::BadRequest(
+            "A proxy is a host and a port, such as us-nyc-wg-socks5-301.relays.mullvad.net:1080."
+                .to_owned(),
+        ));
+    }
+    let proxy = RecorderRepository::new(state.db.pool())
+        .add_proxy(address, None, note)
+        .await?
+        .ok_or_else(|| AdminError::Rejected(format!("{address} is already in the pool.")))?;
+    audit::log(
+        &state,
+        actor.discord_id,
+        PROXY_ADD_ACTION,
+        address,
+        json!({}),
+    )
+    .await;
+    Ok(Json(proxy.into()))
+}
+
+async fn remove_proxy(
+    State(state): State<AppState>,
+    Extension(actor): Extension<AdminActor>,
+    Path(id): Path<i64>,
+) -> Result<Json<()>, AdminError> {
+    let removed = RecorderRepository::new(state.db.pool())
+        .remove_proxy(id)
+        .await?;
+    if !removed {
+        return Err(AdminError::NotFound(format!("No recorder proxy {id}.")));
+    }
+    audit::log(
+        &state,
+        actor.discord_id,
+        PROXY_REMOVE_ACTION,
+        &id.to_string(),
+        json!({}),
+    )
+    .await;
+    Ok(Json(()))
+}
+
+async fn managed_account(
+    state: &AppState,
+    actor: &AdminActor,
+    id: i64,
+) -> Result<RecorderAccount, AdminError> {
+    RecorderRepository::new(state.db.pool())
+        .account(id)
+        .await?
+        .filter(|account| may_manage(actor, account))
+        .ok_or_else(|| AdminError::NotFound(format!("No recorder account {id}.")))
+}
+
+fn may_manage(actor: &AdminActor, account: &RecorderAccount) -> bool {
+    account.added_by == actor.discord_id || actor.can(Permission::Owner)
+}
+
+fn is_unfinished_sign_in(account: &RecorderAccount) -> bool {
+    account.minecraft_uuid.is_none() && account.state != RecorderState::Stopped.as_str()
+}
+
+fn is_proxy_address(address: &str) -> bool {
+    let well_formed = |(host, port): (&str, &str)| {
+        !host.is_empty()
+            && port.parse::<u16>().is_ok()
+            && host
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || ".-".contains(character))
+    };
+    address.len() <= MAX_ADDRESS_CHARS && address.rsplit_once(':').is_some_and(well_formed)
+}
+
+#[cfg(test)]
+mod tests {
+    use database::AccessRank;
+
+    use super::*;
+
+    fn account(added_by: i64) -> RecorderAccount {
+        RecorderAccount {
+            id: 1,
+            added_by,
+            minecraft_uuid: None,
+            minecraft_name: None,
+            hypixel_rank: None,
+            network_level: None,
+            enabled: true,
+            state: RecorderState::AwaitingApproval.as_str().to_owned(),
+            state_detail: String::new(),
+            state_since: Utc::now(),
+            sign_in_code: Some("ABCD1234".to_owned()),
+            sign_in_url: Some("https://www.microsoft.com/link".to_owned()),
+            sign_in_expires_at: Some(Utc::now()),
+            created_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn staff_manage_their_own_accounts_and_owners_manage_all() {
+        let helper = AdminActor {
+            discord_id: 7,
+            rank: AccessRank::Helper,
+        };
+        let owner = AdminActor {
+            discord_id: 8,
+            rank: AccessRank::Owner,
+        };
+        assert!(may_manage(&helper, &account(7)));
+        assert!(!may_manage(&helper, &account(9)));
+        assert!(may_manage(&owner, &account(9)));
+    }
+
+    #[test]
+    fn the_sign_in_code_shows_only_while_awaiting_approval() {
+        assert!(AccountView::from(account(7)).sign_in.is_some());
+        let mut stopped = account(7);
+        stopped.state = RecorderState::Stopped.as_str().to_owned();
+        assert!(AccountView::from(stopped).sign_in.is_none());
+    }
+
+    #[test]
+    fn proxy_addresses_are_a_host_and_a_port() {
+        assert!(is_proxy_address(
+            "us-nyc-wg-socks5-301.relays.mullvad.net:1080"
+        ));
+        assert!(is_proxy_address("10.64.0.1:1080"));
+        assert!(!is_proxy_address("relays.mullvad.net"));
+        assert!(!is_proxy_address("user:pass@host:1080"));
+        assert!(!is_proxy_address("host:99999"));
+    }
+}

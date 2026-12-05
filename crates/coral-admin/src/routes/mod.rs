@@ -23,6 +23,7 @@ mod moderation_recent;
 mod overview;
 mod platform;
 mod players;
+mod recorder;
 mod ref_labels;
 mod request_log;
 mod search;
@@ -58,6 +59,7 @@ pub fn api_router(state: AppState) -> Router {
         .nest("/accounts", accounts::router())
         .nest("/traffic", traffic::router())
         .nest("/flags", flags::router())
+        .nest("/recorder", recorder::router())
         .nest("/actions", actions::router())
         .route(
             "/moderation/recent",

@@ -1,0 +1,326 @@
+---
+import Admin from "@/layouts/Admin.astro";
+---
+
+<Admin title="Replay Bots">
+  <div id="recorder" class="stack">
+    <section class="panel wide">
+      <h2 class="panel-title">Contribute an Account</h2>
+      <p class="muted">
+        Replay bots are spare Minecraft accounts that open Hypixel replays so
+        staff can watch them on Urchin. Add an alt you don't play on: while it
+        is switched on, logging in to it yourself kicks the bot, and the bot
+        kicks you when it reconnects.
+      </p>
+      <p class="muted">
+        The account needs Hypixel network level 25 or above. A bot can be banned
+        or security-blocked by Hypixel, so don't add an account you can't afford
+        to lose.
+      </p>
+      <button type="button" class="button" data-add>
+        Add Account
+      </button>
+      <p class="muted" data-status></p>
+    </section>
+    <h2 class="group-title">Your Accounts</h2>
+    <p class="muted" data-online></p>
+    <div class="table" data-accounts></div>
+    <div data-owner hidden>
+      <h2 class="group-title">Exit Pool</h2>
+      <p class="muted">
+        Each account connects through one exit, and an exit serves one account
+        at a time. An account with no free exit stays offline.
+      </p>
+      <form class="inline-form" data-new-proxy>
+        <label class="ffield">
+          <span class="label">Addresses, one per line</span>
+          <textarea
+            class="field"
+            name="addresses"
+            rows="3"
+            placeholder="us-chi-wg-socks5-202.relays.mullvad.net:1080"
+            required
+          ></textarea>
+        </label>
+        <label class="ffield">
+          <span class="label">Note</span>
+          <input class="field" name="note" />
+        </label>
+        <button class="button">Add Exits</button>
+      </form>
+      <div class="table" data-proxies></div>
+    </div>
+  </div>
+</Admin>
+
+<style is:global>
+  #recorder .table-row.bot {
+    grid-template-columns:
+      minmax(140px, 1.2fr) 90px 70px minmax(200px, 2fr)
+      minmax(220px, auto);
+    min-width: 760px;
+
+    & > span:nth-child(4) {
+      white-space: normal;
+    }
+  }
+
+  #recorder .table-row.exit {
+    grid-template-columns: minmax(260px, 2fr) minmax(120px, 1fr) 110px 90px;
+    min-width: 620px;
+  }
+
+  #recorder .bot-actions {
+    display: flex;
+    gap: 8px;
+    justify-content: flex-end;
+  }
+</style>
+
+<script>
+  import { call, load } from "@/lib/api";
+  import { el } from "@/lib/dom";
+  import { MISSING, titleCase } from "@/lib/format";
+  import { can, session } from "@/lib/session";
+  import { ago, time } from "@/lib/time";
+
+  interface SignIn {
+    code: string;
+    url: string;
+    expires_at: string;
+  }
+
+  interface Account {
+    id: number;
+    added_by: string;
+    minecraft_name: string | null;
+    hypixel_rank: string | null;
+    network_level: number | null;
+    enabled: boolean;
+    state: string;
+    state_detail: string;
+    state_since: string;
+    sign_in: SignIn | null;
+  }
+
+  interface AccountList {
+    accounts: Account[];
+    online: number;
+    total: number;
+  }
+
+  interface Proxy {
+    id: number;
+    address: string;
+    enabled: boolean;
+    account_id: number | null;
+    note: string;
+  }
+
+  const SIGNING_IN = ["sign_in_requested", "awaiting_approval"];
+  const ONLINE = ["ready", "busy"];
+  const SIGN_IN_POLL_MS = 3_000;
+  const IDLE_POLL_MS = 15_000;
+  const RANKS: Record<string, string> = {
+    none: "None",
+    vip: "VIP",
+    vip_plus: "VIP+",
+    mvp: "MVP",
+    mvp_plus: "MVP+",
+    mvp_plus_plus: "MVP++",
+  };
+  const root = document.getElementById("recorder")!;
+  const part = <T extends HTMLElement = HTMLElement>(name: string) =>
+    root.querySelector<T>(`[data-${name}]`)!;
+  let poll: ReturnType<typeof setTimeout>;
+  let owner = false;
+
+  const head = (kind: string, labels: string[]) =>
+    el(
+      "div",
+      { className: `table-row ${kind} head` },
+      ...labels.map((label) => el("span", { textContent: label })),
+    );
+
+  const stateClass = (account: Account) =>
+    account.state === "stopped"
+      ? "bad"
+      : ONLINE.includes(account.state)
+        ? "ok"
+        : "dim";
+
+  function action(label: string, run: () => Promise<unknown>, danger = false) {
+    const button = el("button", {
+      type: "button",
+      className: `button small${danger ? " danger" : ""}`,
+      textContent: label,
+    });
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      await run().then(
+        () => (part("status").textContent = ""),
+        (error: Error) => (part("status").textContent = error.message),
+      );
+      refresh();
+    });
+    return button;
+  }
+
+  function stateCell(account: Account) {
+    if (account.sign_in)
+      return el(
+        "span",
+        {},
+        "Open ",
+        el("a", {
+          className: "ref",
+          href: account.sign_in.url,
+          target: "_blank",
+          rel: "noopener",
+          textContent: account.sign_in.url,
+        }),
+        " and enter ",
+        el("b", {
+          className: "strong code",
+          textContent: account.sign_in.code,
+        }),
+        el("span", {
+          className: "muted block",
+          textContent: `The code runs out at ${time(account.sign_in.expires_at)}.`,
+        }),
+      );
+    return el(
+      "span",
+      {},
+      el("span", {
+        className: stateClass(account),
+        textContent: account.enabled
+          ? titleCase(account.state)
+          : "Switched off",
+      }),
+      el("span", {
+        className: "muted block",
+        textContent: account.state_detail || ago(account.state_since),
+      }),
+    );
+  }
+
+  function accountRow(account: Account) {
+    const path = `/recorder/accounts/${account.id}`;
+    const actions = el("span", { className: "bot-actions" });
+    if (account.state === "stopped")
+      actions.append(
+        action("Sign In Again", () => call(`${path}/sign-in`, "POST", {})),
+      );
+    if (account.minecraft_name)
+      actions.append(
+        action(account.enabled ? "Switch Off" : "Switch On", () =>
+          call(`${path}/enabled`, "POST", { enabled: !account.enabled }),
+        ),
+      );
+    actions.append(action("Remove", () => call(path, "DELETE"), true));
+    return el(
+      "div",
+      { className: "table-row bot" },
+      el("b", {
+        className: "strong",
+        textContent: account.minecraft_name ?? "Signing in…",
+      }),
+      el("span", {
+        textContent: account.hypixel_rank
+          ? (RANKS[account.hypixel_rank] ?? account.hypixel_rank)
+          : MISSING,
+      }),
+      el("span", {
+        textContent:
+          account.network_level === null
+            ? MISSING
+            : String(Math.floor(account.network_level)),
+      }),
+      stateCell(account),
+      actions,
+    );
+  }
+
+  function proxyRow(proxy: Proxy) {
+    return el(
+      "div",
+      { className: "table-row exit" },
+      el("span", { className: "code", textContent: proxy.address }),
+      el("span", { className: "dim", textContent: proxy.note }),
+      el("span", {
+        className: proxy.account_id === null ? "dim" : "ok",
+        textContent:
+          proxy.account_id === null ? "Free" : `Account ${proxy.account_id}`,
+      }),
+      action(
+        "Remove",
+        () => call(`/recorder/proxies/${proxy.id}`, "DELETE"),
+        true,
+      ),
+    );
+  }
+
+  async function refreshProxies() {
+    const proxies = await load<Proxy[]>("/recorder/proxies");
+    part("proxies").replaceChildren(
+      head("exit", ["Address", "Note", "Held By", ""]),
+      ...proxies.map(proxyRow),
+    );
+  }
+
+  async function refresh() {
+    clearTimeout(poll);
+    const list = await load<AccountList>("/recorder/accounts");
+    part("online").textContent =
+      `${list.online} of ${list.total} bots are online across all staff.`;
+    part("accounts").replaceChildren(
+      head("bot", ["Account", "Rank", "Level", "State", ""]),
+      ...list.accounts.map(accountRow),
+    );
+    if (owner) await refreshProxies();
+    const signingIn = list.accounts.some((account) =>
+      SIGNING_IN.includes(account.state),
+    );
+    poll = setTimeout(refresh, signingIn ? SIGN_IN_POLL_MS : IDLE_POLL_MS);
+  }
+
+  part("add").addEventListener("click", async () => {
+    await call("/recorder/accounts", "POST", {}).then(
+      () =>
+        (part("status").textContent =
+          "Requesting a sign-in code. It appears below in a few seconds."),
+      (error: Error) => (part("status").textContent = error.message),
+    );
+    refresh();
+  });
+
+  part<HTMLFormElement>("new-proxy").addEventListener(
+    "submit",
+    async (event) => {
+      event.preventDefault();
+      const form = event.target as HTMLFormElement;
+      const values = new FormData(form);
+      const note = String(values.get("note") ?? "");
+      const addresses = String(values.get("addresses"))
+        .split(/\s+/)
+        .filter(Boolean);
+      const failures: string[] = [];
+      for (const address of addresses)
+        await call("/recorder/proxies", "POST", { address, note }).catch(
+          (error: Error) => failures.push(`${address}: ${error.message}`),
+        );
+      part("status").textContent = failures.join(" ");
+      if (!failures.length) form.reset();
+      refresh();
+    },
+  );
+
+  session().then((viewer) => {
+    owner = can(viewer, "owner");
+    part("owner").hidden = !owner;
+    refresh().catch((error: Error) => {
+      part("status").textContent = error.message;
+    });
+  });
+</script>
