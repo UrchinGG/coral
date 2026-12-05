@@ -114,6 +114,8 @@ services:
     image: infra-vm:5000/coral-api:latest
 
     restart: unless-stopped
+    volumes:
+      - recordings:/recordings:ro
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
@@ -212,6 +214,7 @@ services:
     cap_add: [NET_ADMIN]
     volumes:
       - /home/debian/coral-r730/recorder/wg0.conf:/etc/wireguard/wg0.conf:ro
+      - recordings:/recordings
     environment:
       DATABASE_URL: ${DATABASE_URL}
       CORAL_API_URL: http://coral-api:${API_PORT:-8000}
@@ -236,3 +239,4 @@ services:
 volumes:
   pg_data:
   redis_data:
+  recordings:
