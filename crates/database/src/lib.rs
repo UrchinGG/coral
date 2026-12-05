@@ -19,6 +19,7 @@ mod minecraft_blocks;
 mod periods;
 mod plugin_registry;
 mod pool;
+mod recorder;
 mod review_guide;
 mod review_rules;
 mod reviews;
@@ -61,6 +62,7 @@ pub use plugin_registry::{
     PluginSortMode, PluginSummary, ReleaseBody,
 };
 pub use pool::{Database, PoolSettings};
+pub use recorder::{RecorderAccount, RecorderProxy, RecorderRepository, RecorderState};
 pub use review_guide::{ReviewGuideConfig, ReviewGuideRepository};
 pub use review_rules::{ReviewRules, ReviewRulesRepository};
 pub use reviews::{
