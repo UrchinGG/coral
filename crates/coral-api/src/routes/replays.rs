@@ -28,11 +28,27 @@ const CORAL_SERVICES: i64 = 0;
 pub struct ReplayRequest {
     /// A Hypixel replay ID, or the `/replay <id>` command it came in.
     pub replay: String,
+    /// Lets anyone watch the recording on urchin.gg. Only applies to a replay not submitted before.
+    #[serde(default)]
+    pub public: bool,
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct ReplayAccessRequest {
+    /// Whether anyone may watch the recording on urchin.gg without the key in its link.
+    pub public: Option<bool>,
+    /// Replaces the key in a private recording's `watch_url`, so links handed out before stop working.
+    #[serde(default)]
+    pub reset_watch_link: bool,
 }
 
 #[derive(Serialize, ToSchema)]
 pub struct ReplayRecordingResponse {
     pub replay_id: String,
+    /// Whether anyone may watch the recording on urchin.gg.
+    pub public: bool,
+    /// Opens the recording in the Urchin viewer. A private recording's link carries a key: anyone holding the link can watch.
+    pub watch_url: String,
     /// `queued`, `recording`, `ready` or `failed`.
     pub state: String,
     /// Why a recording failed or is waiting; empty otherwise.
@@ -74,10 +90,18 @@ impl<S: Send + Sync> FromRequestParts<S> for ReplayCaller {
     }
 }
 
+impl ReplayCaller {
+    fn manages(&self, recording: &ReplayRecording) -> bool {
+        self.requested_by == CORAL_SERVICES || self.requested_by == recording.requested_by
+    }
+}
+
 impl From<ReplayRecording> for ReplayRecordingResponse {
     fn from(recording: ReplayRecording) -> Self {
         ReplayRecordingResponse {
             replay_id: recording.replay_id.to_string(),
+            public: recording.public,
+            watch_url: recording.watch_url(),
             state: recording.state,
             detail: recording.state_detail,
             duration_ms: recording.duration_ms,
@@ -91,7 +115,10 @@ impl From<ReplayRecording> for ReplayRecordingResponse {
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/replays", post(submit_replay))
-        .route("/replays/{replay_id}", get(replay_status))
+        .route(
+            "/replays/{replay_id}",
+            get(replay_status).patch(set_replay_access),
+        )
         .route("/replays/{replay_id}/download", get(download_replay))
 }
 
@@ -117,7 +144,9 @@ pub async fn submit_replay(
         .and_then(|replay| Uuid::parse_str(&replay.id).ok())
         .ok_or_else(|| ApiError::BadRequest("replay must be a Hypixel replay ID".into()))?;
     let recordings = ReplayRecordingRepository::new(state.db.pool());
-    recordings.enqueue(replay_id, caller.requested_by).await?;
+    recordings
+        .enqueue(replay_id, caller.requested_by, request.public)
+        .await?;
     Ok(Json(recording(&state, replay_id).await?.into()))
 }
 
@@ -143,6 +172,41 @@ pub async fn replay_status(
 }
 
 #[utoipa::path(
+    patch,
+    path = "/v3/replays/{replay_id}",
+    description = "Changes who may watch a recording you submitted on urchin.gg: make it public or private, or replace the key in its private `watch_url`. A replay cited in a published tag review is always made public. Requires the `Replays` permission.",
+    params(("replay_id" = String, Path, description = "Hypixel replay ID")),
+    request_body = ReplayAccessRequest,
+    responses(
+        (status = 200, description = "The replay's recording", body = ReplayRecordingResponse),
+        (status = 403, description = "Missing the Replays permission, or submitted by someone else", body = ErrorResponse),
+        (status = 404, description = "Never submitted", body = ErrorResponse),
+    ),
+    tag = "Replays",
+    security(("api_key" = []))
+)]
+pub async fn set_replay_access(
+    State(state): State<AppState>,
+    caller: ReplayCaller,
+    Path(replay_id): Path<Uuid>,
+    Json(request): Json<ReplayAccessRequest>,
+) -> Result<Json<ReplayRecordingResponse>, ApiError> {
+    if !caller.manages(&recording(&state, replay_id).await?) {
+        return Err(ApiError::Forbidden(
+            "only the key that submitted a replay may change its access".into(),
+        ));
+    }
+    let recordings = ReplayRecordingRepository::new(state.db.pool());
+    if let Some(public) = request.public {
+        recordings.set_public(replay_id, public).await?;
+    }
+    if request.reset_watch_link {
+        recordings.reset_share_key(replay_id).await?;
+    }
+    Ok(Json(recording(&state, replay_id).await?.into()))
+}
+
+#[utoipa::path(
     get,
     path = "/v3/replays/{replay_id}/download",
     description = "Downloads a recorded replay as a ReplayMod `.mcpr` archive: the full Minecraft 1.8.9 (protocol 47) packet stream Hypixel's replay viewer sent, from the start of the game to its end. Available once the recording's `state` is `ready`. Requires the `Replays` permission.",
@@ -160,7 +224,21 @@ pub async fn download_replay(
     _caller: ReplayCaller,
     Path(replay_id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
-    let recording = recording(&state, replay_id).await?;
+    archive(&recording(&state, replay_id).await?).await
+}
+
+pub(crate) async fn recording(
+    state: &AppState,
+    replay_id: Uuid,
+) -> Result<ReplayRecording, ApiError> {
+    ReplayRecordingRepository::new(state.db.pool())
+        .get(replay_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("replay {replay_id} was never submitted")))
+}
+
+pub(crate) async fn archive(recording: &ReplayRecording) -> Result<Response, ApiError> {
+    let replay_id = recording.replay_id;
     if recording.state != READY {
         return Err(ApiError::NotFound(format!(
             "replay {replay_id} is {}, not recorded yet",
@@ -181,13 +259,6 @@ pub async fn download_replay(
         ),
     ];
     Ok((headers, Body::from(archive)).into_response())
-}
-
-async fn recording(state: &AppState, replay_id: Uuid) -> Result<ReplayRecording, ApiError> {
-    ReplayRecordingRepository::new(state.db.pool())
-        .get(replay_id)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("replay {replay_id} was never submitted")))
 }
 
 fn recordings_directory() -> PathBuf {
@@ -286,6 +357,14 @@ mod tests {
         recording["state"].as_str().unwrap_or_default().to_owned()
     }
 
+    fn watch_url_of(body: &[u8]) -> String {
+        let recording: Value = serde_json::from_slice(body).unwrap();
+        recording["watch_url"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
     #[tokio::test]
     async fn a_replay_is_submitted_once_and_downloads_when_recorded() {
         let Some(api) = api().await else {
@@ -324,6 +403,33 @@ mod tests {
                 .0,
             404
         );
+
+        let other = api.developer(permissions::REPLAYS).await;
+        let open = json!({ "public": true, "reset_watch_link": true });
+        assert_eq!(
+            api.call(Method::PATCH, &status_uri, &other, open.clone())
+                .await
+                .0,
+            403
+        );
+        let private_link = watch_url_of(
+            &api.call(Method::GET, &status_uri, &key, Value::Null)
+                .await
+                .1,
+        );
+        assert!(private_link.contains("&key="));
+        let site_uri = format!("/me/replays/{replay_id}");
+        let key_query = private_link.split_once('&').unwrap().1;
+        let api = &api;
+        let site =
+            |uri: String| async move { api.call(Method::GET, &uri, "", Value::Null).await.0 };
+        assert_eq!(site(site_uri.clone()).await, 401);
+        assert_eq!(site(format!("{site_uri}?key=wrong")).await, 401);
+        assert_eq!(site(format!("{site_uri}?{key_query}")).await, 200);
+        let (status, body) = api.call(Method::PATCH, &status_uri, &key, open).await;
+        assert_eq!(status, 200);
+        assert!(!watch_url_of(&body).contains("key="));
+        assert_eq!(site(site_uri.clone()).await, 200);
 
         std::fs::write(directory.join(format!("{replay_id}.mcpr")), ARCHIVE).unwrap();
         ReplayRecordingRepository::new(api.state.db.pool())

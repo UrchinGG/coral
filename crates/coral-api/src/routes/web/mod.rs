@@ -1,4 +1,5 @@
 mod me;
+mod replays;
 pub(crate) mod session;
 
 use axum::{
@@ -77,6 +78,8 @@ pub fn router() -> Router<AppState> {
         .route("/me/starfish", get(me::starfish))
         .route("/me/starfish/checkout", post(me::starfish_checkout))
         .route("/me/activity", get(me::activity))
+        .route("/me/replays/{replay_id}", get(replays::status))
+        .route("/me/replays/{replay_id}/download", get(replays::download))
 }
 
 async fn sign_in(

@@ -14,7 +14,7 @@ use crate::{
             LinksResponse, SetPrimaryRequest,
         },
         minecraft_auth::{ChallengeResponse, SignInRequest, SignInResponse},
-        replays::{ReplayRecordingResponse, ReplayRequest},
+        replays::{ReplayAccessRequest, ReplayRecordingResponse, ReplayRequest},
         resolve::ResolveResponse,
         session::*,
         tags::{AddTagBody, LockRequest, RemoveTagBody, TargetQuery, UpdateTagBody},
@@ -76,6 +76,7 @@ use crate::{
 
         crate::routes::replays::submit_replay,
         crate::routes::replays::replay_status,
+        crate::routes::replays::set_replay_access,
         crate::routes::replays::download_replay,
         crate::health_check,
     ),
