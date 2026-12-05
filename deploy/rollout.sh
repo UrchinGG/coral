@@ -34,6 +34,10 @@ roll_api() {
     docker stop "$old" && docker rm -f "$old"
 }
 
+recorder_ready() {
+    [ -s recorder/wg0.conf ] && grep -q '^RECORDER_TOKEN_KEY=.' .env 2>/dev/null
+}
+
 built=("$@")
 services=("$@")
 
@@ -63,6 +67,8 @@ fi
 for service in "${services[@]}"; do
     if [ "$service" = coral-api ]; then
         roll_api
+    elif [ "$service" = coral-recorder ] && ! recorder_ready; then
+        echo "coral-recorder: not started; it needs recorder/wg0.conf and RECORDER_TOKEN_KEY in .env"
     else
         docker compose up -d --wait --wait-timeout 120 "$service"
     fi

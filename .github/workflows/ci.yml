@@ -44,6 +44,7 @@ jobs:
       services: ${{ steps.affected.outputs.services }}
       web: ${{ steps.affected.outputs.web }}
       replay: ${{ steps.affected.outputs.replay }}
+      recorder: ${{ steps.affected.outputs.recorder }}
       deploy: ${{ steps.affected.outputs.deploy }}
     steps:
       - uses: actions/checkout@v4
@@ -126,8 +127,9 @@ jobs:
       - uses: actions/checkout@v4
       - run: echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
       - run: flock -s "$RUST_LOCK" cargo fmt --all -- --check
-      - run: flock -s "$RUST_LOCK" cargo clippy --workspace --exclude xtask --target wasm32-unknown-unknown
-      - run: flock -s "$RUST_LOCK" cargo clippy -p xtask
+      - run: flock -s "$RUST_LOCK" cargo clippy --workspace --exclude xtask --exclude replay-recorder --target wasm32-unknown-unknown
+      - run: flock -s "$RUST_LOCK" cargo clippy -p xtask -p replay-recorder --all-targets
+      - run: flock -s "$RUST_LOCK" cargo test -p replay-recorder
 
   web:
     needs: changes
@@ -194,29 +196,35 @@ jobs:
     needs: changes
     if: >-
       github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
-      && needs.changes.outputs.services != ''
+      && (needs.changes.outputs.services != '' || needs.changes.outputs.recorder == 'true')
     runs-on: [self-hosted, linux, coral]
     outputs:
       targets: ${{ steps.targets.outputs.targets }}
     env:
       SERVICES: ${{ needs.changes.outputs.services }}
+      RECORDER: ${{ needs.changes.outputs.recorder == 'true' && 'coral-recorder' || '' }}
     steps:
       - uses: actions/checkout@v4
       - name: Run this runner's build hook, if it has one
         run: '[ -z "${BUILD_HOOK:-}" ] || "$BUILD_HOOK"'
       - id: targets
-        run: echo "targets=$SERVICES" | tee -a "$GITHUB_OUTPUT"
+        run: echo "targets=$SERVICES $RECORDER" | tee -a "$GITHUB_OUTPUT"
       - name: Build and push
-        env:
-          TARGETS: ${{ steps.targets.outputs.targets }}
         run: |
-          for target in $TARGETS; do
+          for target in $SERVICES; do
             docker build --target "$target" \
               --build-arg BINS="$SERVICES" \
               --tag "$REGISTRY/$target:latest" \
               --tag "$REGISTRY/$target:$GITHUB_SHA" .
             docker push --all-tags "$REGISTRY/$target"
           done
+      - name: Build and push the recorder
+        if: env.RECORDER != ''
+        run: |
+          docker build --file replay/recorder/Dockerfile \
+            --tag "$REGISTRY/$RECORDER:latest" \
+            --tag "$REGISTRY/$RECORDER:$GITHUB_SHA" .
+          docker push --all-tags "$REGISTRY/$RECORDER"
 
   deploy:
     needs: [changes, fmt, clippy, test, web, images]

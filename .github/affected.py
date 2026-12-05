@@ -80,12 +80,15 @@ def main():
     def changed(prefix):
         return everything or any(file.startswith(prefix) for file in files)
 
+    recorder = changed("replay/") or "database" in affected
+
     outputs = {
         "rust": bool(affected),
         "packages": " ".join(sorted(affected)),
         "services": " ".join(services),
         "web": Path("web/package.json").is_file() and (site or changed("web/") or changed("replay/")),
-        "replay": changed("replay/"),
+        "replay": recorder,
+        "recorder": recorder,
         "deploy": changed("deploy/"),
     }
     for key, value in outputs.items():
