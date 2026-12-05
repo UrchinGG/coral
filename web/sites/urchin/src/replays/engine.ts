@@ -72,7 +72,7 @@ export const download = (url: string) => {
 
 export const fileSource = (file: File) => ({
   name: file.name,
-  src: undefined,
+  link: undefined,
   read: async () => new Uint8Array(await file.arrayBuffer()),
 });
 
@@ -80,7 +80,7 @@ export const urlSource = (src: string, read = download(src)) => {
   const { pathname } = new URL(src, location.href);
   return {
     name: decodeURIComponent(pathname.slice(pathname.lastIndexOf("/") + 1)),
-    src,
+    link: { src },
     read,
   };
 };

@@ -3,6 +3,8 @@ import { $, safely } from "./dom";
 const screen = $("#loading");
 const bar = $("#loading-bar");
 const percent = $("#loading-percent");
+const title = $("#loading h2");
+const OPENING = title.textContent;
 const GPU_NOTICE_DISMISSED = "replay.gpu-notice-dismissed";
 
 export const loading = {
@@ -14,8 +16,12 @@ export const loading = {
       fraction === null ? null : String(Math.round(fraction * 100));
     percent.textContent = bar.ariaValueNow ? `${bar.ariaValueNow}%` : "";
   },
+  waiting(message: string) {
+    title.textContent = message;
+  },
   done() {
     screen.hidden = true;
+    title.textContent = OPENING;
   },
 };
 

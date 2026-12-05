@@ -7,7 +7,7 @@ import { EVENT_LABELS, feedText, involved, type GameEvent } from "./events";
 import { bindHud } from "./hud";
 import { bindKeys } from "./keys";
 import { bindLibrary } from "./library";
-import { keepSource, momentLink, requested } from "./link";
+import { keepSource, momentLink, requested, type SourceLink } from "./link";
 import {
   readMatch,
   stateOf,
@@ -28,6 +28,7 @@ import {
 import { bindPanel } from "./panel";
 import { bindPill } from "./pill";
 import { bindPlayback } from "./playback";
+import { recordingSource } from "./recording";
 import { showSkins } from "./skins";
 import { bindSound } from "./sound";
 import { showLoadingTitle, showSummary } from "./summary";
@@ -49,6 +50,9 @@ const cameras = matchMedia("(any-pointer: fine)").matches
   ? CAMERAS
   : CAMERAS.filter(({ id }) => id !== "fly");
 const requestedDownload = requested.src ? download(requested.src) : undefined;
+const requestedRecording = requested.id
+  ? recordingSource(requested.id, requested.key)
+  : undefined;
 
 const run = async (viewer: Viewer) => {
   const stage = $("#stage");
@@ -145,10 +149,10 @@ const run = async (viewer: Viewer) => {
     hud.open();
   };
 
-  const copyMoment = async (src: string) => {
+  const copyMoment = async (link: SourceLink) => {
     try {
       await navigator.clipboard.writeText(
-        momentLink(src, now(), viewer.camera, watched()),
+        momentLink(link, now(), viewer.camera, watched()),
       );
       toast(`Link to ${clock(now())} copied`);
     } catch {
@@ -171,7 +175,7 @@ const run = async (viewer: Viewer) => {
     });
 
   const open = async (
-    input: File | string,
+    input: File | string | NonNullable<typeof requestedRecording>,
     downloading?: ReturnType<typeof download>,
   ) => {
     const current = ++opening;
@@ -179,10 +183,12 @@ const run = async (viewer: Viewer) => {
     hideError();
     loading.progress(null);
     try {
-      const { name, src, read } =
+      const { name, link, read } =
         typeof input === "string"
           ? urlSource(input, downloading)
-          : fileSource(input);
+          : input instanceof File
+            ? fileSource(input)
+            : input(loading.waiting);
       const bytes = await read((fraction) =>
         loading.progress(fraction === null ? null : fraction * DOWNLOADED),
       );
@@ -204,9 +210,9 @@ const run = async (viewer: Viewer) => {
       };
       showSkins(viewer, match.info.skins);
       showSummary(match, name, bytes);
-      copy.hidden = !src;
-      copy.onclick = src ? () => copyMoment(src) : null;
-      keepSource(src);
+      copy.hidden = !link;
+      copy.onclick = link ? () => copyMoment(link) : null;
+      keepSource(link);
       stage.toggleAttribute("data-empty", false);
       library.setOpen(false);
       loading.progress(DECODED);
@@ -272,7 +278,8 @@ const run = async (viewer: Viewer) => {
   requestAnimationFrame(frame);
 
   const { src, time, camera, player, chat, autoplay } = requested;
-  const match = src ? await open(src, requestedDownload) : undefined;
+  const source = requestedRecording ?? src;
+  const match = source ? await open(source, requestedDownload) : undefined;
   if (!match) {
     loading.done();
     library.setOpen(true);
@@ -297,7 +304,7 @@ const run = async (viewer: Viewer) => {
 const started = startViewer($<HTMLCanvasElement>("#view")).then(run);
 const library = bindLibrary((input) => started.then((open) => open(input)));
 
-if (requested.src) loading.progress(null);
+if (requested.src || requested.id) loading.progress(null);
 else library.setOpen(true);
 
 started.catch((error) => {
