@@ -60,7 +60,6 @@ pub struct ReplayRecordingResponse {
     pub finished_at: Option<String>,
 }
 
-/// Who is calling: Coral's own services, or a developer key with `REPLAYS`.
 pub struct ReplayCaller {
     requested_by: i64,
 }
