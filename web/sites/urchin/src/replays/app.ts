@@ -2,7 +2,7 @@ import type { Camera, Viewer } from "../viewer/pkg/replay_viewer.js";
 import { CAMERAS } from "./cameras";
 import { bindCanvas } from "./canvas";
 import { $, afterPaint, clock, h } from "./dom";
-import { download, fileSource, startViewer, urlSource } from "./engine";
+import { fileSource, startViewer } from "./engine";
 import { EVENT_LABELS, feedText, involved, type GameEvent } from "./events";
 import { bindHud } from "./hud";
 import { bindKeys } from "./keys";
@@ -49,7 +49,6 @@ const STEP_MARGIN_MS = 1500;
 const cameras = matchMedia("(any-pointer: fine)").matches
   ? CAMERAS
   : CAMERAS.filter(({ id }) => id !== "fly");
-const requestedDownload = requested.src ? download(requested.src) : undefined;
 const requestedRecording = requested.id
   ? recordingSource(requested.id, requested.key)
   : undefined;
@@ -174,21 +173,14 @@ const run = async (viewer: Viewer) => {
       check();
     });
 
-  const open = async (
-    input: File | string | NonNullable<typeof requestedRecording>,
-    downloading?: ReturnType<typeof download>,
-  ) => {
+  const open = async (input: File | NonNullable<typeof requestedRecording>) => {
     const current = ++opening;
     const restoreTitle = showLoadingTitle();
     hideError();
     loading.progress(null);
     try {
       const { name, link, read } =
-        typeof input === "string"
-          ? urlSource(input, downloading)
-          : input instanceof File
-            ? fileSource(input)
-            : input(loading.waiting);
+        input instanceof File ? fileSource(input) : input(loading.waiting);
       const bytes = await read((fraction) =>
         loading.progress(fraction === null ? null : fraction * DOWNLOADED),
       );
@@ -277,9 +269,8 @@ const run = async (viewer: Viewer) => {
   };
   requestAnimationFrame(frame);
 
-  const { src, time, camera, player, chat, autoplay } = requested;
-  const source = requestedRecording ?? src;
-  const match = source ? await open(source, requestedDownload) : undefined;
+  const { time, camera, player, chat, autoplay } = requested;
+  const match = requestedRecording ? await open(requestedRecording) : undefined;
   if (!match) {
     loading.done();
     library.setOpen(true);
@@ -304,7 +295,7 @@ const run = async (viewer: Viewer) => {
 const started = startViewer($<HTMLCanvasElement>("#view")).then(run);
 const library = bindLibrary((input) => started.then((open) => open(input)));
 
-if (requested.src || requested.id) loading.progress(null);
+if (requested.id) loading.progress(null);
 else library.setOpen(true);
 
 started.catch((error) => {

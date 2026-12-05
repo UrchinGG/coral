@@ -1,6 +1,6 @@
 import { $ } from "./dom";
 
-export const bindLibrary = (open: (input: File | string) => void) => {
+export const bindLibrary = (open: (input: File) => void) => {
   const stage = $("#stage");
   const drawer = $("#library");
   const toggle = $("#library-toggle");
@@ -25,10 +25,6 @@ export const bindLibrary = (open: (input: File | string) => void) => {
     const file = picker.files?.[0];
     if (file) open(file);
     picker.value = "";
-  });
-  $("#url-form").addEventListener("submit", (event) => {
-    event.preventDefault();
-    open($<HTMLInputElement>("#url-input").value);
   });
 
   addEventListener("dragover", (event) => {

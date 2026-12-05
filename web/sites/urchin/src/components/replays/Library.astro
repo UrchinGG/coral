@@ -12,22 +12,6 @@ import Icon from "./Icon.astro";
     </button>
     <input id="file-input" type="file" accept=".mcpr,.urp" hidden />
     <p class="note">Or drop a .mcpr or .urp file anywhere on the page.</p>
-    <form id="url-form" class="url">
-      <input
-        id="url-input"
-        class="field"
-        name="src"
-        type="url"
-        required
-        placeholder="Replay URL"
-        aria-label="Replay URL"
-        autocomplete="off"
-        spellcheck="false"
-      />
-      <button class="button" type="submit">
-        Open
-      </button>
-    </form>
   </section>
 </aside>
 
@@ -101,16 +85,6 @@ import Icon from "./Icon.astro";
   .note {
     color: var(--color-text-muted);
     line-height: 1.5;
-  }
-
-  .url {
-    display: flex;
-    gap: 0.375rem;
-    margin-top: 0.25rem;
-
-    & .field {
-      flex: 1;
-    }
   }
 
   .drop {

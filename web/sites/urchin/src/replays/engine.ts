@@ -76,15 +76,6 @@ export const fileSource = (file: File) => ({
   read: async () => new Uint8Array(await file.arrayBuffer()),
 });
 
-export const urlSource = (src: string, read = download(src)) => {
-  const { pathname } = new URL(src, location.href);
-  return {
-    name: decodeURIComponent(pathname.slice(pathname.lastIndexOf("/") + 1)),
-    link: { src },
-    read,
-  };
-};
-
 export const startViewer = async (canvas: HTMLCanvasElement) => {
   if (!viewerWasm) throw new Error("This build doesn't include the viewer.");
   const [viewer, files] = await Promise.all([

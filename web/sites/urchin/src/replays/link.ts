@@ -4,7 +4,6 @@ import { CAMERAS } from "./cameras";
 const params = new URLSearchParams(location.search);
 
 export const requested = {
-  src: params.get("src"),
   id: params.get("id"),
   key: params.get("key"),
   time: params.has("time") ? Number(params.get("time")) || 0 : undefined,
