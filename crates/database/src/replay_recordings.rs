@@ -192,6 +192,19 @@ impl<'a> ReplayRecordingRepository<'a> {
         Ok(())
     }
 
+    pub async fn retry_failed(&self, replay_id: Uuid) -> Result<bool, sqlx::Error> {
+        let retried = sqlx::query(
+            "UPDATE replay_recordings
+             SET state = 'queued', state_detail = '', attempts = 0, retry_at = NOW(),
+                 needs_rank_above = NULL, finished_at = NULL
+             WHERE replay_id = $1 AND state = 'failed'",
+        )
+        .bind(replay_id)
+        .execute(self.pool)
+        .await?;
+        Ok(retried.rows_affected() == 1)
+    }
+
     pub async fn requeue_abandoned(&self, started_before_hours: i32) -> Result<u64, sqlx::Error> {
         let requeued = sqlx::query(
             "UPDATE replay_recordings r
@@ -278,6 +291,8 @@ mod tests {
     use super::*;
     use crate::RecorderRepository;
 
+    static QUEUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     async fn test_pool() -> Option<PgPool> {
         dotenvy::dotenv().ok();
         let url = std::env::var("DATABASE_URL").ok()?;
@@ -329,6 +344,7 @@ mod tests {
         let Some(pool) = test_pool().await else {
             return;
         };
+        let _whole_queue = QUEUE.lock().await;
         let repo = ReplayRecordingRepository::new(&pool);
         let submitter = Utc::now().timestamp_micros();
         let mut cited: Vec<String> = (0..3).map(|_| Uuid::new_v4().to_string()).collect();
@@ -368,6 +384,7 @@ mod tests {
         let Some(pool) = test_pool().await else {
             return;
         };
+        let _whole_queue = QUEUE.lock().await;
         let repo = ReplayRecordingRepository::new(&pool);
         let accounts = RecorderRepository::new(&pool);
         let account = accounts.request_account(42).await.unwrap();
@@ -407,6 +424,12 @@ mod tests {
             (ready.state.as_str(), ready.duration_ms),
             ("ready", Some(714_000))
         );
+
+        assert!(!repo.retry_failed(replay).await.unwrap());
+        repo.mark_failed(replay, "kicked").await.unwrap();
+        assert!(repo.retry_failed(replay).await.unwrap());
+        let retried = repo.get(replay).await.unwrap().unwrap();
+        assert_eq!((retried.state.as_str(), retried.attempts), ("queued", 0));
 
         sqlx::query("DELETE FROM replay_recordings WHERE replay_id = $1")
             .bind(replay)

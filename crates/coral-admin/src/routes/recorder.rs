@@ -24,6 +24,7 @@ const SIGN_IN_ACTION: &str = "recorder_account_sign_in";
 const PROXY_ADD_ACTION: &str = "recorder_proxy_add";
 const PROXY_REMOVE_ACTION: &str = "recorder_proxy_remove";
 const RECORD_ACTION: &str = "replay_recording_request";
+const RETRY_ACTION: &str = "replay_recording_retry";
 const ACCESS_ACTION: &str = "replay_recording_access";
 const RECENT_RECORDINGS: i64 = 50;
 const ONLINE_STATES: [RecorderState; 2] = [RecorderState::Ready, RecorderState::Busy];
@@ -180,6 +181,7 @@ pub fn router() -> Router<AppState> {
         .route("/proxies/{id}", delete(remove_proxy))
         .route("/recordings", get(list_recordings).post(request_recording))
         .route("/recordings/{replay_id}/access", post(set_recording_access))
+        .route("/recordings/{replay_id}/retry", post(retry_recording))
 }
 
 async fn list_accounts(
@@ -382,6 +384,22 @@ async fn request_recording(
         .await?
         .ok_or_else(|| AdminError::Internal(format!("recording {replay_id} vanished")))?;
     Ok(Json(recording.into()))
+}
+
+async fn retry_recording(
+    State(state): State<AppState>,
+    Extension(actor): Extension<AdminActor>,
+    Path(replay_id): Path<Uuid>,
+) -> Result<Json<()>, AdminError> {
+    let repo = ReplayRecordingRepository::new(state.db.pool());
+    if !repo.retry_failed(replay_id).await? {
+        return Err(AdminError::BadRequest(
+            "Only a failed recording can be recorded again.".to_owned(),
+        ));
+    }
+    let target = replay_id.to_string();
+    audit::log(&state, actor.discord_id, RETRY_ACTION, &target, json!({})).await;
+    Ok(Json(()))
 }
 
 async fn set_recording_access(

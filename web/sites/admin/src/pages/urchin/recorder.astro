@@ -22,15 +22,15 @@ import Admin from "@/layouts/Admin.astro";
       </button>
       <p class="muted" data-status></p>
     </section>
-    <h2 class="group-title">Your Accounts</h2>
+    <h2 class="group-title" data-accounts-title>
+      Your Accounts
+    </h2>
     <p class="muted" data-online></p>
     <div class="table" data-accounts></div>
     <h2 class="group-title">Recordings</h2>
     <p class="muted">
-      Replays cited in tag reviews are recorded by themselves and anyone can
-      watch them. Paste a replay here to record one that isn't in a review: it
-      stays private to staff and to people you send its link, until you make it
-      public.
+      Paste a replay to have a bot record it. The recording stays private to
+      staff and to people you send its link, until you make it public.
     </p>
     <form class="inline-form" data-new-recording>
       <label class="ffield">
@@ -40,7 +40,7 @@ import Admin from "@/layouts/Admin.astro";
       <button class="button">Record</button>
     </form>
     <div class="table" data-recordings></div>
-    <div data-owner hidden>
+    <div class="stack" data-owner hidden>
       <h2 class="group-title">Exit Pool</h2>
       <p class="muted">
         Each account connects through one exit, and an exit serves one account
@@ -72,17 +72,31 @@ import Admin from "@/layouts/Admin.astro";
   #recorder .table-row.bot {
     grid-template-columns:
       minmax(140px, 1.2fr) 90px 70px minmax(200px, 2fr)
-      minmax(220px, auto);
-    min-width: 760px;
+      300px;
+    min-width: 840px;
 
-    & > span:nth-child(4) {
+    &.owned {
+      grid-template-columns:
+        minmax(140px, 1.2fr) minmax(120px, 1fr) 90px 70px minmax(200px, 2fr)
+        300px;
+      min-width: 980px;
+    }
+
+    & > span:nth-last-child(2) {
       white-space: normal;
     }
   }
 
+  #recorder .empty {
+    padding: 24px 16px;
+    color: var(--color-text-muted);
+    font-size: var(--text-sm);
+    text-align: center;
+  }
+
   #recorder .table-row.exit {
-    grid-template-columns: minmax(260px, 2fr) minmax(120px, 1fr) 110px 90px;
-    min-width: 620px;
+    grid-template-columns: minmax(260px, 2fr) minmax(120px, 1fr) 160px 90px;
+    min-width: 680px;
   }
 
   #recorder .table-row.recording {
@@ -107,6 +121,7 @@ import Admin from "@/layouts/Admin.astro";
   import { call, load } from "@/lib/api";
   import { el } from "@/lib/dom";
   import { MISSING, titleCase } from "@/lib/format";
+  import { refLink, type Ref } from "@/lib/refs";
   import { can, session } from "@/lib/session";
   import { ago, time } from "@/lib/time";
 
@@ -154,6 +169,7 @@ import Admin from "@/layouts/Admin.astro";
     note: string;
   }
 
+  const NO_LABELS = { discord: {}, minecraft: {} };
   const SIGNING_IN = ["sign_in_requested", "awaiting_approval"];
   const ONLINE = ["ready", "busy"];
   const SIGN_IN_POLL_MS = 3_000;
@@ -171,6 +187,15 @@ import Admin from "@/layouts/Admin.astro";
     root.querySelector<T>(`[data-${name}]`)!;
   let poll: ReturnType<typeof setTimeout>;
   let owner = false;
+  let botNames = new Map<number, string>();
+
+  const table = (name: string, header: Node, rows: Node[], empty: string) =>
+    part(name).replaceChildren(
+      header,
+      ...(rows.length
+        ? rows
+        : [el("p", { className: "empty", textContent: empty })]),
+    );
 
   const head = (kind: string, labels: string[]) =>
     el(
@@ -208,19 +233,24 @@ import Admin from "@/layouts/Admin.astro";
       return el(
         "span",
         {},
-        "Open ",
-        el("a", {
-          className: "ref",
-          href: account.sign_in.url,
-          target: "_blank",
-          rel: "noopener",
-          textContent: account.sign_in.url,
-        }),
-        " and enter ",
-        el("b", {
-          className: "strong code",
-          textContent: account.sign_in.code,
-        }),
+        el(
+          "span",
+          { className: "block" },
+          "Open ",
+          el("a", {
+            className: "ref",
+            href: account.sign_in.url,
+            target: "_blank",
+            rel: "noopener",
+            textContent: account.sign_in.url,
+          }),
+        ),
+        el(
+          "span",
+          { className: "block" },
+          "Enter the code ",
+          el("b", { className: "strong", textContent: account.sign_in.code }),
+        ),
         el("span", {
           className: "muted block",
           textContent: `The code runs out at ${time(account.sign_in.expires_at)}.`,
@@ -255,14 +285,25 @@ import Admin from "@/layouts/Admin.astro";
           call(`${path}/enabled`, "POST", { enabled: !account.enabled }),
         ),
       );
-    actions.append(action("Remove", () => call(path, "DELETE"), true));
+    const name = account.minecraft_name ?? "this account";
+    const remove = async () => {
+      if (confirm(`Remove ${name}? Its sign-in is deleted.`))
+        await call(path, "DELETE");
+    };
+    actions.append(action("Remove", remove, true));
+    const contributor: Ref = {
+      kind: "account",
+      discord_id: account.added_by,
+      member_id: null,
+    };
     return el(
       "div",
-      { className: "table-row bot" },
+      { className: `table-row bot${owner ? " owned" : ""}` },
       el("b", {
         className: "strong",
         textContent: account.minecraft_name ?? "Signing in…",
       }),
+      ...(owner ? [el("span", {}, refLink(contributor, NO_LABELS))] : []),
       el("span", {
         textContent: account.hypixel_rank
           ? (RANKS[account.hypixel_rank] ?? account.hypixel_rank)
@@ -288,7 +329,9 @@ import Admin from "@/layouts/Admin.astro";
       el("span", {
         className: proxy.account_id === null ? "dim" : "ok",
         textContent:
-          proxy.account_id === null ? "Free" : `Account ${proxy.account_id}`,
+          proxy.account_id === null
+            ? "Free"
+            : (botNames.get(proxy.account_id) ?? "Signing in…"),
       }),
       action(
         "Remove",
@@ -329,38 +372,52 @@ import Admin from "@/layouts/Admin.astro";
     );
   }
 
-  function accessCell({ replay_id, public: open, watch_url }: Recording) {
+  function accessCell(recording: Recording) {
+    const { replay_id, public: open, watch_url, state } = recording;
     const access = (change: { public?: boolean; reset_link?: boolean }) =>
       call(`/recorder/recordings/${replay_id}/access`, "POST", change);
-    return el(
-      "span",
-      { className: "bot-actions" },
-      el("a", {
-        className: "button small",
-        href: watch_url,
-        textContent: "Watch",
-      }),
+    const watch = el("a", {
+      className: "button small",
+      href: watch_url,
+      target: "_blank",
+      rel: "noopener",
+      textContent: "Watch",
+    });
+    const retry = action("Record Again", () =>
+      call(`/recorder/recordings/${replay_id}/retry`, "POST", {}),
+    );
+    const sharing = [
+      watch,
       action("Copy Link", () => navigator.clipboard.writeText(watch_url)),
       action(open ? "Make Private" : "Make Public", () =>
         access({ public: !open }),
       ),
       ...(open ? [] : [action("New Link", () => access({ reset_link: true }))]),
+    ];
+    return el(
+      "span",
+      { className: "bot-actions" },
+      ...(state === "failed" ? [retry] : sharing),
     );
   }
 
   async function refreshRecordings() {
     const recordings = await load<Recording[]>("/recorder/recordings");
-    part("recordings").replaceChildren(
+    table(
+      "recordings",
       head("recording", ["Replay", "State", "Detail", "When", "Access"]),
-      ...recordings.map(recordingRow),
+      recordings.map(recordingRow),
+      "Nothing has been recorded yet.",
     );
   }
 
   async function refreshProxies() {
     const proxies = await load<Proxy[]>("/recorder/proxies");
-    part("proxies").replaceChildren(
+    table(
+      "proxies",
       head("exit", ["Address", "Note", "Held By", ""]),
-      ...proxies.map(proxyRow),
+      proxies.map(proxyRow),
+      "No exits yet. Bots stay offline until there is one each.",
     );
   }
 
@@ -369,9 +426,21 @@ import Admin from "@/layouts/Admin.astro";
     const list = await load<AccountList>("/recorder/accounts");
     part("online").textContent =
       `${list.online} of ${list.total} bots are online across all staff.`;
-    part("accounts").replaceChildren(
-      head("bot", ["Account", "Rank", "Level", "State", ""]),
-      ...list.accounts.map(accountRow),
+    botNames = new Map(
+      list.accounts.flatMap(({ id, minecraft_name }) =>
+        minecraft_name ? [[id, minecraft_name] as const] : [],
+      ),
+    );
+    const columns = ["Rank", "Level", "State", ""];
+    table(
+      "accounts",
+      head(`bot${owner ? " owned" : ""}`, [
+        "Account",
+        ...(owner ? ["Added By"] : []),
+        ...columns,
+      ]),
+      list.accounts.map(accountRow),
+      "You haven't added an account yet.",
     );
     await refreshRecordings();
     if (owner) await refreshProxies();
@@ -429,6 +498,7 @@ import Admin from "@/layouts/Admin.astro";
   session().then((viewer) => {
     owner = can(viewer, "owner");
     part("owner").hidden = !owner;
+    if (owner) part("accounts-title").textContent = "All Accounts";
     refresh().catch((error: Error) => {
       part("status").textContent = error.message;
     });
