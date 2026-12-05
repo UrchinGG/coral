@@ -2,15 +2,18 @@ use chrono::{DateTime, Utc};
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
-const COLUMNS: &str = "replay_id, requested_by, state, state_detail, account_id, attempts, \
+const COLUMNS: &str = "replay_id, requested_by, public, share_key, state, state_detail, account_id, attempts, \
      needs_rank_above, duration_ms, size_bytes, queued_at, started_at, finished_at";
 const RANK_ORDER: &str = "ARRAY['none', 'vip', 'vip_plus', 'mvp', 'mvp_plus', 'mvp_plus_plus']";
+const WATCH_PAGE: &str = "https://urchin.gg/replays";
 const DASHED_UUID: &str = "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$";
 
 #[derive(Debug, Clone, PartialEq, Eq, FromRow)]
 pub struct ReplayRecording {
     pub replay_id: Uuid,
     pub requested_by: i64,
+    pub public: bool,
+    pub share_key: String,
     pub state: String,
     pub state_detail: String,
     pub account_id: Option<i64>,
@@ -27,18 +30,35 @@ pub struct ReplayRecordingRepository<'a> {
     pool: &'a PgPool,
 }
 
+impl ReplayRecording {
+    pub fn watch_url(&self) -> String {
+        let page = format!("{WATCH_PAGE}?id={}", self.replay_id);
+        if self.public {
+            page
+        } else {
+            format!("{page}&key={}", self.share_key)
+        }
+    }
+}
+
 impl<'a> ReplayRecordingRepository<'a> {
     pub fn new(pool: &'a PgPool) -> Self {
         Self { pool }
     }
 
-    pub async fn enqueue(&self, replay_id: Uuid, requested_by: i64) -> Result<bool, sqlx::Error> {
+    pub async fn enqueue(
+        &self,
+        replay_id: Uuid,
+        requested_by: i64,
+        public: bool,
+    ) -> Result<bool, sqlx::Error> {
         let inserted = sqlx::query(
-            "INSERT INTO replay_recordings (replay_id, requested_by) VALUES ($1, $2)
+            "INSERT INTO replay_recordings (replay_id, requested_by, public) VALUES ($1, $2, $3)
              ON CONFLICT (replay_id) DO NOTHING",
         )
         .bind(replay_id)
         .bind(requested_by)
+        .bind(public)
         .execute(self.pool)
         .await?;
         Ok(inserted.rows_affected() == 1)
@@ -59,6 +79,10 @@ impl<'a> ReplayRecordingRepository<'a> {
                  WHERE e.kind = 'replay' AND v.published_at IS NOT NULL
                    AND e.added_at > NOW() - make_interval(days => $1)
              ),
+             opened AS (
+                 UPDATE replay_recordings r SET public = TRUE
+                 FROM cited WHERE r.replay_id = cited.replay_id AND NOT r.public
+             ),
              fresh AS (
                  SELECT DISTINCT ON (replay_id) replay_id, added_by, added_at
                  FROM cited
@@ -76,8 +100,8 @@ impl<'a> ReplayRecordingRepository<'a> {
                            AND r.state IN ('queued', 'recording')) AS waiting
                  FROM fresh
              )
-             INSERT INTO replay_recordings (replay_id, requested_by)
-             SELECT replay_id, added_by FROM placed WHERE place + waiting <= $2
+             INSERT INTO replay_recordings (replay_id, requested_by, public)
+             SELECT replay_id, added_by, TRUE FROM placed WHERE place + waiting <= $2
              ON CONFLICT (replay_id) DO NOTHING"
         ))
         .bind(added_within_days)
@@ -210,6 +234,26 @@ impl<'a> ReplayRecordingRepository<'a> {
         .await
     }
 
+    pub async fn set_public(&self, replay_id: Uuid, public: bool) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE replay_recordings SET public = $2 WHERE replay_id = $1")
+            .bind(replay_id)
+            .bind(public)
+            .execute(self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn reset_share_key(&self, replay_id: Uuid) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE replay_recordings SET share_key = replace(gen_random_uuid()::text, '-', '')
+             WHERE replay_id = $1",
+        )
+        .bind(replay_id)
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn get(&self, replay_id: Uuid) -> Result<Option<ReplayRecording>, sqlx::Error> {
         sqlx::query_as(&format!(
             "SELECT {COLUMNS} FROM replay_recordings WHERE replay_id = $1"
@@ -289,6 +333,8 @@ mod tests {
         let submitter = Utc::now().timestamp_micros();
         let mut cited: Vec<String> = (0..3).map(|_| Uuid::new_v4().to_string()).collect();
         cited.push("not-a-replay-id".to_owned());
+        let recorded_privately = Uuid::parse_str(&cited[0]).unwrap();
+        assert!(repo.enqueue(recorded_privately, 0, false).await.unwrap());
         let review = publish_review_citing(&pool, submitter, &cited).await;
 
         repo.enqueue_from_reviews(3, 2).await.unwrap();
@@ -300,9 +346,13 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(queued, 2);
+        let opened = repo.get(recorded_privately).await.unwrap().unwrap();
+        assert!(opened.public);
+        assert!(!opened.watch_url().contains("key="));
 
-        sqlx::query("DELETE FROM replay_recordings WHERE requested_by = $1")
+        sqlx::query("DELETE FROM replay_recordings WHERE requested_by = $1 OR replay_id = $2")
             .bind(submitter)
+            .bind(recorded_privately)
             .execute(&pool)
             .await
             .unwrap();
@@ -326,8 +376,18 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        assert!(repo.enqueue(replay, 42).await.unwrap());
-        assert!(!repo.enqueue(replay, 42).await.unwrap());
+        assert!(repo.enqueue(replay, 42, false).await.unwrap());
+        assert!(!repo.enqueue(replay, 42, true).await.unwrap());
+        let private = repo.get(replay).await.unwrap().unwrap();
+        assert!(
+            private
+                .watch_url()
+                .ends_with(&format!("key={}", private.share_key))
+        );
+        repo.reset_share_key(replay).await.unwrap();
+        repo.set_public(replay, true).await.unwrap();
+        let shared = repo.get(replay).await.unwrap().unwrap();
+        assert!(shared.public && shared.share_key != private.share_key);
 
         let claimed = repo.claim(account.id, "vip").await.unwrap().unwrap();
         assert_eq!((claimed.replay_id, claimed.attempts), (replay, 1));

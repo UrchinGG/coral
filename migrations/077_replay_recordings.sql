@@ -1,6 +1,8 @@
 CREATE TABLE replay_recordings (
     replay_id UUID PRIMARY KEY,
     requested_by BIGINT NOT NULL,
+    public BOOLEAN NOT NULL DEFAULT FALSE,
+    share_key TEXT NOT NULL DEFAULT replace(gen_random_uuid()::text, '-', ''),
     state TEXT NOT NULL DEFAULT 'queued' CHECK (state IN ('queued', 'recording', 'ready', 'failed')),
     state_detail TEXT NOT NULL DEFAULT '',
     account_id BIGINT REFERENCES recorder_accounts (id) ON DELETE SET NULL,
