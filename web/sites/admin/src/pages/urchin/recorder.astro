@@ -27,8 +27,10 @@ import Admin from "@/layouts/Admin.astro";
     <div class="table" data-accounts></div>
     <h2 class="group-title">Recordings</h2>
     <p class="muted">
-      Replays cited in tag reviews are recorded by themselves. Paste a replay
-      here to record one that isn't in a review.
+      Replays cited in tag reviews are recorded by themselves and anyone can
+      watch them. Paste a replay here to record one that isn't in a review: it
+      stays private to staff and to people you send its link, until you make it
+      public.
     </p>
     <form class="inline-form" data-new-recording>
       <label class="ffield">
@@ -84,8 +86,10 @@ import Admin from "@/layouts/Admin.astro";
   }
 
   #recorder .table-row.recording {
-    grid-template-columns: minmax(280px, 1.4fr) 110px minmax(200px, 2fr) 110px;
-    min-width: 760px;
+    grid-template-columns:
+      minmax(280px, 1.4fr) 110px minmax(160px, 1.4fr) 110px
+      minmax(300px, 1.6fr);
+    min-width: 1060px;
 
     & > span:nth-child(3) {
       white-space: normal;
@@ -133,6 +137,8 @@ import Admin from "@/layouts/Admin.astro";
 
   interface Recording {
     replay_id: string;
+    public: boolean;
+    watch_url: string;
     state: string;
     state_detail: string;
     duration_ms: number | null;
@@ -319,13 +325,33 @@ import Admin from "@/layouts/Admin.astro";
         className: "dim",
         textContent: ago(recording.finished_at ?? recording.queued_at),
       }),
+      accessCell(recording),
+    );
+  }
+
+  function accessCell({ replay_id, public: open, watch_url }: Recording) {
+    const access = (change: { public?: boolean; reset_link?: boolean }) =>
+      call(`/recorder/recordings/${replay_id}/access`, "POST", change);
+    return el(
+      "span",
+      { className: "bot-actions" },
+      el("a", {
+        className: "button small",
+        href: watch_url,
+        textContent: "Watch",
+      }),
+      action("Copy Link", () => navigator.clipboard.writeText(watch_url)),
+      action(open ? "Make Private" : "Make Public", () =>
+        access({ public: !open }),
+      ),
+      ...(open ? [] : [action("New Link", () => access({ reset_link: true }))]),
     );
   }
 
   async function refreshRecordings() {
     const recordings = await load<Recording[]>("/recorder/recordings");
     part("recordings").replaceChildren(
-      head("recording", ["Replay", "State", "Detail", "When"]),
+      head("recording", ["Replay", "State", "Detail", "When", "Access"]),
       ...recordings.map(recordingRow),
     );
   }
