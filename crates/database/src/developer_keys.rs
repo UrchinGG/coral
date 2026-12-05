@@ -9,6 +9,7 @@ pub mod permissions {
     pub const ALL_SESSIONS: i64 = 1 << 2;
     pub const LINK_ACCOUNTS: i64 = 1 << 3;
     pub const TAGS: i64 = 1 << 4;
+    pub const REPLAYS: i64 = 1 << 5;
 
     pub fn label(perm: i64) -> &'static str {
         match perm {
@@ -17,11 +18,19 @@ pub mod permissions {
             ALL_SESSIONS => "All Sessions",
             LINK_ACCOUNTS => "Link Accounts",
             TAGS => "Tags",
+            REPLAYS => "Replays",
             _ => "Unknown",
         }
     }
 
-    pub const ALL: &[i64] = &[PLAYER_DATA, HYPIXEL, ALL_SESSIONS, LINK_ACCOUNTS, TAGS];
+    pub const ALL: &[i64] = &[
+        PLAYER_DATA,
+        HYPIXEL,
+        ALL_SESSIONS,
+        LINK_ACCOUNTS,
+        TAGS,
+        REPLAYS,
+    ];
 }
 
 #[derive(Debug, Clone, FromRow)]

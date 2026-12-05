@@ -14,6 +14,7 @@ use crate::{
             LinksResponse, SetPrimaryRequest,
         },
         minecraft_auth::{ChallengeResponse, SignInRequest, SignInResponse},
+        replays::{ReplayRecordingResponse, ReplayRequest},
         resolve::ResolveResponse,
         session::*,
         tags::{AddTagBody, LockRequest, RemoveTagBody, TargetQuery, UpdateTagBody},
@@ -72,6 +73,10 @@ use crate::{
         crate::routes::links::link_account,
         crate::routes::links::set_primary,
         crate::routes::links::unlink_account,
+
+        crate::routes::replays::submit_replay,
+        crate::routes::replays::replay_status,
+        crate::routes::replays::download_replay,
         crate::health_check,
     ),
     components(
@@ -94,6 +99,7 @@ use crate::{
             AccessResponse, MemberAccess,
             LinksResponse, LinkedAccount, LinkMethodsResponse, LinkRequest, LinkProof,
             LinkResponse, LinkedAs, SetPrimaryRequest,
+            ReplayRequest, ReplayRecordingResponse,
         )
     ),
     tags(
@@ -105,6 +111,7 @@ use crate::{
         (name = "Internal", description = "Privileged endpoints that require a developer permission or an Admin key."),
         (name = "Hypixel", description = "Unmodified passthrough to the Hypixel API."),
         (name = "Links", description = "Linking Minecraft accounts to Discord users. Coral checks every proof itself."),
+        (name = "Replays", description = "Recording Hypixel replays with Urchin's bots and downloading the recordings."),
     ),
     modifiers(&DocsAddon),
     info(

@@ -14,6 +14,7 @@ pub mod hypixel;
 pub mod links;
 pub mod minecraft_auth;
 pub mod player;
+pub mod replays;
 pub mod resolve;
 pub mod session;
 pub mod starfish;
@@ -40,6 +41,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .merge(player::internal_router())
         .merge(hypixel::router())
         .merge(links::router())
+        .merge(replays::router())
         .merge(resolve::router())
         .merge(verify::router())
         .route_layer(middleware::from_fn_with_state(
