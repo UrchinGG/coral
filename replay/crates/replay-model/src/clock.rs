@@ -13,10 +13,10 @@ pub(crate) struct Clock {
     paused_total: u32,
 }
 
-struct ActionBar {
-    current: u32,
-    duration: u32,
-    state: Option<&'static str>,
+pub struct ActionBar {
+    pub current: u32,
+    pub duration: u32,
+    pub state: Option<&'static str>,
 }
 
 impl Clock {
@@ -82,7 +82,7 @@ impl Clock {
 }
 
 impl ActionBar {
-    fn parse(json: &str) -> Option<ActionBar> {
+    pub fn parse(json: &str) -> Option<ActionBar> {
         let text = plain_text(json);
         let (current, duration) = text
             .char_indices()

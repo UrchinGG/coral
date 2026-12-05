@@ -10,6 +10,7 @@ mod world;
 use replay_protocol::{Segment, legacy_segments};
 
 pub use build::build;
+pub use clock::ActionBar;
 pub use effect::{Effect, EffectKind};
 pub use item::{Item, Material};
 pub use object::{FireworkExplosion, FireworkShape, Look, Object, ObjectKind, Path};

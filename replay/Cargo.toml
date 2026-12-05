@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "xtask"]
+members = ["crates/*", "recorder", "xtask"]
 
 [workspace.package]
 version = "0.1.0"
@@ -16,6 +16,9 @@ replay-protocol = { path = "crates/replay-protocol" }
 replay-world = { path = "crates/replay-world" }
 replay-render = { path = "crates/replay-render" }
 replay-sim = { path = "crates/replay-sim" }
+aes = "0.9.4"
+aes-gcm = "0.11.1"
+chrono = "0.4.45"
 brotli-decompressor = "6.1.1"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 flate2 = "1.1.10"
@@ -23,10 +26,14 @@ glam = { version = "0.34.1", features = ["bytemuck"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 js-sys = "0.3.106"
 mctext = { git = "https://github.com/Hexze/mctext", rev = "3fd2e059b95396cd911a5f4e43ad4d68623b9743", default-features = false }
+rand = "0.10.4"
+rsa = { version = "0.10.0", features = ["pkcs1v15"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha1 = "0.11.0"
 thiserror = "2"
+tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-socks = "0.5.3"
 ureq = "3.5.0"
 wasm-bindgen = "0.2.129"
 wasm-bindgen-futures = "0.4.79"

@@ -18,6 +18,7 @@ crates/replay-world     block models, seekable world state and the mesher
 crates/replay-sim       player motion, swing timing, limb poses, particles and sound scheduling
 crates/replay-render    the wgpu renderer
 crates/replay-viewer    the wasm-bindgen API used by the page
+recorder                the bot that records Hypixel replays: a protocol-47 client, sign-in and the replay flow
 xtask                   developer commands: inspect, mesh, bake-assets, bake-sounds
 ```
 
@@ -36,3 +37,17 @@ Run these from `replay/`:
 `minecraft-data` npm packages and the mctext fonts. It is not committed. Its baked output
 is, in `web/sites/urchin/public/replay-assets`, so bake into that folder to change what
 the site serves.
+
+## Recorder service
+
+`replay-recorder serve` keeps one bot per account in `recorder_accounts`, parked in Hypixel's Limbo, and
+runs the Microsoft sign-ins the admin dashboard asks for. It is built on its own, from the repository
+root, because it depends on `crates/database`:
+
+```bash
+docker build -f replay/recorder/Dockerfile -t coral-recorder .
+```
+
+It reads `DATABASE_URL`, `CORAL_API_URL` and `INTERNAL_API_KEY` (to look up an account's Hypixel level
+and rank), and `RECORDER_TOKEN_KEY`, 64 hex characters that encrypt the stored sign-ins
+(`openssl rand -hex 32`). Losing that key means every account signs in again.
