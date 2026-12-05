@@ -1,17 +1,22 @@
 use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use database::{Database, PoolSettings, RecorderAccount, RecorderRepository, RecorderState};
+use database::{
+    Database, PoolSettings, RecorderAccount, RecorderRepository, RecorderState, ReplayRecording,
+    ReplayRecordingRepository,
+};
 use replay_recorder::{
-    Bot, BotState, Endpoint, Error, Http, Identity, MIN_NETWORK_LEVEL, Profile, Proxy,
-    await_approval, request_device_code, sign_in,
+    Bot, BotState, Endpoint, Error, FailureKind, Http, HypixelRank, Identity, Job,
+    MIN_NETWORK_LEVEL, Profile, Proxy, Recording, Segment, await_approval, request_device_code,
+    sign_in, write_mcpr,
 };
 use serde_json::Value;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{MissedTickBehavior, interval, sleep};
 use uuid::Uuid;
@@ -34,6 +39,20 @@ const MINECRAFT_PORT: u16 = 25565;
 const PROXY_SCHEME: &str = "socks5h://";
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const RESTART_DELAY: Duration = Duration::from_secs(60);
+const RECORDINGS_DIRECTORY: &str = "RECORDINGS_DIR";
+const DEFAULT_RECORDINGS_DIRECTORY: &str = "/recordings";
+const RECORDING_EXTENSION: &str = "mcpr";
+const SWEEP_EVERY_TICKS: u32 = 15;
+const REVIEW_WINDOW_DAYS: i32 = 3;
+const WAITING_PER_SUBMITTER: i64 = 5;
+const ABANDONED_AFTER_HOURS: i32 = 3;
+const QUEUE_POLL: Duration = Duration::from_secs(5);
+const REST_BETWEEN_RECORDINGS: Duration = Duration::from_secs(60);
+const DAILY_WINDOW_HOURS: i32 = 24;
+const DAILY_RECORDINGS: i64 = 60;
+const DAILY_CAP_RECHECK: Duration = Duration::from_secs(600);
+const RETRY_DELAYS_SECONDS: [f64; 3] = [5.0, 20.0, 60.0];
+const UNRANKED: &str = "none";
 const WAITING_FOR_EXIT: &str = "Waiting for a free exit. Ask the owner to add one.";
 
 pub type Failure = Box<dyn StdError + Send + Sync>;
@@ -44,6 +63,7 @@ struct Service {
     vault: Vault,
     api: CoralApi,
     server: String,
+    recordings: PathBuf,
 }
 
 struct CoralApi {
@@ -62,8 +82,16 @@ pub async fn serve(server: String) -> Outcome<()> {
     let mut bots: HashMap<i64, JoinHandle<()>> = HashMap::new();
     let mut ticker = interval(POLL_INTERVAL);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    service.queue().requeue_all_recording().await?;
+    let mut ticks = 0u32;
     loop {
         ticker.tick().await;
+        if ticks.is_multiple_of(SWEEP_EVERY_TICKS)
+            && let Err(error) = service.sweep().await
+        {
+            eprintln!("could not sweep the recording queue: {error}");
+        }
+        ticks = ticks.wrapping_add(1);
         match service.accounts().accounts().await {
             Ok(accounts) => reconcile(&service, &mut bots, accounts),
             Err(error) => eprintln!("could not read the recorder accounts: {error}"),
@@ -114,7 +142,23 @@ impl Service {
                 key: variable(INTERNAL_API_KEY)?,
             },
             server,
+            recordings: std::env::var(RECORDINGS_DIRECTORY)
+                .unwrap_or_else(|_| DEFAULT_RECORDINGS_DIRECTORY.to_owned())
+                .into(),
         })
+    }
+
+    fn queue(&self) -> ReplayRecordingRepository<'_> {
+        ReplayRecordingRepository::new(self.database.pool())
+    }
+
+    async fn sweep(&self) -> Outcome<()> {
+        let queue = self.queue();
+        queue
+            .enqueue_from_reviews(REVIEW_WINDOW_DAYS, WAITING_PER_SUBMITTER)
+            .await?;
+        queue.requeue_abandoned(ABANDONED_AFTER_HOURS).await?;
+        Ok(())
     }
 
     fn accounts(&self) -> RecorderRepository<'_> {
@@ -235,8 +279,9 @@ impl Service {
             proxy: Some(proxy),
             http: http.clone(),
         };
-        let (_job_sender, jobs) = mpsc::channel(1);
+        let (job_sender, jobs) = mpsc::channel(1);
         let (state, mut states) = watch::channel(BotState::Connecting);
+        let dispatching = self.dispatch(id, job_sender, states.clone());
         let reporting = async {
             loop {
                 let current = states.borrow_and_update().clone();
@@ -249,10 +294,115 @@ impl Service {
         let finished: Outcome<()> = tokio::select! {
             _ = bot.run(|| self.identify(id, &http), jobs, state) => Ok(()),
             reported = reporting => reported,
+            dispatched = dispatching => dispatched,
         };
         finished?;
         let last = states.borrow().clone();
         self.report(id, &last).await
+    }
+
+    async fn dispatch(
+        &self,
+        id: i64,
+        jobs: mpsc::Sender<Job>,
+        mut states: watch::Receiver<BotState>,
+    ) -> Outcome<()> {
+        loop {
+            if states
+                .wait_for(|state| *state == BotState::Ready)
+                .await
+                .is_err()
+            {
+                return std::future::pending().await;
+            }
+            let queue = self.queue();
+            if queue.started_recently(id, DAILY_WINDOW_HOURS).await? >= DAILY_RECORDINGS {
+                sleep(DAILY_CAP_RECHECK).await;
+                continue;
+            }
+            let rank = self
+                .accounts()
+                .account(id)
+                .await?
+                .and_then(|account| account.hypixel_rank)
+                .unwrap_or_else(|| UNRANKED.to_owned());
+            let Some(claimed) = queue.claim(id, &rank).await? else {
+                sleep(QUEUE_POLL).await;
+                continue;
+            };
+            let (done, finished) = oneshot::channel();
+            let segment = Segment {
+                replay_id: claimed.replay_id.to_string(),
+                start_ms: 0,
+                end_ms: None,
+            };
+            let sent = jobs.send(Job { segment, done }).await.is_ok();
+            match finished.await {
+                Ok(recording) if sent => self.settle(&claimed, &rank, recording).await?,
+                _ => {
+                    queue
+                        .requeue(
+                            claimed.replay_id,
+                            "The bot stopped before recording.",
+                            0.0,
+                            None,
+                        )
+                        .await?;
+                    return std::future::pending().await;
+                }
+            }
+            sleep(REST_BETWEEN_RECORDINGS).await;
+        }
+    }
+
+    async fn settle(
+        &self,
+        claimed: &ReplayRecording,
+        rank: &str,
+        recording: Recording,
+    ) -> Outcome<()> {
+        let queue = self.queue();
+        let replay_id = claimed.replay_id;
+        let Some(failure) = recording.failure else {
+            let duration_ms = recording
+                .coverage
+                .map_or(0, |coverage| coverage.duration_ms);
+            let size_bytes = self.store(replay_id, recording).await?;
+            queue
+                .mark_ready(replay_id, duration_ms as i32, size_bytes as i64)
+                .await?;
+            return Ok(());
+        };
+        let top_rank = rank == HypixelRank::MvpPlusPlus.as_str();
+        let retry = RETRY_DELAYS_SECONDS.get(claimed.attempts as usize - 1);
+        match (failure.kind(), retry) {
+            (FailureKind::Rank, _) if !top_rank => {
+                queue
+                    .requeue(replay_id, &failure.message, 0.0, Some(rank))
+                    .await?
+            }
+            (FailureKind::Account | FailureKind::Transient, Some(delay)) => {
+                queue
+                    .requeue(replay_id, &failure.message, *delay, None)
+                    .await?
+            }
+            _ => queue.mark_failed(replay_id, &failure.message).await?,
+        }
+        Ok(())
+    }
+
+    async fn store(&self, replay_id: Uuid, recording: Recording) -> Outcome<u64> {
+        let finished = self
+            .recordings
+            .join(format!("{replay_id}.{RECORDING_EXTENSION}"));
+        let partial = finished.with_extension("partial");
+        let server = self.server.clone();
+        tokio::task::spawn_blocking(move || {
+            write_mcpr(&partial, &recording.packets, &server)?;
+            std::fs::rename(&partial, &finished)?;
+            Ok(std::fs::metadata(&finished)?.len())
+        })
+        .await?
     }
 
     async fn report(&self, id: i64, state: &BotState) -> Outcome<()> {

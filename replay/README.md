@@ -51,3 +51,8 @@ docker build -f replay/recorder/Dockerfile -t coral-recorder .
 It reads `DATABASE_URL`, `CORAL_API_URL` and `INTERNAL_API_KEY` (to look up an account's Hypixel level
 and rank), and `RECORDER_TOKEN_KEY`, 64 hex characters that encrypt the stored sign-ins
 (`openssl rand -hex 32`). Losing that key means every account signs in again.
+
+It records the replays queued in `replay_recordings`, which it fills from published tag reviews and which
+the API (`POST /v3/replays`) and the admin dashboard add to, and writes each one to
+`$RECORDINGS_DIR/<replay id>.mcpr` (`/recordings` by default). `GET /v3/replays/{id}/download` serves
+those files, so coral-api mounts the same volume read-only.
