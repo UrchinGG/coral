@@ -5,7 +5,6 @@ use uuid::Uuid;
 use crate::ReviewRules;
 use crate::blacklist::{COUNTS_AS_NEW_TAG, tag_ends_sql};
 use crate::leaderboards::{AUTH, CALLER_LIMIT, DEVELOPER_KEY, PERSONAL_KEY};
-use crate::periods::{to_eastern, yearly_reset};
 
 pub const CHEATER_TAG_TYPES: [&str; 4] = [
     "sniper",
@@ -14,8 +13,16 @@ pub const CHEATER_TAG_TYPES: [&str; 4] = [
     "confirmed_cheater",
 ];
 
-const EASTERN: &str = "'America/New_York'";
+const UTC: &str = "'UTC'";
 pub const DAYS_IN_GRID: usize = 366;
+
+fn utc_year_start(year: i32) -> DateTime<Utc> {
+    NaiveDate::from_ymd_opt(year, 1, 1)
+        .expect("valid year")
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct YearWindow {
@@ -26,8 +33,8 @@ pub struct YearWindow {
 impl YearWindow {
     pub fn year(year: i32) -> Self {
         Self {
-            start: yearly_reset(year),
-            end: yearly_reset(year + 1),
+            start: utc_year_start(year),
+            end: utc_year_start(year + 1),
         }
     }
 
@@ -127,8 +134,8 @@ fn placed_filter(author: &str) -> String {
     format!("{author} AND e.kind = 'tag_set' AND {COUNTS_AS_NEW_TAG}")
 }
 
-fn eastern_part(part: &str, column: &str) -> String {
-    format!("EXTRACT({part} FROM {column} AT TIME ZONE {EASTERN})::int")
+fn utc_part(part: &str, column: &str) -> String {
+    format!("EXTRACT({part} FROM {column} AT TIME ZONE {UTC})::int")
 }
 
 pub struct WrappedRepository<'a> {
@@ -145,8 +152,8 @@ impl<'a> WrappedRepository<'a> {
             "SELECT e.tag_type, {}, {}, e.ts FROM player_events e
              WHERE {} AND e.ts >= $2 AND e.ts < $3
              ORDER BY e.ts",
-            eastern_part("MONTH", "e.ts"),
-            eastern_part("DOW", "e.ts"),
+            utc_part("MONTH", "e.ts"),
+            utc_part("DOW", "e.ts"),
             placed_filter("e.author = $1"),
         ))
         .bind(author)
@@ -176,8 +183,7 @@ impl<'a> WrappedRepository<'a> {
         .fetch_one(self.pool)
         .await?;
 
-        let jan_first =
-            NaiveDate::from_ymd_opt(to_eastern(w.start).year(), 1, 1).unwrap_or_default();
+        let jan_first = NaiveDate::from_ymd_opt(w.start.year(), 1, 1).unwrap_or_default();
         let mut year = TagYear {
             placed: rows.len() as i64,
             active,
@@ -188,7 +194,7 @@ impl<'a> WrappedRepository<'a> {
             ..TagYear::default()
         };
         for (tag_type, month, weekday, ts) in rows {
-            let day = (to_eastern(ts).date() - jan_first).num_days();
+            let day = (ts.date_naive() - jan_first).num_days();
             if let Some(slot) = usize::try_from(day)
                 .ok()
                 .and_then(|d| year.by_day.get_mut(d))
@@ -370,7 +376,7 @@ impl<'a> WrappedRepository<'a> {
             "SELECT {}, COUNT(DISTINCT review_id) FROM review_vote
              WHERE voter_id = $1 AND disposition <> 'voided' AND cast_at >= $2 AND cast_at < $3
              GROUP BY 1",
-            eastern_part("MONTH", "cast_at"),
+            utc_part("MONTH", "cast_at"),
         ))
         .bind(discord_id)
         .bind(w.start)
@@ -414,9 +420,9 @@ impl<'a> WrappedRepository<'a> {
                AND c.key_kind IN ({PERSONAL_KEY}, {DEVELOPER_KEY})
                AND c.cause NOT IN ({CALLER_LIMIT}, {AUTH})
              GROUP BY 1, 2, 3",
-            eastern_part("MONTH", "c.hour"),
-            eastern_part("DOW", "c.hour"),
-            eastern_part("HOUR", "c.hour"),
+            utc_part("MONTH", "c.hour"),
+            utc_part("DOW", "c.hour"),
+            utc_part("HOUR", "c.hour"),
         ))
         .bind(discord_id)
         .bind(w.start)
@@ -668,8 +674,8 @@ mod tests {
     #[test]
     fn year_window_spans_the_yearly_boundaries() {
         let w = YearWindow::year(2026);
-        assert_eq!(w.start, at("2026-01-01T14:30:00Z"));
-        assert_eq!(w.end, at("2027-01-01T14:30:00Z"));
+        assert_eq!(w.start, at("2026-01-01T00:00:00Z"));
+        assert_eq!(w.end, at("2027-01-01T00:00:00Z"));
     }
 
     #[tokio::test]
