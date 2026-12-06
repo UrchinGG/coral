@@ -54,8 +54,7 @@ serenity = { git = "https://github.com/serenity-rs/serenity.git", branch = "next
 
 # Image rendering
 image = "0.25"
-gif = "0.14"
-color_quant = "1.1"
+webp-animation = "0.10"
 mctext = { git = "https://github.com/Hexze/mctext", rev = "3fd2e059b95396cd911a5f4e43ad4d68623b9743" }
 
 # Redis
