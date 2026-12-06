@@ -543,6 +543,7 @@ pub fn fixture() -> WrappedStats {
                         2_405_000, 11_420, 6_684, 4_130, 70_400, 54_800, 25_350, 10_830, 17_260,
                         6_600,
                     ),
+                    window.end - Duration::days(1),
                     window.end,
                 ),
             },

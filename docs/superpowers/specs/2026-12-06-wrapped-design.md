@@ -259,3 +259,9 @@ sections above where they differ.
 - **Reviews and Lookups.** Each gets a line comparing the user with all of 2026. Reviews also
   gets a votes-by-month chart.
 - **Intro and Summary.** Larger skin, a persona badge and a one-line reason for the persona.
+- **Hidden-username tags count.** The owner decided that catches and most-checked tags include
+  tags placed with `hide_username`. That flag hides who placed the tag, and the deck is the
+  author's own. This overrides the `hide_username` rule under "Biggest catch".
+- **Bedwars needs data from the year.** The slide is skipped when no snapshot of the account
+  falls inside the window, or when nothing changed. When the latest snapshot is more than 30
+  days before the window's end, the slide says the numbers run only through that date.

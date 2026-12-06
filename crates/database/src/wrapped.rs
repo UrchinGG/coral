@@ -216,7 +216,7 @@ impl<'a> WrappedRepository<'a> {
         sqlx::query_as(
             "SELECT DISTINCT ON (e.uuid) e.uuid, e.tag_type FROM player_events e
              WHERE e.author = $1 AND e.kind = 'tag_set' AND e.ts >= $2 AND e.ts < $3
-               AND e.tag_type = ANY($4) AND NOT COALESCE(e.hide_username, FALSE)
+               AND e.tag_type = ANY($4)
                AND (e.expires_at IS NULL OR e.expires_at > NOW())
                AND NOT EXISTS (
                    SELECT 1 FROM player_events l
@@ -239,7 +239,7 @@ impl<'a> WrappedRepository<'a> {
     ) -> Result<Vec<String>, sqlx::Error> {
         sqlx::query_scalar(&format!(
             "SELECT DISTINCT e.uuid FROM player_events e
-             WHERE {} AND e.ts >= $2 AND e.ts < $3 AND NOT COALESCE(e.hide_username, FALSE)
+             WHERE {} AND e.ts >= $2 AND e.ts < $3
              ORDER BY e.uuid",
             placed_filter("e.author = $1"),
         ))
@@ -765,7 +765,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn catch_candidates_skip_hidden_inactive_and_noncheater() {
+    async fn catch_candidates_keep_hidden_and_skip_inactive_and_noncheater() {
         let Some(pool) = test_pool().await else {
             return;
         };
@@ -819,7 +819,12 @@ mod tests {
             .catch_candidates(author, YearWindow::year(2026))
             .await
             .unwrap();
-        assert_eq!(uuids, vec![(id("good"), "blatant_cheater".to_string())]);
+        let mut expected = vec![
+            (id("good"), "blatant_cheater".to_string()),
+            (id("hide"), "sniper".to_string()),
+        ];
+        expected.sort();
+        assert_eq!(uuids, expected);
     }
 
     #[tokio::test]
@@ -1040,7 +1045,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tagged_players_skip_hidden_and_other_years() {
+    async fn tagged_players_keep_hidden_and_skip_other_years() {
         let Some(pool) = test_pool().await else {
             return;
         };
@@ -1095,7 +1100,53 @@ mod tests {
             .tagged_players(author, YearWindow::year(2026))
             .await
             .unwrap();
-        assert_eq!(players, vec![id("a"), id("c")]);
+        let mut expected = vec![id("a"), id("b"), id("c")];
+        expected.sort();
+        assert_eq!(players, expected);
+    }
+
+    #[tokio::test]
+    async fn tagged_players_keep_tags_hidden_after_an_edit() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let author = unique(971_000_000_000_000_000);
+        let id = |s: &str| player(author, s);
+        place(
+            &pool,
+            &id("x"),
+            author,
+            "sniper",
+            "2026-03-01T12:00:00Z",
+            false,
+        )
+        .await;
+        clear(&pool, &id("x"), author, "sniper", "2026-05-01T12:00:00Z").await;
+        place(
+            &pool,
+            &id("x"),
+            author,
+            "sniper",
+            "2026-05-01T12:00:00Z",
+            true,
+        )
+        .await;
+        place(
+            &pool,
+            &id("y"),
+            author,
+            "sniper",
+            "2026-03-01T12:00:00Z",
+            false,
+        )
+        .await;
+        let players = WrappedRepository::new(&pool)
+            .tagged_players(author, YearWindow::year(2026))
+            .await
+            .unwrap();
+        let mut expected = vec![id("x"), id("y")];
+        expected.sort();
+        assert_eq!(players, expected);
     }
 
     #[tokio::test]

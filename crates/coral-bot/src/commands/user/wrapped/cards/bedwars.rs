@@ -101,14 +101,33 @@ pub fn render(s: &WrappedStats, account: usize, m: Motion) -> RgbaImage {
             ratio_tile(year, m, "KDR", BedwarsTotals::kdr),
         ],
     );
+    let mut notes = Vec::new();
     if year.short_window {
-        let since = to_eastern(year.since).format("%b %-d");
-        note(
+        notes.push(format!("Since {}", to_eastern(year.since).format("%b %-d")));
+    }
+    if year.stale {
+        notes.push(format!(
+            "through {}",
+            to_eastern(year.until).format("%b %-d")
+        ));
+    }
+    match notes.is_empty() {
+        true => canvas.build(),
+        false => note(
             canvas,
-            &format!("Since {since} - may not cover the whole year"),
+            &format!(
+                "{} - may not cover the whole year",
+                capitalized(&notes.join(" "))
+            ),
         )
-        .build()
-    } else {
-        canvas.build()
+        .build(),
+    }
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
     }
 }

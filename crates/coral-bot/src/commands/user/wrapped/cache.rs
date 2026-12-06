@@ -14,7 +14,7 @@ use database::{
 };
 
 use super::YEAR;
-use super::bedwars::bedwars_year;
+use super::bedwars::{bedwars_span, bedwars_year};
 use super::stats::{
     BedwarsAccount, Catch, RankLine, Slide, Viewed, WrappedStats, milestones, rank_line, rank_of,
     top_percent,
@@ -348,26 +348,28 @@ async fn bedwars_for(
 ) -> Result<Option<super::bedwars::BedwarsYear>> {
     let cache = CacheRepository::new(data.db.pool());
     let end = Utc::now().min(window.end);
-    let before_start = cache
+    let last_before = cache
         .list_snapshot_timestamps(uuid, Some(window.start), None)
+        .await?
+        .last()
+        .copied();
+    let inside = cache
+        .list_snapshot_timestamps(
+            uuid,
+            Some(end),
+            Some(window.start - chrono::Duration::milliseconds(1)),
+        )
         .await?;
-    let (before, before_at) = match before_start.last() {
-        Some(at) => (cache.get_snapshot_at(uuid, window.start).await?, *at),
-        None => {
-            let inside = cache
-                .list_snapshot_timestamps(uuid, Some(end), Some(window.start))
-                .await?;
-            let Some(first) = inside.first() else {
-                return Ok(None);
-            };
-            (cache.get_snapshot_at(uuid, *first).await?, *first)
-        }
+    let Some((before_at, after_at)) = bedwars_span(last_before, &inside) else {
+        return Ok(None);
     };
-    let after = cache.get_snapshot_at(uuid, end).await?;
+    let before = cache.get_snapshot_at(uuid, before_at).await?;
+    let after = cache.get_snapshot_at(uuid, after_at).await?;
     Ok(bedwars_year(
         &before.unwrap_or(Value::Null),
         before_at,
         &after.unwrap_or(Value::Null),
+        after_at,
         end,
     ))
 }

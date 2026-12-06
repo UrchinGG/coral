@@ -7,6 +7,7 @@ use mctext::MCText;
 use crate::commands::stats::bedwars::cards::prestiges::{render_prestige, resolve_cosmetics};
 
 const SHORT_WINDOW_DAYS: i64 = 183;
+const STALE_DAYS: i64 = 30;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BedwarsTotals {
@@ -57,6 +58,7 @@ impl BedwarsTotals {
 #[derive(Debug, Clone, PartialEq)]
 pub struct BedwarsYear {
     pub since: DateTime<Utc>,
+    pub until: DateTime<Utc>,
     pub star_before: u32,
     pub star_after: u32,
     pub prestige_before: MCText,
@@ -64,6 +66,7 @@ pub struct BedwarsYear {
     pub before: BedwarsTotals,
     pub after: BedwarsTotals,
     pub short_window: bool,
+    pub stale: bool,
 }
 
 impl BedwarsYear {
@@ -84,22 +87,40 @@ fn prestige(stats: &BedwarsPlayerStats) -> MCText {
     render_prestige(stats.level, &resolve_cosmetics(&stats.cosmetics))
 }
 
+pub fn bedwars_span(
+    last_before: Option<DateTime<Utc>>,
+    inside: &[DateTime<Utc>],
+) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    let latest = *inside.last()?;
+    Some((last_before.or(inside.first().copied())?, latest))
+}
+
 pub fn bedwars_year(
     before: &Value,
     before_at: DateTime<Utc>,
     after: &Value,
+    after_at: DateTime<Utc>,
     end: DateTime<Utc>,
 ) -> Option<BedwarsYear> {
     let (old, new) = (parse(before)?, parse(after)?);
+    let (before_totals, after_totals) = (
+        BedwarsTotals::from_stats(&old),
+        BedwarsTotals::from_stats(&new),
+    );
+    if old.level == new.level && before_totals == after_totals {
+        return None;
+    }
     Some(BedwarsYear {
         since: before_at,
+        until: after_at,
         star_before: old.level,
         star_after: new.level,
         prestige_before: prestige(&old),
         prestige_after: prestige(&new),
-        before: BedwarsTotals::from_stats(&old),
-        after: BedwarsTotals::from_stats(&new),
+        before: before_totals,
+        after: after_totals,
         short_window: end - before_at < Duration::days(SHORT_WINDOW_DAYS),
+        stale: end - after_at > Duration::days(STALE_DAYS),
     })
 }
 
@@ -124,10 +145,66 @@ mod tests {
     }
 
     #[test]
+    fn bedwars_year_none_when_nothing_changed() {
+        let same = player(500_000, 40, 100, 50);
+        let since = end() - Duration::days(400);
+        assert!(bedwars_year(&same, since, &same, end(), end()).is_none());
+    }
+
+    #[test]
+    fn bedwars_year_flags_a_stale_latest_snapshot() {
+        let since = end() - Duration::days(300);
+        let latest = end() - Duration::days(60);
+        let year = bedwars_year(
+            &player(100_000, 50, 200, 100),
+            since,
+            &player(200_000, 60, 260, 120),
+            latest,
+            end(),
+        )
+        .unwrap();
+        assert!(year.stale);
+        assert_eq!(year.until, latest);
+        let fresh = bedwars_year(
+            &player(100_000, 50, 200, 100),
+            since,
+            &player(200_000, 60, 260, 120),
+            end() - Duration::days(2),
+            end(),
+        )
+        .unwrap();
+        assert!(!fresh.stale);
+    }
+
+    #[test]
+    fn bedwars_span_needs_a_snapshot_inside_the_year() {
+        let at = |d: i64| end() - Duration::days(d);
+        assert_eq!(bedwars_span(Some(at(400)), &[]), None);
+        assert_eq!(bedwars_span(None, &[]), None);
+        assert_eq!(
+            bedwars_span(Some(at(400)), &[at(200), at(10)]),
+            Some((at(400), at(10)))
+        );
+        assert_eq!(
+            bedwars_span(None, &[at(200), at(10)]),
+            Some((at(200), at(10)))
+        );
+    }
+
+    #[test]
     fn bedwars_year_none_without_baseline() {
-        assert!(bedwars_year(&Value::Null, end(), &player(1, 1, 1, 1), end()).is_none());
-        assert!(bedwars_year(&player(1, 1, 1, 1), end(), &Value::Null, end()).is_none());
-        assert!(bedwars_year(&json!({"stats": {}}), end(), &player(1, 1, 1, 1), end()).is_none());
+        assert!(bedwars_year(&Value::Null, end(), &player(1, 1, 1, 1), end(), end()).is_none());
+        assert!(bedwars_year(&player(1, 1, 1, 1), end(), &Value::Null, end(), end()).is_none());
+        assert!(
+            bedwars_year(
+                &json!({"stats": {}}),
+                end(),
+                &player(1, 1, 1, 1),
+                end(),
+                end()
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -135,7 +212,7 @@ mod tests {
         let before = player(100_000, 50, 200, 100);
         let after = player(600_000, 150, 900, 300);
         let since = end() - Duration::days(100);
-        let year = bedwars_year(&before, since, &after, end()).unwrap();
+        let year = bedwars_year(&before, since, &after, end(), end()).unwrap();
         assert!(year.short_window);
         assert_eq!(year.since, since);
         assert_eq!(
@@ -169,6 +246,7 @@ mod tests {
             end() - Duration::days(300),
             &full(2_500_000, 3),
             end(),
+            end(),
         )
         .unwrap();
         assert_eq!(year.after.games_played - year.before.games_played, 20);
@@ -187,7 +265,14 @@ mod tests {
     #[test]
     fn bedwars_year_full_window_not_flagged() {
         let since = end() - Duration::days(340);
-        let year = bedwars_year(&player(0, 0, 0, 0), since, &player(1, 1, 1, 1), end()).unwrap();
+        let year = bedwars_year(
+            &player(0, 0, 0, 0),
+            since,
+            &player(1, 1, 1, 1),
+            end(),
+            end(),
+        )
+        .unwrap();
         assert!(!year.short_window);
     }
 }
