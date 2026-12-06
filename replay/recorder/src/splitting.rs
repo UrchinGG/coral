@@ -51,6 +51,7 @@ struct Running {
     account_id: i64,
     from_ms: u32,
     to_ms: Option<u32>,
+    stops_at_ms: Option<u32>,
     relieves: Option<u32>,
     remote: Remote,
 }
@@ -74,14 +75,18 @@ impl Splitting {
             from_ms: 0,
             to_ms: None,
         };
-        let assignment = shared.start(account_id, whole);
+        let assignment = shared.start(account_id, whole, None);
         self.replays().insert(recording.replay_id, shared);
         assignment
     }
 
     pub fn fill(&self, replay_id: Uuid, account_id: i64, gap: Gap) -> Option<Assignment> {
         let mut replays = self.replays();
-        Some(replays.get_mut(&replay_id)?.start(account_id, gap))
+        Some(
+            replays
+                .get_mut(&replay_id)?
+                .start(account_id, gap, gap.to_ms),
+        )
     }
 
     pub fn help(&self, account_id: i64, rank: &str) -> Option<Assignment> {
@@ -99,14 +104,15 @@ impl Splitting {
             .max_by_key(|(_, _, remaining)| *remaining)?;
         let relieved = &mut shared.stretches[split.stretch];
         relieved.to_ms = Some(split.at_ms);
-        let relieves = Some(relieved.id);
+        let (relieved, stops_at_ms) = (relieved.id, relieved.stops_at_ms);
         let back_half = Gap {
             from_ms: split.at_ms,
             to_ms: split.to_ms,
         };
-        let assignment = shared.start(account_id, back_half);
+        let assignment = shared.start(account_id, back_half, stops_at_ms);
+        shared.relieve_instead(relieved, Some(assignment.stretch));
         if let Some(helper) = shared.stretches.last_mut() {
-            helper.relieves = relieves;
+            helper.relieves = Some(relieved);
         }
         Some(assignment)
     }
@@ -142,8 +148,13 @@ impl Splitting {
             return;
         };
         let finished = shared.stretches.remove(index);
-        if let Some(relieved) = finished.relieves {
-            shared.end_stretch(relieved, finished.to_ms);
+        shared.relieve_instead(finished.id, finished.relieves);
+        let never_relieved = shared
+            .stretches
+            .iter_mut()
+            .find(|running| Some(running.id) == finished.relieves);
+        if let Some(relieved) = never_relieved {
+            relieved.to_ms = finished.to_ms;
         }
         let Some(recording) = recording else {
             shared.failed_accounts.push(finished.account_id);
@@ -222,7 +233,7 @@ impl Splitting {
 }
 
 impl Shared {
-    fn start(&mut self, account_id: i64, gap: Gap) -> Assignment {
+    fn start(&mut self, account_id: i64, gap: Gap, stops_at_ms: Option<u32>) -> Assignment {
         let (control, remote) = Control::remote();
         self.stretches_started += 1;
         self.stretches.push(Running {
@@ -230,6 +241,7 @@ impl Shared {
             account_id,
             from_ms: gap.from_ms,
             to_ms: gap.to_ms,
+            stops_at_ms,
             relieves: None,
             remote,
         });
@@ -239,7 +251,7 @@ impl Shared {
             segment: Segment {
                 replay_id: self.recording.replay_id.to_string(),
                 start_ms: gap.from_ms,
-                end_ms: gap.to_ms,
+                end_ms: stops_at_ms,
             },
             control,
         }
@@ -249,8 +261,15 @@ impl Shared {
         let Some(stretch) = self.stretches.iter_mut().find(|running| running.id == id) else {
             return;
         };
-        stretch.to_ms = to_ms;
+        (stretch.to_ms, stretch.stops_at_ms) = (to_ms, to_ms);
         stretch.remote.end_ms.send_replace(to_ms);
+    }
+
+    fn relieve_instead(&mut self, was: u32, now: Option<u32>) {
+        let waiting = |running: &&mut Running| running.relieves == Some(was);
+        for helper in self.stretches.iter_mut().filter(waiting) {
+            helper.relieves = now;
+        }
     }
 
     fn accepts(&self, account_id: i64, rank: &str) -> bool {
@@ -428,6 +447,50 @@ mod tests {
             .collect();
         assert_eq!(first_bytes, [0, 355_000u32 as u8]);
         assert_eq!(pieces.duration_ms, TEN_MINUTES);
+    }
+
+    #[test]
+    fn a_bot_joining_between_two_others_waits_for_its_own_hand_over() {
+        let splitting = Splitting::default();
+        let replay = queued(1);
+        splitting.open(&replay, OWNER);
+        let show = |stretch: usize, end_clock_ms: u32, corrected_clock_ms: Option<u32>| {
+            let coverage = Coverage {
+                start_clock_ms: end_clock_ms,
+                end_clock_ms,
+                duration_ms: TEN_MINUTES,
+                corrected_clock_ms,
+            };
+            splitting
+                .replays()
+                .get_mut(&replay.replay_id)
+                .unwrap()
+                .stretches[stretch]
+                .remote
+                .coverage = tokio::sync::watch::channel(Some(coverage)).1;
+        };
+        let told_to_end = |stretch: usize| {
+            let replays = splitting.replays();
+            *replays[&replay.replay_id].stretches[stretch]
+                .remote
+                .end_ms
+                .borrow()
+        };
+        show(0, 100_000, Some(0));
+        let last = splitting.help(HELPER, "vip").unwrap();
+        let middle = splitting.help(3, "vip").unwrap();
+        assert_eq!(
+            (last.segment.start_ms, middle.segment.start_ms),
+            (354_000, 231_000)
+        );
+        assert_eq!(middle.segment.end_ms, None);
+
+        show(1, 357_000, Some(357_000));
+        splitting.hand_over();
+        assert_eq!((told_to_end(0), told_to_end(2)), (None, Some(362_000)));
+        show(2, 234_000, Some(234_000));
+        splitting.hand_over();
+        assert_eq!(told_to_end(0), Some(239_000));
     }
 
     #[test]
