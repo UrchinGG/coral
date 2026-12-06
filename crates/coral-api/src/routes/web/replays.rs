@@ -67,12 +67,8 @@ pub async fn download(
 
 pub async fn tags(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(request): Json<TagsRequest>,
 ) -> Result<Json<HashMap<String, Vec<ActiveTag>>>, ApiError> {
-    session::current_user(&state, &headers)
-        .await
-        .ok_or_else(|| ApiError::Unauthorized("Sign in to see tags".into()))?;
     if request.uuids.len() > MAX_TAGGED_PLAYERS {
         return Err(ApiError::BadRequest(format!(
             "At most {MAX_TAGGED_PLAYERS} players at a time"

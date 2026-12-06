@@ -32,7 +32,7 @@ import { recordingSource } from "./recording";
 import { showSkins } from "./skins";
 import { bindSound } from "./sound";
 import { showLoadingTitle, showSummary } from "./summary";
-import { nameSuffix } from "./tags";
+import { hideTagTip, nameSuffix, showTagTip } from "./tags";
 import { bindTimeline } from "./timeline";
 
 interface Session {
@@ -236,7 +236,11 @@ const run = async (viewer: Viewer) => {
     on: () => viewer.autoCamera,
     toggle: () => (viewer.autoCamera = !viewer.autoCamera),
   });
-  bindCanvas(viewer, follow, hud.isOpen);
+  bindCanvas(viewer, follow, hud.isOpen, (index, { clientX, clientY }) => {
+    const tags = session?.match.players[index ?? -1]?.tags ?? [];
+    if (tags.length) showTagTip(tags, clientX, clientY);
+    else hideTagTip();
+  });
   bindTooltips();
   if (viewer.adapter.software) showGpuNotice();
   $("#help-toggle").addEventListener("click", () => help.showModal());

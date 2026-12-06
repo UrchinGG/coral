@@ -12,7 +12,38 @@
   <kbd id="tooltip-key"></kbd>
 </div>
 
+<div id="tag-tip" class="tag-tip mc" role="tooltip" hidden></div>
+
 <style>
+  .tag-tip {
+    position: fixed;
+    z-index: 100;
+    top: 0;
+    left: 0;
+    display: grid;
+    gap: 0.125rem;
+    max-width: min(24rem, 100vw - 1rem);
+    padding: 0.375rem 0.5rem;
+    border: 2px solid #28007f;
+    border-radius: 3px;
+    outline: 2px solid #100010;
+    background: #100010f0;
+    font-size: 0.875rem;
+    line-height: 1.25;
+    pointer-events: none;
+
+    hr {
+      width: 100%;
+      margin: 0.1875rem 0;
+      border: 0;
+      border-top: 2px solid #aaaaaa;
+    }
+
+    .gap {
+      height: 0.5rem;
+    }
+  }
+
   .toast {
     position: absolute;
     z-index: 15;

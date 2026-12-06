@@ -24,6 +24,7 @@ export const bindCanvas = (
   viewer: Viewer,
   follow: (index: number) => void,
   chatting: () => boolean,
+  hover: (index: number | undefined, at: PointerEvent) => void,
 ) => {
   const canvas = $<HTMLCanvasElement>("#view");
   const stage = $("#stage");
@@ -72,8 +73,9 @@ export const bindCanvas = (
 
   const showHover = () => {
     if (hovered) {
-      const over = tappable() && playerAt(hovered) !== undefined;
-      canvas.style.cursor = over ? "pointer" : "";
+      const over = tappable() ? playerAt(hovered) : undefined;
+      canvas.style.cursor = over === undefined ? "" : "pointer";
+      hover(over, hovered);
     }
     hovered = undefined;
   };
@@ -101,6 +103,7 @@ export const bindCanvas = (
     hovered = event;
   });
   canvas.addEventListener("pointercancel", (event) => viewer.input(event));
+  canvas.addEventListener("pointerleave", (event) => hover(undefined, event));
   canvas.addEventListener("dblclick", (event) => {
     if (pressed?.pointerType === "mouse") viewer.input(event);
   });

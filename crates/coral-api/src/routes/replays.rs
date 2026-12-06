@@ -272,7 +272,6 @@ mod tests {
     use axum::http::{Method, Request};
     use clients::MojangClient;
     use coral_redis::RedisPool;
-    use coral_redis::web_session::{self, WebUser};
     use database::{BlacklistRepository, Database, MemberRepository};
     use serde_json::{Value, json};
     use tower::ServiceExt;
@@ -281,6 +280,7 @@ mod tests {
 
     const INTERNAL_KEY: &str = "replays-test-internal-key";
     const ARCHIVE: &[u8] = b"PK recorded packets";
+    const TAGGER: i64 = 880_000_000_000_000_001;
 
     struct Api {
         router: Router,
@@ -351,11 +351,10 @@ mod tests {
             api_key
         }
 
-        async fn site_tags(&self, cookie: &str, uuids: Value) -> (u16, Value) {
+        async fn site_tags(&self, uuids: Value) -> (u16, Value) {
             let request = Request::builder()
                 .method(Method::POST)
                 .uri("/me/replays/tags")
-                .header("Cookie", cookie)
                 .header("Content-Type", "application/json")
                 .body(Body::from(json!({ "uuids": uuids }).to_string()))
                 .unwrap();
@@ -470,18 +469,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tags_are_shown_to_signed_in_viewers_without_their_authors() {
+    async fn tags_are_shown_to_everyone_without_their_authors() {
         let Some(api) = api().await else {
             return;
         };
-        let viewer = WebUser {
-            discord_id: 880_000_000_000_000_001,
-            name: "Viewer".into(),
-            username: "viewer".into(),
-            avatar: String::new(),
-        };
-        let token = web_session::start(&api.state.redis, &viewer).await.unwrap();
-        let cookie = format!("{}={token}", web_session::COOKIE);
         let tagged = Uuid::new_v4();
         let untagged = Uuid::new_v4();
         let blacklist = BlacklistRepository::new(api.state.db.pool());
@@ -493,7 +484,7 @@ mod tests {
                 true,
                 None,
                 None,
-                Some(viewer.discord_id),
+                Some(TAGGER),
                 &[],
             )
             .await
@@ -503,12 +494,11 @@ mod tests {
             untagged.simple().to_string()
         ]);
 
-        assert_eq!(api.site_tags("", asked.clone()).await.0, 401);
         let crowd = vec![untagged.simple().to_string(); 101];
-        assert_eq!(api.site_tags(&cookie, json!(crowd)).await.0, 400);
-        assert_eq!(api.site_tags(&cookie, json!(["steve"])).await.0, 400);
+        assert_eq!(api.site_tags(json!(crowd)).await.0, 400);
+        assert_eq!(api.site_tags(json!(["steve"])).await.0, 400);
 
-        let (status, players) = api.site_tags(&cookie, asked).await;
+        let (status, players) = api.site_tags(asked).await;
         assert_eq!(status, 200);
         let added_on = players[tagged.simple().to_string()][0]["added_on"].clone();
         assert!(added_on.is_i64());
