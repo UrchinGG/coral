@@ -168,7 +168,7 @@ fn main() {
                 .into_iter()
                 .find(|slide| slide.key() == key)
         })
-        .filter(|_| output.ends_with(".webp"));
+        .filter(|_| output.ends_with(".gif"));
     match animated {
         Some(slide) => {
             let file = wrapped::cards::preview_file(slide, &player_data)

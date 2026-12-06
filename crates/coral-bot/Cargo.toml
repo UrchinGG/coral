@@ -22,7 +22,8 @@ render = { path = "../render" }
 serenity.workspace = true
 futures-util = "0.3"
 image.workspace = true
-webp-animation.workspace = true
+gif.workspace = true
+color_quant.workspace = true
 mctext.workspace = true
 serde.workspace = true
 serde_json.workspace = true

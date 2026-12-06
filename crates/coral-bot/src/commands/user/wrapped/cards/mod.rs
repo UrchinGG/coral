@@ -1,6 +1,7 @@
 mod bedwars;
 mod catches;
 mod community;
+mod gif;
 mod intro;
 mod lookups;
 mod milestones;
@@ -8,12 +9,12 @@ mod rankings;
 mod reviews;
 mod summary;
 mod tagging;
-mod webp;
 
 use std::sync::LazyLock;
 
 use anyhow::Result;
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use color_quant::NeuQuant;
 use image::{DynamicImage, RgbaImage};
 
 use database::to_eastern;
@@ -29,8 +30,8 @@ pub const CARD_SIZE: u32 = 800;
 pub const WATERMARK: &str = "discord.gg/urchin";
 pub const FRAMES: usize = 15;
 
-const FRAME_DELAY_MS: i32 = 60;
-const HOLD_DELAY_MS: i32 = 4000;
+const FRAME_DELAY: u16 = 6;
+const HOLD_DELAY: u16 = 400;
 const MARGIN: i32 = 40;
 const CONTENT_WIDTH: u32 = CARD_SIZE - 2 * MARGIN as u32;
 const MONTHS: [&str; 12] = [
@@ -66,6 +67,7 @@ const LOGO_SIZE: u32 = 300;
 const LOGO_ALPHA: f32 = 0.07;
 const CELL: u32 = 10;
 const CELL_PITCH: u32 = 13;
+const BACKDROP_COLORS: usize = 64;
 const LEGEND_SCALE: f32 = 1.25;
 const LEGEND_GAP: i32 = 16;
 
@@ -109,7 +111,7 @@ pub fn is_animated(slide: Slide) -> bool {
 
 pub fn file_name(slide: Slide) -> &'static str {
     match is_animated(slide) {
-        true => "wrapped.webp",
+        true => "wrapped.gif",
         false => "wrapped.png",
     }
 }
@@ -131,12 +133,12 @@ pub fn render_file(
     let frames: Vec<RgbaImage> = (0..FRAMES)
         .map(|frame| render_slide(slide, s, account, skin, Motion::at(frame, FRAMES)))
         .collect();
-    let mut delays = vec![FRAME_DELAY_MS; FRAMES];
+    let mut delays = vec![FRAME_DELAY; FRAMES];
     if let Some(last) = delays.last_mut() {
-        *last = HOLD_DELAY_MS;
+        *last = HOLD_DELAY;
     }
     Ok(SlideFile {
-        bytes: webp::encode(&frames, &delays)?,
+        bytes: gif::encode(&frames, &delays)?,
         name,
     })
 }
@@ -200,6 +202,7 @@ fn compose_backdrop(slide: Slide, logo: &RgbaImage) -> DynamicImage {
         -(LOGO_SIZE as i64) / 5,
         CARD_SIZE as i64 - LOGO_SIZE as i64 * 4 / 5,
     );
+    posterize(&mut image);
     let (r, g, b) = accent(slide);
     for y in 0..ACCENT_HEIGHT {
         for x in 0..CARD_SIZE {
@@ -207,6 +210,14 @@ fn compose_backdrop(slide: Slide, logo: &RgbaImage) -> DynamicImage {
         }
     }
     DynamicImage::ImageRgba8(image)
+}
+
+fn posterize(image: &mut RgbaImage) {
+    let quant = NeuQuant::new(1, BACKDROP_COLORS, image.as_raw());
+    for pixel in image.pixels_mut() {
+        quant.map_pixel(&mut pixel.0);
+        pixel[3] = 255;
+    }
 }
 
 fn backdrop(slide: Slide) -> &'static DynamicImage {
@@ -699,6 +710,8 @@ pub fn preview_file(slide: Slide, player: &crate::preview::PlayerData) -> Result
 
 #[cfg(test)]
 mod tests {
+    use image::AnimationDecoder;
+    use image::codecs::gif::GifDecoder;
 
     use super::*;
     use crate::commands::user::wrapped::stats::{WrappedStats, fixture, slides};
@@ -716,6 +729,29 @@ mod tests {
                     "{slide:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn animated_slides_encode_nearly_pixel_exact() {
+        ::render::init_canvas();
+        let s = fixture();
+        for slide in slides(&s).into_iter().filter(|slide| is_animated(*slide)) {
+            let file = render_file(slide, &s, 0, None).unwrap();
+            let frames: Vec<_> = GifDecoder::new(std::io::Cursor::new(file.bytes))
+                .unwrap()
+                .into_frames()
+                .collect_frames()
+                .unwrap();
+            let decoded = frames.last().unwrap().buffer();
+            let rendered = render_slide(slide, &s, 0, None, Motion::DONE);
+            let same = decoded
+                .pixels()
+                .zip(rendered.pixels())
+                .filter(|(a, b)| a.0[..3] == b.0[..3])
+                .count();
+            let share = same as f64 / (CARD_SIZE * CARD_SIZE) as f64;
+            assert!(share >= 0.98, "{slide:?} only {share:.4} exact");
         }
     }
 
@@ -770,7 +806,7 @@ mod tests {
     }
 
     #[test]
-    fn animated_slides_are_lossless_webps_that_count_up_and_static_slides_are_pngs() {
+    fn animated_slides_are_gifs_that_count_up_and_static_slides_are_pngs() {
         ::render::init_canvas();
         let s = fixture();
         let summary = render_file(Slide::Summary, &s, 0, None).unwrap();
@@ -778,16 +814,24 @@ mod tests {
         assert!(summary.bytes.starts_with(b"\x89PNG"));
 
         let tagging = render_file(Slide::Tagging, &s, 0, None).unwrap();
-        assert_eq!(tagging.name, "wrapped.webp");
-        let frames: Vec<_> = webp_animation::Decoder::new(&tagging.bytes)
+        assert_eq!(tagging.name, "wrapped.gif");
+        let frames: Vec<_> = GifDecoder::new(std::io::Cursor::new(tagging.bytes))
             .unwrap()
-            .into_iter()
-            .collect();
+            .into_frames()
+            .collect_frames()
+            .unwrap();
         assert_eq!(frames.len(), FRAMES);
-        let first = frames[0].data();
-        let last = frames[FRAMES - 1].data();
+        let first = frames[0].buffer();
+        let last = frames[FRAMES - 1].buffer();
         let expected = render_slide(Slide::Tagging, &s, 0, None, Motion::DONE);
-        assert!(last == expected.as_raw().as_slice());
-        assert!(first != last);
+        let diff = |a: &RgbaImage, b: &RgbaImage| {
+            a.pixels()
+                .zip(b.pixels())
+                .map(|(p, q)| (0..3).map(|i| p[i].abs_diff(q[i]) as u64).sum::<u64>())
+                .sum::<u64>()
+                / (CARD_SIZE as u64 * CARD_SIZE as u64)
+        };
+        assert!(diff(last, &expected) < 12, "{}", diff(last, &expected));
+        assert!(diff(first, last) > 0);
     }
 }
