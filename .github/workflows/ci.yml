@@ -216,6 +216,13 @@ jobs:
               --build-arg BINS="$SERVICES" \
               --tag "$REGISTRY/$target:latest" \
               --tag "$REGISTRY/$target:$GITHUB_SHA" .
+            missing=$(docker run --rm --entrypoint sh "$REGISTRY/$target:$GITHUB_SHA" -c \
+              'for bin in /usr/local/bin/*; do ldd "$bin" 2>/dev/null | grep "not found" | sed "s|^|$bin:|"; done')
+            if [ -n "$missing" ]; then
+              echo "::error title=$target::binaries need libraries the image does not have"
+              echo "$missing"
+              exit 1
+            fi
             docker push --all-tags "$REGISTRY/$target"
           done
       - name: Build and push the recorder
