@@ -328,6 +328,39 @@ impl<'a> ReplayRecordingRepository<'a> {
             .collect())
     }
 
+    pub async fn set_players(
+        &self,
+        replay_id: Uuid,
+        players: &[String],
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO replay_recording_players (replay_id, uuid)
+             SELECT $1, UNNEST($2::text[]) ON CONFLICT DO NOTHING",
+        )
+        .bind(replay_id)
+        .bind(players)
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn players(&self, replay_id: Uuid) -> Result<Vec<String>, sqlx::Error> {
+        sqlx::query_scalar("SELECT uuid FROM replay_recording_players WHERE replay_id = $1")
+            .bind(replay_id)
+            .fetch_all(self.pool)
+            .await
+    }
+
+    pub async fn ready_without_players(&self) -> Result<Vec<Uuid>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT replay_id FROM replay_recordings recording WHERE state = 'ready'
+             AND NOT EXISTS (SELECT 1 FROM replay_recording_players
+                             WHERE replay_id = recording.replay_id)",
+        )
+        .fetch_all(self.pool)
+        .await
+    }
+
     pub async fn set_progress(
         &self,
         replay_id: Uuid,
@@ -462,6 +495,37 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_ready_recording_lists_its_players_once_they_are_stored() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let _queue = QUEUE.lock().await;
+        let repo = ReplayRecordingRepository::new(&pool);
+        let replay = Uuid::new_v4();
+        repo.enqueue(replay, 46, false).await.unwrap();
+        repo.mark_ready(replay, 1_000, 10).await.unwrap();
+        assert!(
+            repo.ready_without_players()
+                .await
+                .unwrap()
+                .contains(&replay)
+        );
+
+        let player = Uuid::new_v4().simple().to_string();
+        repo.set_players(replay, &[player.clone(), player.clone()])
+            .await
+            .unwrap();
+        assert_eq!(repo.players(replay).await.unwrap(), [player]);
+        assert!(
+            !repo
+                .ready_without_players()
+                .await
+                .unwrap()
+                .contains(&replay)
+        );
     }
 
     #[tokio::test]

@@ -351,12 +351,10 @@ mod tests {
             api_key
         }
 
-        async fn site_tags(&self, uuids: Value) -> (u16, Value) {
+        async fn site_tags(&self, replay_id: Uuid) -> (u16, Value) {
             let request = Request::builder()
-                .method(Method::POST)
-                .uri("/me/replays/tags")
-                .header("Content-Type", "application/json")
-                .body(Body::from(json!({ "uuids": uuids }).to_string()))
+                .uri(format!("/me/replays/{replay_id}/tags"))
+                .body(Body::empty())
                 .unwrap();
             let response = self.router.clone().oneshot(request).await.unwrap();
             let status = response.status().as_u16();
@@ -469,51 +467,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tags_are_shown_to_everyone_without_their_authors() {
+    async fn a_watchable_recording_shows_its_players_tags() {
         let Some(api) = api().await else {
             return;
         };
-        let tagged = Uuid::new_v4();
-        let untagged = Uuid::new_v4();
+        let recordings = ReplayRecordingRepository::new(api.state.db.pool());
+        let (public, private) = (Uuid::new_v4(), Uuid::new_v4());
+        let (named, hidden, untagged) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let players = [named, hidden, untagged].map(|player| player.simple().to_string());
+        recordings.enqueue(public, TAGGER, true).await.unwrap();
+        recordings.enqueue(private, TAGGER, false).await.unwrap();
+        recordings.set_players(public, &players).await.unwrap();
         let blacklist = BlacklistRepository::new(api.state.db.pool());
-        blacklist
-            .add_event(
-                &tagged.simple().to_string(),
-                "sniper",
-                "queue sniped twice",
-                true,
-                None,
-                None,
-                Some(TAGGER),
-                &[],
-            )
-            .await
-            .unwrap();
-        let asked = json!([
-            tagged.hyphenated().to_string(),
-            untagged.simple().to_string()
-        ]);
+        for (player, hide_author) in [(&players[0], false), (&players[1], true)] {
+            blacklist
+                .add_event(
+                    player,
+                    "sniper",
+                    "queue sniped twice",
+                    hide_author,
+                    None,
+                    None,
+                    Some(TAGGER),
+                    &[],
+                )
+                .await
+                .unwrap();
+        }
 
-        let crowd = vec![untagged.simple().to_string(); 101];
-        assert_eq!(api.site_tags(json!(crowd)).await.0, 400);
-        assert_eq!(api.site_tags(json!(["steve"])).await.0, 400);
-
-        let (status, players) = api.site_tags(asked).await;
+        assert_eq!(api.site_tags(private).await.0, 401);
+        let (status, tags) = api.site_tags(public).await;
         assert_eq!(status, 200);
-        let added_on = players[tagged.simple().to_string()][0]["added_on"].clone();
-        assert!(added_on.is_i64());
-        assert_eq!(
-            players,
-            json!({ tagged.simple().to_string(): [{
-                "tag_type": "sniper",
-                "name": "Sniper",
-                "reason": "queue sniped twice",
-                "added_on": added_on,
-            }] })
-        );
+        assert_eq!(tags.as_object().unwrap().len(), 2);
+        assert_eq!(tags[&players[0]][0]["tag_type"], "sniper");
+        assert_eq!(tags[&players[0]][0]["added_by"], TAGGER);
+        assert_eq!(tags[&players[1]][0]["added_by"], Value::Null);
 
-        sqlx::query("DELETE FROM player_events WHERE uuid = $1")
-            .bind(tagged.simple().to_string())
+        sqlx::query("DELETE FROM player_events WHERE uuid = ANY($1)")
+            .bind(&players[..2])
             .execute(api.state.db.pool())
             .await
             .unwrap();

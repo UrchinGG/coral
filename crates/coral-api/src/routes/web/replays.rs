@@ -6,15 +6,19 @@ use axum::{
     http::HeaderMap,
     response::Response,
 };
-use clients::{is_uuid, normalize_uuid};
-use database::{AccessRank, BlacklistRepository, MemberRepository, PlayerEvent, ReplayRecording};
+use database::{
+    AccessRank, BlacklistRepository, MemberRepository, ReplayRecording, ReplayRecordingRepository,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::session;
-use crate::{error::ApiError, routes::replays, state::AppState};
-
-const MAX_TAGGED_PLAYERS: usize = 100;
+use crate::{
+    error::ApiError,
+    responses::{TagResponse, tag_responses},
+    routes::replays,
+    state::AppState,
+};
 
 #[derive(Deserialize)]
 pub struct WatchQuery {
@@ -26,19 +30,6 @@ pub struct WatchedRecording {
     state: String,
     detail: String,
     duration_ms: Option<i32>,
-}
-
-#[derive(Deserialize)]
-pub struct TagsRequest {
-    uuids: Vec<String>,
-}
-
-#[derive(Serialize)]
-pub struct ActiveTag {
-    tag_type: &'static str,
-    name: &'static str,
-    reason: String,
-    added_on: i64,
 }
 
 pub async fn status(
@@ -67,41 +58,26 @@ pub async fn download(
 
 pub async fn tags(
     State(state): State<AppState>,
-    Json(request): Json<TagsRequest>,
-) -> Result<Json<HashMap<String, Vec<ActiveTag>>>, ApiError> {
-    if request.uuids.len() > MAX_TAGGED_PLAYERS {
-        return Err(ApiError::BadRequest(format!(
-            "At most {MAX_TAGGED_PLAYERS} players at a time"
-        )));
-    }
-    if !request.uuids.iter().all(|uuid| is_uuid(uuid)) {
-        return Err(ApiError::BadRequest("Invalid player UUID".into()));
-    }
-    let uuids: Vec<String> = request
-        .uuids
-        .iter()
-        .map(|uuid| normalize_uuid(uuid))
-        .collect();
-    let players = BlacklistRepository::new(state.db.pool())
-        .get_players_batch(&uuids)
+    headers: HeaderMap,
+    Path(replay_id): Path<Uuid>,
+    Query(query): Query<WatchQuery>,
+) -> Result<Json<HashMap<String, Vec<TagResponse>>>, ApiError> {
+    watchable(&state, &headers, replay_id, query.key.as_deref()).await?;
+    let players = ReplayRecordingRepository::new(state.db.pool())
+        .players(replay_id)
         .await?;
-    Ok(Json(
-        players
-            .into_iter()
-            .filter(|(_, tags)| !tags.is_empty())
-            .map(|(uuid, tags)| (uuid, tags.iter().filter_map(active_tag).collect()))
-            .collect(),
-    ))
-}
-
-fn active_tag(tag: &PlayerEvent) -> Option<ActiveTag> {
-    let definition = blacklist::lookup(tag.tag_type.as_deref()?)?;
-    Some(ActiveTag {
-        tag_type: definition.name,
-        name: definition.display_name,
-        reason: tag.reason.clone().unwrap_or_default(),
-        added_on: tag.ts.timestamp_millis(),
-    })
+    let tagged = BlacklistRepository::new(state.db.pool())
+        .get_players_batch(&players)
+        .await?;
+    let mut names = HashMap::new();
+    let mut tags = HashMap::new();
+    for (uuid, active) in tagged.into_iter().filter(|(_, tags)| !tags.is_empty()) {
+        tags.insert(
+            uuid,
+            tag_responses(&active, &state.discord, &mut names, false).await,
+        );
+    }
+    Ok(Json(tags))
 }
 
 async fn watchable(

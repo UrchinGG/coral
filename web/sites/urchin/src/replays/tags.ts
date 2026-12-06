@@ -1,11 +1,13 @@
 import { $, h } from "./dom";
+import type { SourceLink } from "./link";
 import { colored } from "./mctext";
 
 export interface Tag {
   tag_type: string;
-  name: string;
   reason: string;
   added_on: number;
+  added_by_username?: string;
+  expires_at?: number;
 }
 
 interface Marked {
@@ -13,7 +15,6 @@ interface Marked {
   suspect: boolean;
 }
 
-const MAX_UUIDS_PER_REQUEST = 100;
 const COLORS = {
   "5": "#aa00aa",
   "6": "#ffaa00",
@@ -22,13 +23,16 @@ const COLORS = {
   c: "#ff5555",
   f: "#ffffff",
 };
-const LABELS: Record<string, { icon: string; code: keyof typeof COLORS }> = {
-  sniper: { icon: "S", code: "c" },
-  blatant_cheater: { icon: "BC", code: "6" },
-  closet_cheater: { icon: "CC", code: "6" },
-  confirmed_cheater: { icon: "CCC", code: "5" },
-  replays_needed: { icon: "RN", code: "7" },
-  caution: { icon: "C", code: "7" },
+const LABELS: Record<
+  string,
+  { name: string; icon: string; code: keyof typeof COLORS }
+> = {
+  sniper: { name: "Sniper", icon: "S", code: "c" },
+  blatant_cheater: { name: "Blatant Cheater", icon: "BC", code: "6" },
+  closet_cheater: { name: "Closet Cheater", icon: "CC", code: "6" },
+  confirmed_cheater: { name: "Confirmed Cheater", icon: "CCC", code: "5" },
+  replays_needed: { name: "Replays Needed", icon: "RN", code: "7" },
+  caution: { name: "Caution", icon: "C", code: "7" },
 };
 const SUSPECT = " [SUSPECT]";
 const TIP_TITLE = "Urchin Blacklist Tags";
@@ -41,27 +45,21 @@ const AGES: [Intl.RelativeTimeFormatUnit, number][] = [
   ["hour", 3600000],
   ["minute", 60000],
 ];
-const ago = new Intl.RelativeTimeFormat("en");
+const timing = new Intl.RelativeTimeFormat("en");
 
-export const activeTags = async (uuids: string[]) => {
-  const tags: Record<string, Tag[]> = {};
-  if (!uuids.length) return tags;
+export const activeTags = async (link?: SourceLink) => {
+  if (!link) return {};
+  const access = link.key ? `?key=${encodeURIComponent(link.key)}` : "";
   try {
-    for (let from = 0; from < uuids.length; from += MAX_UUIDS_PER_REQUEST) {
-      const response = await fetch("/me/replays/tags", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          uuids: uuids.slice(from, from + MAX_UUIDS_PER_REQUEST),
-        }),
-      });
-      if (!response.ok) throw new Error(`Tags: ${response.status}`);
-      Object.assign(tags, await response.json());
-    }
+    const response = await fetch(
+      `/me/replays/${encodeURIComponent(link.id)}/tags${access}`,
+    );
+    if (!response.ok) throw new Error(`Tags: ${response.status}`);
+    return (await response.json()) as Record<string, Tag[]>;
   } catch (error) {
     console.warn(error);
+    return {};
   }
-  return tags;
 };
 
 export const labelled = (tags: Tag[] = []) =>
@@ -74,7 +72,10 @@ export const nameSuffix = ({ tags, suspect }: Marked) =>
     .join("") + (suspect ? ` §c${SUSPECT.trim()}` : "");
 
 export const markNames = ({ tags, suspect }: Marked) =>
-  [...tags.map(({ name }) => name), ...(suspect ? ["suspect"] : [])]
+  [
+    ...tags.map(({ tag_type }) => LABELS[tag_type].name),
+    ...(suspect ? ["suspect"] : []),
+  ]
     .map((mark) => `, ${mark}`)
     .join("");
 
@@ -128,15 +129,30 @@ const badge = ({ tag_type }: Tag) => {
 };
 
 const details = (tag: Tag) => [
-  line(...badge(tag), colored(` ${tag.name}`, COLORS.f)),
+  line(...badge(tag), colored(` ${LABELS[tag.tag_type].name}`, COLORS.f)),
   line(colored("> ", COLORS[8]), colored(tag.reason || "No reason", COLORS[7])),
-  line(colored(`- Added ${added(tag.added_on)}`, COLORS[8])),
+  line(
+    colored("- Added ", COLORS[8]),
+    ...author(tag),
+    colored(relative(tag.added_on) ?? "just now", COLORS[8]),
+  ),
+  ...(tag.expires_at ? [line(colored(expiry(tag.expires_at), COLORS[8]))] : []),
 ];
 
-const added = (at: number) => {
-  const age = Date.now() - at;
-  const [unit, ms] = AGES.find(([, ms]) => age >= ms) ?? [];
-  return unit && ms ? ago.format(-Math.floor(age / ms), unit) : "just now";
+const author = ({ added_by_username }: Tag) =>
+  added_by_username
+    ? [colored("by ", COLORS[8]), colored(`@${added_by_username} `, COLORS[7])]
+    : [];
+
+const expiry = (at: number) =>
+  at <= Date.now()
+    ? "- Expired"
+    : `- Expires ${relative(at) ?? "in under a minute"}`;
+
+const relative = (at: number) => {
+  const away = at - Date.now();
+  const [unit, ms] = AGES.find(([, ms]) => Math.abs(away) >= ms) ?? [];
+  return unit && ms ? timing.format(Math.trunc(away / ms), unit) : undefined;
 };
 
 const tagLabel = (tag: Tag) => h("span", {}, " ", ...badge(tag));

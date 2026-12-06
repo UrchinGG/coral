@@ -57,6 +57,9 @@ const UNRANKED: &str = "none";
 const SHARED_POLL: Duration = Duration::from_secs(1);
 const MAX_GAP_FILLS: u32 = 3;
 const INCOMPLETE: &str = "Parts of the replay could not be recorded.";
+const PLAYER_UUID_VERSION: u128 = 4;
+const UUID_VERSION_SHIFT: u32 = 76;
+const UUID_VERSION_MASK: u128 = 0xf;
 const WAITING_FOR_EXIT: &str = "Waiting for a free exit. Ask the owner to add one.";
 
 pub type Failure = Box<dyn StdError + Send + Sync>;
@@ -88,6 +91,7 @@ pub async fn serve(server: String) -> Outcome<()> {
     let mut ticker = interval(POLL_INTERVAL);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     service.queue().requeue_all_recording().await?;
+    service.store_missing_players().await?;
     let mut ticks = 0u32;
     loop {
         ticker.tick().await;
@@ -168,6 +172,40 @@ impl Service {
             .enqueue_from_reviews(REVIEW_WINDOW_DAYS, WAITING_PER_SUBMITTER)
             .await?;
         queue.requeue_abandoned(ABANDONED_AFTER_HOURS).await?;
+        Ok(())
+    }
+
+    async fn store_missing_players(&self) -> Outcome<()> {
+        for replay_id in self.queue().ready_without_players().await? {
+            self.store_players(replay_id).await;
+        }
+        Ok(())
+    }
+
+    async fn store_players(&self, replay_id: Uuid) {
+        if let Err(error) = self.read_and_store_players(replay_id).await {
+            eprintln!("could not store the players of replay {replay_id}: {error}");
+        }
+    }
+
+    async fn read_and_store_players(&self, replay_id: Uuid) -> Outcome<()> {
+        let path = self
+            .recordings
+            .join(format!("{replay_id}.{RECORDING_EXTENSION}"));
+        let players = tokio::task::spawn_blocking(move || -> Outcome<Vec<String>> {
+            let bytes = std::fs::read(path)?;
+            let replay = replay_model::build(&replay_file::Recording::open(&bytes)?);
+            let is_player = |uuid: &u128| {
+                (uuid >> UUID_VERSION_SHIFT) & UUID_VERSION_MASK == PLAYER_UUID_VERSION
+            };
+            let uuids = replay.players.iter().map(|player| player.uuid);
+            Ok(uuids
+                .filter(is_player)
+                .map(|uuid| format!("{uuid:032x}"))
+                .collect())
+        })
+        .await??;
+        self.queue().set_players(replay_id, &players).await?;
         Ok(())
     }
 
@@ -482,6 +520,7 @@ impl Service {
             queue
                 .mark_ready(replay_id, duration_ms as i32, size_bytes as i64)
                 .await?;
+            self.store_players(replay_id).await;
             return Ok(());
         };
         let top_rank = rank == HypixelRank::MvpPlusPlus.as_str();

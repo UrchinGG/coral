@@ -191,6 +191,7 @@ const run = async (viewer: Viewer) => {
       const match = await readMatch(
         viewer.load(bytes),
         await nickSkins,
+        link,
         requested.suspect,
       );
       for (const player of match.players) {

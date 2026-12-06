@@ -1,6 +1,7 @@
 import type { ReplayInfo, ReplayPlayer } from "../viewer/pkg/replay_viewer.js";
 import { readEvents, type GameEvent } from "./events";
 import { denick, type Nick } from "./nicks";
+import type { SourceLink } from "./link";
 import { activeTags, labelled, type Tag } from "./tags";
 import { teamDyed, type Team } from "./teams";
 
@@ -27,6 +28,7 @@ const isIdentified = ({ nick }: { nick?: Nick }) =>
 export const readMatch = async (
   info: ReplayInfo,
   nickSkins: Set<string>,
+  link?: SourceLink,
   suspect?: string,
 ): Promise<Match> => {
   const named = info.players.map((player) => ({
@@ -34,8 +36,7 @@ export const readMatch = async (
     ...denick(player, nickSkins),
     team: teamDyed(player.teamColor),
   }));
-  const identified = named.filter(isIdentified);
-  const tags = await activeTags(identified.map(({ uuid }) => uuid));
+  const tags = await activeTags(link);
   const players = named.map((player) => ({
     ...player,
     tags: isIdentified(player) ? labelled(tags[player.uuid]) : [],
