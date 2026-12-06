@@ -129,4 +129,17 @@ mod tests {
         let code = error.as_database_error().and_then(|e| e.code());
         assert_eq!(code.as_deref(), Some("57014"));
     }
+
+    #[test]
+    fn migration_versions_are_unique() {
+        let mut seen = std::collections::HashMap::new();
+        for migration in sqlx::migrate!("../../migrations").iter() {
+            if let Some(other) = seen.insert(migration.version, &migration.description) {
+                panic!(
+                    "migration version {} is used by both `{other}` and `{}`",
+                    migration.version, migration.description
+                );
+            }
+        }
+    }
 }
