@@ -16,7 +16,6 @@ use anyhow::Result;
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use image::{DynamicImage, RgbaImage};
 
-use database::to_eastern;
 use render::canvas::{
     Align, Canvas, Image, MCText, NamedColor, RoundedRect, Text, TextRenderer, blend, rgb, rgba,
 };
@@ -532,12 +531,14 @@ fn type_breakdown(
             next_free = lx + width + LEGEND_GAP;
             (lx, y + 36, (right - lx - icon_width) as u32)
         } else {
-            let lx = MARGIN + (i as i32 % 3) * column;
-            (
-                lx,
-                y + 36 + (i as i32 / 3) * 30,
-                (column - icon_width - 8) as u32,
-            )
+            let max_width = (column - icon_width - 8) as u32;
+            let width = icon_width + text_width(&label, LEGEND_SCALE).min(max_width) as i32;
+            let lx = match i % 3 {
+                0 => MARGIN,
+                1 => MARGIN + (CONTENT_WIDTH as i32 - width) / 2,
+                _ => right - width,
+            };
+            (lx, y + 36 + (i as i32 / 3) * 30, max_width)
         };
         if let Some(icon) = icon {
             canvas = canvas.draw(lx, ly - 2, &Image::new(&icon));
@@ -645,11 +646,10 @@ fn busiest(values: &[i64]) -> Option<usize> {
 
 fn since_note(since: Option<DateTime<Utc>>, window_start: DateTime<Utc>) -> Option<String> {
     let since = since.filter(|since| *since > window_start)?;
-    let eastern = to_eastern(since);
     Some(format!(
         "Tracked since {} {}",
-        MONTHS[eastern.month0() as usize],
-        eastern.year()
+        MONTHS[since.month0() as usize],
+        since.year()
     ))
 }
 
@@ -665,13 +665,13 @@ fn percent(part: i64, whole: i64) -> String {
 }
 
 fn window_year(s: &WrappedStats) -> i32 {
-    to_eastern(s.window.start).year()
+    s.window.start.year()
 }
 
 fn day_label(year: i32, day: usize) -> String {
     NaiveDate::from_ymd_opt(year, 1, 1)
         .and_then(|d| d.checked_add_days(chrono::Days::new(day as u64)))
-        .map(|d| d.format("%b %-d").to_string())
+        .map(|d| d.format("%-d %b").to_string())
         .unwrap_or_default()
 }
 

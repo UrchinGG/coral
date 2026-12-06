@@ -19,8 +19,8 @@ pub const ID_PREFIX: &str = "wr:";
 pub const YEAR: i32 = 2026;
 
 const STAFF_ONLY: bool = true;
-const OPENS_AT: &str = "2026-12-01T05:00:00Z";
-const CLOSES_AT: &str = "2027-01-08T05:00:00Z";
+const OPENS_AT: &str = "2026-12-01T00:00:00Z";
+const CLOSES_AT: &str = "2027-01-08T00:00:00Z";
 
 pub const NOT_MEMBER: &str =
     "Wrapped is only available to members of the Urchin Discord: discord.gg/urchin";
@@ -446,10 +446,10 @@ mod tests {
             gate(open, AccessRank::Helper, false),
             Err("Wrapped is only available to members of the Urchin Discord: discord.gg/urchin")
         );
-        assert!(gate(at("2027-01-08T05:00:00Z"), AccessRank::Owner, true).is_err());
-        assert!(gate(at("2027-01-08T04:59:59Z"), AccessRank::Owner, true).is_ok());
-        assert!(gate(at("2026-11-30T12:00:00Z"), AccessRank::Owner, true).is_err());
-        assert!(gate(at("2026-12-01T05:00:00Z"), AccessRank::Owner, true).is_ok());
+        assert!(gate(at("2027-01-08T00:00:00Z"), AccessRank::Owner, true).is_err());
+        assert!(gate(at("2027-01-07T23:59:59Z"), AccessRank::Owner, true).is_ok());
+        assert!(gate(at("2026-11-30T23:59:59Z"), AccessRank::Owner, true).is_err());
+        assert!(gate(at("2026-12-01T00:00:00Z"), AccessRank::Owner, true).is_ok());
     }
 
     #[test]

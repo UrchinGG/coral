@@ -2,8 +2,6 @@ use image::RgbaImage;
 use render::canvas::NamedColor;
 use render::cards::format_ratio;
 
-use database::to_eastern;
-
 use super::super::bedwars::{BedwarsTotals, BedwarsYear};
 use super::super::stats::Slide;
 use super::super::stats::WrappedStats;
@@ -103,13 +101,10 @@ pub fn render(s: &WrappedStats, account: usize, m: Motion) -> RgbaImage {
     );
     let mut notes = Vec::new();
     if year.short_window {
-        notes.push(format!("Since {}", to_eastern(year.since).format("%b %-d")));
+        notes.push(format!("Since {}", year.since.format("%-d %b")));
     }
     if year.stale {
-        notes.push(format!(
-            "through {}",
-            to_eastern(year.until).format("%b %-d")
-        ));
+        notes.push(format!("through {}", year.until.format("%-d %b")));
     }
     match notes.is_empty() {
         true => canvas.build(),

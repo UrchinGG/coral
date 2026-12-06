@@ -4,9 +4,7 @@ use render::canvas::{Align, NamedColor, RoundedRect, Text};
 use crate::commands::stats::bedwars::cards::prestiges::render_prestige;
 
 use super::super::stats::{Slide, WrappedStats, tag_display_name};
-use super::{
-    CONTENT_WIDTH, MARGIN, Motion, face, frame, line, note, number, tag_color, tile_color,
-};
+use super::{CONTENT_WIDTH, MARGIN, Motion, face, frame, line, number, tag_color, tile_color};
 
 const CATCH_ROW: i32 = 62;
 const VIEWED_ROW: i32 = 46;
@@ -112,12 +110,6 @@ pub fn render(s: &WrappedStats, m: Motion) -> RgbaImage {
             }
             shown += 1;
             y += VIEWED_ROW;
-        }
-        if !s.views_exact {
-            canvas = note(
-                canvas,
-                "Checks are estimated from how often their stats were refreshed.",
-            );
         }
     }
     canvas.build()

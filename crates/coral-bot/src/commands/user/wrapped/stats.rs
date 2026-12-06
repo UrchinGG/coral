@@ -1,11 +1,10 @@
 use std::collections::HashMap;
 
-use chrono::{DateTime, Datelike, Duration, Timelike, Utc, Weekday};
+use chrono::{DateTime, Datelike, Duration, Utc, Weekday};
 use image::DynamicImage;
 
 use database::{
     CommunityYear, Coverage, LookupYear, ReviewYear, StandingReached, TagYear, YearWindow,
-    to_eastern,
 };
 
 use render::cards::format_number;
@@ -14,6 +13,7 @@ use super::YEAR;
 
 const TIME_MIN_ACTIONS: usize = 20;
 const TIME_SHARE: f64 = 0.5;
+const STREAK_MIN_DAYS: usize = 10;
 const SPECIALIST_MIN_TAGS: i64 = 10;
 const SPECIALIST_SHARE: f64 = 0.6;
 const MEANINGFUL_TAGS: i64 = 10;
@@ -22,7 +22,6 @@ const MEANINGFUL_EVIDENCE: i64 = 5;
 const MEANINGFUL_LOOKUPS: i64 = 500;
 const INVESTIGATOR_EVIDENCE: i64 = 10;
 const SCOUT_LOOKUPS: i64 = 500;
-const NIGHT_END_HOUR: u32 = 6;
 const TAG_MILESTONES: [i64; 3] = [100, 500, 1000];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -71,8 +70,8 @@ impl Slide {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Persona {
-    NightShift,
     WeekendWarrior,
+    StreakSuperstar,
     Specialist(String),
     AllRounder,
     Reviewer,
@@ -85,15 +84,15 @@ pub enum Persona {
 impl Persona {
     pub fn title(&self) -> String {
         match self {
-            Self::NightShift => "Night Shift".into(),
             Self::WeekendWarrior => "Weekend Warrior".into(),
-            Self::Specialist(tag) => format!("The {tag} Specialist"),
+            Self::StreakSuperstar => "Streak Superstar".into(),
+            Self::Specialist(tag) => format!("{tag} Specialist"),
             Self::AllRounder => "The All-Rounder".into(),
-            Self::Reviewer => "The Reviewer".into(),
-            Self::Investigator => "The Investigator".into(),
-            Self::Tagger => "The Tagger".into(),
-            Self::Scout => "The Scout".into(),
-            Self::Observer => "The Observer".into(),
+            Self::Reviewer => "Roaming Reviewer".into(),
+            Self::Investigator => "Intrepid Investigator".into(),
+            Self::Tagger => "Tenacious Tagger".into(),
+            Self::Scout => "Seasoned Scout".into(),
+            Self::Observer => "Ominous Observer".into(),
         }
     }
 }
@@ -208,23 +207,22 @@ pub fn slides(s: &WrappedStats) -> Vec<Slide> {
         .collect()
 }
 
-fn share(times: &[DateTime<Utc>], test: impl Fn(chrono::NaiveDateTime) -> bool) -> f64 {
-    let hits = times.iter().filter(|at| test(to_eastern(**at))).count();
+fn share(times: &[DateTime<Utc>], test: impl Fn(DateTime<Utc>) -> bool) -> f64 {
+    let hits = times.iter().filter(|at| test(**at)).count();
     hits as f64 / times.len().max(1) as f64
 }
 
 pub fn persona(s: &WrappedStats) -> Persona {
     let times = &s.action_times;
-    if times.len() >= TIME_MIN_ACTIONS {
-        if share(times, |at| at.hour() < NIGHT_END_HOUR) > TIME_SHARE {
-            return Persona::NightShift;
-        }
-        if share(times, |at| {
+    if times.len() >= TIME_MIN_ACTIONS
+        && share(times, |at| {
             matches!(at.weekday(), Weekday::Sat | Weekday::Sun)
         }) > TIME_SHARE
-        {
-            return Persona::WeekendWarrior;
-        }
+    {
+        return Persona::WeekendWarrior;
+    }
+    if longest_streak(&s.tags.by_day) >= STREAK_MIN_DAYS {
+        return Persona::StreakSuperstar;
     }
     let placed = s.tags.placed;
     if placed >= SPECIALIST_MIN_TAGS
@@ -266,10 +264,6 @@ fn rounded_percent(part: f64) -> i64 {
 pub fn persona_reason(s: &WrappedStats) -> String {
     let times = &s.action_times;
     match persona(s) {
-        Persona::NightShift => format!(
-            "{}% of your actions came between midnight and 6am",
-            rounded_percent(share(times, |at| at.hour() < NIGHT_END_HOUR))
-        ),
         Persona::WeekendWarrior => format!(
             "{}% of your actions came on weekends",
             rounded_percent(share(times, |at| matches!(
@@ -277,10 +271,14 @@ pub fn persona_reason(s: &WrappedStats) -> String {
                 Weekday::Sat | Weekday::Sun
             )))
         ),
+        Persona::StreakSuperstar => format!(
+            "You added tags for {} days in a row",
+            longest_streak(&s.tags.by_day)
+        ),
         Persona::Specialist(name) => {
             let top = s.tags.by_type.iter().map(|(_, c)| *c).max().unwrap_or(0);
             format!(
-                "{}% of your tags were {name}",
+                "{}% of your tags were {name} tags",
                 rounded_percent(top as f64 / s.tags.placed.max(1) as f64)
             )
         }
@@ -303,16 +301,19 @@ pub fn persona_reason(s: &WrappedStats) -> String {
             }
         }
         Persona::Reviewer => format!(
-            "{} reviews voted on, more than tags placed",
+            "You voted on {} reviews",
             format_number(s.reviews.votes_cast.max(0) as u64)
         ),
         Persona::Investigator => format!(
-            "{} pieces of evidence added",
+            "You added {} exhibits of evidence",
             format_number(s.reviews.evidence_added.max(0) as u64)
         ),
-        Persona::Tagger => format!("{} tags placed", format_number(s.tags.placed.max(0) as u64)),
+        Persona::Tagger => format!(
+            "You added {} tags",
+            format_number(s.tags.placed.max(0) as u64)
+        ),
         Persona::Scout => format!(
-            "{} lookups made",
+            "You made {} lookups",
             format_number(s.lookups.total.max(0) as u64)
         ),
         Persona::Observer => "A quieter year on Urchin".into(),
@@ -375,7 +376,7 @@ pub fn days_elapsed(window: YearWindow, now: DateTime<Utc>) -> i64 {
 }
 
 fn short_date(at: DateTime<Utc>) -> String {
-    to_eastern(at).format("%b %-d").to_string()
+    at.format("%-d %b").to_string()
 }
 
 pub fn milestones(s: &WrappedStats) -> Vec<String> {
@@ -646,16 +647,18 @@ mod tests {
 
     #[test]
     fn persona_reason_explains_the_title() {
-        let night = WrappedStats {
-            action_times: (0..30)
-                .map(|i| at("2026-03-10T07:00:00Z") + Duration::days(i))
-                .collect(),
+        let streak = WrappedStats {
+            tags: TagYear {
+                by_day: vec![1; 10],
+                ..TagYear::default()
+            },
             ..WrappedStats::default()
         };
-        assert_eq!(persona(&night), Persona::NightShift);
+        assert_eq!(persona(&streak), Persona::StreakSuperstar);
+        assert_eq!(persona(&streak).title(), "Streak Superstar");
         assert_eq!(
-            persona_reason(&night),
-            "100% of your actions came between midnight and 6am"
+            persona_reason(&streak),
+            "You added tags for 10 days in a row"
         );
 
         let specialist = WrappedStats {
@@ -666,7 +669,10 @@ mod tests {
             },
             ..WrappedStats::default()
         };
-        assert_eq!(persona_reason(&specialist), "75% of your tags were Sniper");
+        assert_eq!(
+            persona_reason(&specialist),
+            "75% of your tags were Sniper tags"
+        );
 
         assert_eq!(
             persona_reason(&WrappedStats::default()),
@@ -731,18 +737,23 @@ mod tests {
 
     #[test]
     fn persona_priority() {
+        let mut weekend_and_streak = with_times("2026-03-07T20:00:00Z", 25, 7);
+        weekend_and_streak.tags.by_day = vec![1; 12];
+        assert_eq!(persona(&weekend_and_streak), Persona::WeekendWarrior);
         assert_eq!(
-            persona(&with_times("2026-03-07T07:00:00Z", 25, 7)),
-            Persona::NightShift
-        );
-        assert_eq!(
-            persona(&with_times("2026-03-07T20:00:00Z", 25, 7)),
-            Persona::WeekendWarrior
-        );
-        assert_eq!(
-            persona(&with_times("2026-03-07T07:00:00Z", 19, 7)),
+            persona(&with_times("2026-03-07T20:00:00Z", 19, 7)),
             Persona::Observer
         );
+
+        let mut streak = WrappedStats::default();
+        streak.tags.placed = 20;
+        streak.tags.by_type = vec![("sniper".to_string(), 20)];
+        streak.tags.by_day = vec![1; 10];
+        assert_eq!(persona(&streak), Persona::StreakSuperstar);
+
+        let mut short_streak = WrappedStats::default();
+        short_streak.tags.by_day = vec![1; 9];
+        assert_eq!(persona(&short_streak), Persona::Observer);
 
         let mut specialist = WrappedStats::default();
         specialist.tags.placed = 20;
@@ -754,7 +765,7 @@ mod tests {
             persona(&specialist),
             Persona::Specialist("Sniper".to_string())
         );
-        assert_eq!(persona(&specialist).title(), "The Sniper Specialist");
+        assert_eq!(persona(&specialist).title(), "Sniper Specialist");
 
         let mut all_rounder = WrappedStats::default();
         all_rounder.tags.placed = 10;
@@ -766,10 +777,17 @@ mod tests {
         reviewer.tags.placed = 3;
         reviewer.reviews.votes_cast = 15;
         assert_eq!(persona(&reviewer), Persona::Reviewer);
+        assert_eq!(persona(&reviewer).title(), "Roaming Reviewer");
+        assert_eq!(persona_reason(&reviewer), "You voted on 15 reviews");
 
         let mut investigator = WrappedStats::default();
         investigator.reviews.evidence_added = 12;
         assert_eq!(persona(&investigator), Persona::Investigator);
+        assert_eq!(persona(&investigator).title(), "Intrepid Investigator");
+        assert_eq!(
+            persona_reason(&investigator),
+            "You added 12 exhibits of evidence"
+        );
 
         let mut tagger = WrappedStats::default();
         tagger.tags.placed = 12;
@@ -778,10 +796,16 @@ mod tests {
             ("blatant_cheater".to_string(), 6),
         ];
         assert_eq!(persona(&tagger), Persona::Tagger);
+        assert_eq!(persona(&tagger).title(), "Tenacious Tagger");
+        assert_eq!(persona_reason(&tagger), "You added 12 tags");
 
         let mut scout = WrappedStats::default();
         scout.lookups.total = 2000;
         assert_eq!(persona(&scout), Persona::Scout);
+        assert_eq!(persona(&scout).title(), "Seasoned Scout");
+        assert_eq!(persona_reason(&scout), "You made 2,000 lookups");
+
+        assert_eq!(Persona::Observer.title(), "Ominous Observer");
     }
 
     #[test]
@@ -795,11 +819,11 @@ mod tests {
         assert_eq!(
             milestones(&s),
             vec![
-                "Reached Reviewer on Mar 4".to_string(),
+                "Reached Reviewer on 4 Mar".to_string(),
                 "100th tag placed".to_string(),
                 "500th tag placed".to_string(),
                 "Member for 2 years".to_string(),
-                "First tag of 2026: Jan 9".to_string(),
+                "First tag of 2026: 9 Jan".to_string(),
             ]
         );
     }
