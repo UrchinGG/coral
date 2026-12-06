@@ -58,7 +58,7 @@ pub fn render(s: &WrappedStats, m: Motion) -> RgbaImage {
     let canvas = centered(
         canvas,
         660,
-        line("Lookups by hour", NamedColor::DarkGray),
+        line("Lookups by hour (UTC)", NamedColor::DarkGray),
         1.25,
     );
     match since_note(s.coverage.lookups_since, s.window.start) {
