@@ -3,10 +3,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use replay_model::ActionBar;
 use replay_protocol::{Clientbound, PlayerListAction, Reader, decode};
 
+use crate::correction::{self, Correction};
 use crate::recorder::TimedPacket;
 use crate::wire::Writer;
 
-const SETTLE_MS: i64 = 1_000;
 const SEAM_BEFORE_END_MS: i64 = 500;
 const SEARCH_MS: i64 = 1_500;
 const SEARCH_STEP_MS: usize = 10;
@@ -14,10 +14,13 @@ const MIN_SAMPLES: usize = 20;
 const CLOCK_STEP_MS: u32 = 2_000;
 const ACTION_BAR: i8 = 2;
 const FIXED_POINT: f64 = 32.0;
+const PACKET_ID_BYTES: usize = 1;
+const UUID_BYTES: usize = 16;
+const KIND_BYTES: usize = 1;
+const POSITION_BYTES: usize = 12;
 
 mod id {
     pub const DESTROY_ENTITIES: i32 = 0x13;
-    pub const ENTITY_TELEPORT: i32 = 0x18;
     pub const PLAYER_LIST_ITEM: i32 = 0x38;
     pub const SPAWN_PAINTING: i32 = 0x10;
     pub const SPAWN_EXPERIENCE_ORB: i32 = 0x11;
@@ -61,8 +64,7 @@ enum Meaning {
     Spawn {
         entity: i32,
         player: Option<u128>,
-        pos: Option<[f64; 3]>,
-        facing: Option<[i8; 2]>,
+        placed: Option<Placed>,
     },
     Destroy(Vec<i32>),
     Move {
@@ -92,6 +94,15 @@ enum Meaning {
     Other,
 }
 
+#[derive(Clone, Copy)]
+struct Placed {
+    pos: [f64; 3],
+    facing: [i8; 2],
+    pos_at: usize,
+    yaw_at: usize,
+    pitch_at: usize,
+}
+
 enum TabChange {
     Add(String),
     Remove,
@@ -108,15 +119,14 @@ struct Described {
     entries: Vec<Entry>,
     clock: Vec<(i64, u32)>,
     landed_ms: i64,
+    corrected_ms: i64,
     end_ms: i64,
 }
 
 #[derive(Default)]
 struct Entity {
     spawn: Vec<u8>,
-    pos: Option<[f64; 3]>,
-    facing: Option<[i8; 2]>,
-    moved: bool,
+    placed: Option<Placed>,
     head_look: Option<Vec<u8>>,
     velocity: Option<Vec<u8>>,
     state: Vec<Vec<u8>>,
@@ -143,7 +153,7 @@ fn join(current: &Described, next: &Described) -> Result<(Vec<TimedPacket>, Seam
     if seam_next < next.landed_ms {
         return Err(MergeError::ShortOverlap);
     }
-    let overlap = next.landed_ms + SETTLE_MS..=current.end_ms - rough;
+    let overlap = next.corrected_ms..=current.end_ms - rough;
     let (offset, position_error, samples) = refine_offset(current, next, rough, overlap);
     let seam_current = seam_next + offset;
 
@@ -215,8 +225,17 @@ impl Described {
             .windows(2)
             .rposition(|pair| !steady(pair))
             .map_or(0, |index| index + 1);
+        let landed_ms = clock.get(landed).map_or(0, |(time_ms, _)| *time_ms);
+        let mut correction = Correction::default();
+        let burst = entries
+            .iter()
+            .filter(|entry| entry.time_ms >= landed_ms)
+            .filter(|entry| matches!(entry.meaning, Meaning::Teleport { .. }))
+            .find(|entry| correction.teleport((entry.time_ms - landed_ms) as u64));
+        let unanswered = landed_ms + correction::TIMEOUT_MS as i64;
         Described {
-            landed_ms: clock.get(landed).map_or(0, |(time_ms, _)| *time_ms),
+            landed_ms,
+            corrected_ms: burst.map_or(unanswered, |entry| entry.time_ms.min(unanswered)),
             end_ms: entries.last().map_or(0, |entry| entry.time_ms),
             clock,
             entries,
@@ -244,8 +263,7 @@ fn meaning(data: &[u8]) -> Meaning {
             return leading_entity().map_or(Meaning::Other, |entity| Meaning::Spawn {
                 entity,
                 player: None,
-                pos: None,
-                facing: None,
+                placed: None,
             });
         }
         id::ENTITY_EFFECT | id::REMOVE_ENTITY_EFFECT | id::ENTITY_PROPERTIES => {
@@ -279,17 +297,9 @@ fn meaning(data: &[u8]) -> Meaning {
         }) => Meaning::Spawn {
             entity,
             player: Some(uuid),
-            pos: Some(pos),
-            facing: Some([yaw, pitch]),
+            placed: Some(Placed::after(entity, UUID_BYTES, pos, [yaw, pitch], false)),
         },
         Some(Clientbound::SpawnMob {
-            entity,
-            pos,
-            yaw,
-            pitch,
-            ..
-        })
-        | Some(Clientbound::SpawnObject {
             entity,
             pos,
             yaw,
@@ -298,8 +308,18 @@ fn meaning(data: &[u8]) -> Meaning {
         }) => Meaning::Spawn {
             entity,
             player: None,
-            pos: Some(pos),
-            facing: Some([yaw, pitch]),
+            placed: Some(Placed::after(entity, KIND_BYTES, pos, [yaw, pitch], false)),
+        },
+        Some(Clientbound::SpawnObject {
+            entity,
+            pos,
+            yaw,
+            pitch,
+            ..
+        }) => Meaning::Spawn {
+            entity,
+            player: None,
+            placed: Some(Placed::after(entity, KIND_BYTES, pos, [yaw, pitch], true)),
         },
         Some(Clientbound::DestroyEntities(entities)) => Meaning::Destroy(entities),
         Some(Clientbound::EntityRelativeMove { entity, delta, .. }) => Meaning::Move {
@@ -344,6 +364,45 @@ fn meaning(data: &[u8]) -> Meaning {
         ) => Meaning::EntityState { entity },
         Some(Clientbound::BlockChange { .. } | Clientbound::MultiBlockChange(_)) => Meaning::Block,
         _ => Meaning::Other,
+    }
+}
+
+impl Placed {
+    fn after(
+        entity: i32,
+        skipped: usize,
+        pos: [f64; 3],
+        facing: [i8; 2],
+        pitch_first: bool,
+    ) -> Placed {
+        let entity_bytes = Writer::default().varint(entity).finish().len();
+        let pos_at = PACKET_ID_BYTES + entity_bytes + skipped;
+        let facing_at = pos_at + POSITION_BYTES;
+        Placed {
+            pos,
+            facing,
+            pos_at,
+            yaw_at: facing_at + usize::from(pitch_first),
+            pitch_at: facing_at + usize::from(!pitch_first),
+        }
+    }
+
+    fn written_into(&self, mut spawn: Vec<u8>) -> Vec<u8> {
+        let fixed = self
+            .pos
+            .map(|value| ((value * FIXED_POINT).round() as i32).to_be_bytes());
+        if let Some(bytes) = spawn.get_mut(self.pos_at..self.pos_at + POSITION_BYTES) {
+            bytes.copy_from_slice(fixed.as_flattened());
+        }
+        for (at, angle) in [
+            (self.yaw_at, self.facing[0]),
+            (self.pitch_at, self.facing[1]),
+        ] {
+            if let Some(byte) = spawn.get_mut(at) {
+                *byte = angle as u8;
+            }
+        }
+        spawn
     }
 }
 
@@ -396,12 +455,20 @@ fn refine_offset(
             .sum();
         total / samples.len() as f64
     };
-    let (offset, error) = (rough - SEARCH_MS..=rough + SEARCH_MS)
+    let nearest_rough = |offset: &i64| (offset - rough).abs();
+    let best = (rough - SEARCH_MS..=rough + SEARCH_MS)
         .step_by(SEARCH_STEP_MS)
         .map(|offset| (offset, mean_distance(offset)))
-        .min_by(|left, right| left.1.total_cmp(&right.1))
-        .unwrap_or((rough, f64::NAN));
-    (offset, Some(error), samples.len())
+        .min_by(|left, right| {
+            let by_error = left.1.total_cmp(&right.1);
+            by_error.then(nearest_rough(&left.0).cmp(&nearest_rough(&right.0)))
+        });
+    match best {
+        Some((offset, error)) if nearest_rough(&offset) < SEARCH_MS => {
+            (offset, Some(error), samples.len())
+        }
+        _ => (rough, None, samples.len()),
+    }
 }
 
 fn player_tracks(entries: &[Entry]) -> HashMap<String, Track> {
@@ -431,13 +498,12 @@ fn player_tracks(entries: &[Entry]) -> HashMap<String, Track> {
             Meaning::Spawn {
                 entity,
                 player: Some(uuid),
-                pos: Some(pos),
-                ..
+                placed: Some(placed),
             } => {
                 let Some(name) = names.get(uuid) else {
                     continue;
                 };
-                players.insert(*entity, (name.clone(), *pos));
+                players.insert(*entity, (name.clone(), placed.pos));
                 *entity
             }
             Meaning::Teleport { entity, pos, .. } => {
@@ -482,17 +548,11 @@ fn collapse_state<'a>(entries: impl Iterator<Item = &'a Entry>) -> Vec<Vec<u8>> 
             Meaning::Destroy(destroyed) => destroyed.iter().for_each(|entity| {
                 entities.remove(entity);
             }),
-            Meaning::Spawn {
-                entity,
-                pos,
-                facing,
-                ..
-            } => {
+            Meaning::Spawn { entity, placed, .. } => {
                 order.push(*entity);
                 let spawned = Entity {
                     spawn: data(),
-                    pos: *pos,
-                    facing: *facing,
+                    placed: *placed,
                     ..Entity::default()
                 };
                 entities.insert(*entity, spawned);
@@ -502,10 +562,9 @@ fn collapse_state<'a>(entries: impl Iterator<Item = &'a Entry>) -> Vec<Vec<u8>> 
                 delta,
                 facing,
             } => {
-                if let Some(entity) = entities.get_mut(entity) {
-                    entity.pos = entity.pos.map(|pos| add(pos, *delta));
-                    entity.facing = facing.or(entity.facing);
-                    entity.moved = true;
+                if let Some(placed) = placed_mut(&mut entities, entity) {
+                    placed.pos = add(placed.pos, *delta);
+                    placed.facing = facing.unwrap_or(placed.facing);
                 }
             }
             Meaning::Teleport {
@@ -513,16 +572,13 @@ fn collapse_state<'a>(entries: impl Iterator<Item = &'a Entry>) -> Vec<Vec<u8>> 
                 pos,
                 facing,
             } => {
-                if let Some(entity) = entities.get_mut(entity) {
-                    entity.pos = entity.pos.map(|_| *pos);
-                    entity.facing = Some(*facing);
-                    entity.moved = true;
+                if let Some(placed) = placed_mut(&mut entities, entity) {
+                    (placed.pos, placed.facing) = (*pos, *facing);
                 }
             }
             Meaning::Look { entity, facing } => {
-                if let Some(entity) = entities.get_mut(entity) {
-                    entity.facing = Some(*facing);
-                    entity.moved = true;
+                if let Some(placed) = placed_mut(&mut entities, entity) {
+                    placed.facing = *facing;
                 }
             }
             Meaning::HeadLook { entity } => {
@@ -548,9 +604,10 @@ fn collapse_state<'a>(entries: impl Iterator<Item = &'a Entry>) -> Vec<Vec<u8>> 
         let Some(entity) = entities.remove(&id) else {
             continue;
         };
-        let moved_to = entity.pos.filter(|_| entity.moved);
-        packets.push(entity.spawn);
-        packets.extend(moved_to.map(|pos| teleport(id, pos, entity.facing.unwrap_or_default())));
+        packets.push(match entity.placed {
+            Some(placed) => placed.written_into(entity.spawn),
+            None => entity.spawn,
+        });
         packets.extend(entity.head_look);
         packets.extend(entity.velocity);
         packets.extend(entity.state);
@@ -612,17 +669,8 @@ fn remove_players(players: &[u128]) -> Vec<u8> {
         .finish()
 }
 
-fn teleport(entity: i32, pos: [f64; 3], [yaw, pitch]: [i8; 2]) -> Vec<u8> {
-    let fixed = |value: f64| ((value * FIXED_POINT).round() as i32).to_be_bytes();
-    Writer::packet(id::ENTITY_TELEPORT)
-        .varint(entity)
-        .bytes(&fixed(pos[0]))
-        .bytes(&fixed(pos[1]))
-        .bytes(&fixed(pos[2]))
-        .i8(yaw)
-        .i8(pitch)
-        .bool(false)
-        .finish()
+fn placed_mut<'a>(entities: &'a mut HashMap<i32, Entity>, entity: &i32) -> Option<&'a mut Placed> {
+    entities.get_mut(entity)?.placed.as_mut()
 }
 
 fn timed(time_ms: i64, data: &[u8]) -> TimedPacket {
@@ -734,25 +782,20 @@ mod tests {
             .collect();
         assert_eq!(at_seam[0].data, destroy_entities(&[FIRST_ENTITY]));
         assert_eq!(at_seam[1].data, remove_players(&[PLAYER]));
-        let respawned = at_seam.iter().any(|packet| {
-            matches!(
-                meaning(&packet.data),
+        let respawned_at = at_seam
+            .iter()
+            .find_map(|packet| match meaning(&packet.data) {
                 Meaning::Spawn {
                     entity: SECOND_ENTITY,
+                    placed,
                     ..
-                }
-            )
-        });
-        let moved_there = at_seam.iter().any(|packet| {
-            matches!(
-                meaning(&packet.data),
-                Meaning::Teleport {
-                    entity: SECOND_ENTITY,
-                    ..
-                }
-            )
-        });
-        assert!(respawned && moved_there);
+                } => placed,
+                _ => None,
+            })
+            .unwrap();
+        let seam_clock_ms = seam.at_ms - FIRST_LEAD_MS;
+        let walked = f64::from(seam_clock_ms / STEP_MS) * f64::from(STEP_FIXED) / FIXED_POINT;
+        assert_eq!(respawned_at.pos, [walked, 0.0, 0.0]);
         let steps_after = |entity: i32| {
             let after = merged
                 .packets

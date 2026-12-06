@@ -448,6 +448,12 @@ impl Service {
         };
         let duration_ms = pieces.duration_ms;
         let merged = tokio::task::spawn_blocking(move || merge(pieces.in_order)).await??;
+        for seam in &merged.seams {
+            eprintln!(
+                "replay {replay_id}: joined at {} ms, offset {} ms, {} samples, mean distance {:?}",
+                seam.at_ms, seam.offset_ms, seam.samples, seam.position_error
+            );
+        }
         Ok(Some(Recording {
             packets: merged.packets,
             coverage: Some(Coverage {

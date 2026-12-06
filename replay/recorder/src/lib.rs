@@ -2,6 +2,7 @@ mod auth;
 mod bot;
 mod client;
 mod connection;
+mod correction;
 mod error;
 mod failure;
 mod flow;

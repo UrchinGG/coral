@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use replay_model::ActionBar;
 use replay_protocol::{Clientbound, Reader, decode, plain_text};
 
+use crate::correction::{self, Correction};
 use crate::failure::{Failure, FailureCode};
 
 const LOBBY_SETTLE: Duration = Duration::from_millis(1500);
@@ -23,10 +24,7 @@ const RECORDING_PACE: f64 = 1.5;
 const MAX_START_CLICKS: u8 = 3;
 const MAX_RESUMES: u8 = 5;
 const MAX_JUMPS: u8 = 2;
-const CORRECTION_QUIET: Duration = Duration::from_secs(1);
-const CORRECTION_WINDOW: Duration = Duration::from_millis(500);
-const CORRECTION_TELEPORTS: u32 = 30;
-const CORRECTION_TIMEOUT: Duration = Duration::from_secs(8);
+const CORRECTION_TIMEOUT: Duration = Duration::from_millis(correction::TIMEOUT_MS);
 const JUMP_EARLY_MS: u32 = 1000;
 const JUMP_LATE_MS: u32 = 3000;
 const END_MARGIN_MS: u32 = 2000;
@@ -82,7 +80,7 @@ struct Playback {
     duration_ms: u32,
     began_at: Instant,
     corrected_clock_ms: Option<u32>,
-    teleports: (Instant, u32),
+    correction: Correction,
 }
 
 struct Jump {
@@ -334,7 +332,7 @@ impl Flow {
             duration_ms: bar.duration,
             began_at: now,
             corrected_clock_ms: (!jumped).then_some(bar.current),
-            teleports: (now, 0),
+            correction: Correction::default(),
         });
         self.timers.correction_deadline = jumped.then_some(now + CORRECTION_TIMEOUT);
         self.clock_seen_at = now;
@@ -348,15 +346,8 @@ impl Flow {
         let Some(playback) = &mut self.playback else {
             return;
         };
-        if playback.corrected_clock_ms.is_some() || now < playback.began_at + CORRECTION_QUIET {
-            return;
-        }
-        let (window_began, teleports) = &mut playback.teleports;
-        if now > *window_began + CORRECTION_WINDOW {
-            (*window_began, *teleports) = (now, 0);
-        }
-        *teleports += 1;
-        if *teleports >= CORRECTION_TELEPORTS {
+        let since_landing = now.duration_since(playback.began_at).as_millis() as u64;
+        if playback.corrected_clock_ms.is_none() && playback.correction.teleport(since_landing) {
             self.corrected();
         }
     }
@@ -618,13 +609,13 @@ mod tests {
             script.flow.coverage().map(|c| c.start_clock_ms),
             Some(180_000)
         );
-        script.teleports(CORRECTION_TELEPORTS);
+        script.teleports(correction::TELEPORTS);
         assert_eq!(script.corrected(), None);
         script.wait(Duration::from_secs(3));
         assert_eq!(script.bar("Playing 03:03 / 07:43 1.0x"), []);
-        script.teleports(CORRECTION_TELEPORTS - 1);
-        script.wait(CORRECTION_WINDOW * 2);
-        script.teleports(CORRECTION_TELEPORTS - 1);
+        script.teleports(correction::TELEPORTS - 1);
+        script.wait(Duration::from_millis(correction::WINDOW_MS * 2));
+        script.teleports(correction::TELEPORTS - 1);
         assert_eq!(script.corrected(), None);
         script.teleports(1);
         assert_eq!(script.corrected(), Some(183_000));
