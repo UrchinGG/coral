@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use chrono::{DateTime, Datelike, Duration, Timelike, Utc, Weekday};
+use chrono::{DateTime, Datelike, Duration, Utc, Weekday};
 use image::DynamicImage;
 
 use database::{
@@ -13,6 +13,7 @@ use super::YEAR;
 
 const TIME_MIN_ACTIONS: usize = 20;
 const TIME_SHARE: f64 = 0.5;
+const STREAK_MIN_DAYS: usize = 10;
 const SPECIALIST_MIN_TAGS: i64 = 10;
 const SPECIALIST_SHARE: f64 = 0.6;
 const MEANINGFUL_TAGS: i64 = 10;
@@ -21,7 +22,6 @@ const MEANINGFUL_EVIDENCE: i64 = 5;
 const MEANINGFUL_LOOKUPS: i64 = 500;
 const INVESTIGATOR_EVIDENCE: i64 = 10;
 const SCOUT_LOOKUPS: i64 = 500;
-const NIGHT_END_HOUR: u32 = 6;
 const TAG_MILESTONES: [i64; 3] = [100, 500, 1000];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -70,8 +70,8 @@ impl Slide {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Persona {
-    NightShift,
     WeekendWarrior,
+    StreakSuperstar,
     Specialist(String),
     AllRounder,
     Reviewer,
@@ -84,8 +84,8 @@ pub enum Persona {
 impl Persona {
     pub fn title(&self) -> String {
         match self {
-            Self::NightShift => "Night Shift".into(),
             Self::WeekendWarrior => "Weekend Warrior".into(),
+            Self::StreakSuperstar => "Streak Superstar".into(),
             Self::Specialist(tag) => format!("{tag} Specialist"),
             Self::AllRounder => "The All-Rounder".into(),
             Self::Reviewer => "Roaming Reviewer".into(),
@@ -214,16 +214,15 @@ fn share(times: &[DateTime<Utc>], test: impl Fn(DateTime<Utc>) -> bool) -> f64 {
 
 pub fn persona(s: &WrappedStats) -> Persona {
     let times = &s.action_times;
-    if times.len() >= TIME_MIN_ACTIONS {
-        if share(times, |at| at.hour() < NIGHT_END_HOUR) > TIME_SHARE {
-            return Persona::NightShift;
-        }
-        if share(times, |at| {
+    if times.len() >= TIME_MIN_ACTIONS
+        && share(times, |at| {
             matches!(at.weekday(), Weekday::Sat | Weekday::Sun)
         }) > TIME_SHARE
-        {
-            return Persona::WeekendWarrior;
-        }
+    {
+        return Persona::WeekendWarrior;
+    }
+    if longest_streak(&s.tags.by_day) >= STREAK_MIN_DAYS {
+        return Persona::StreakSuperstar;
     }
     let placed = s.tags.placed;
     if placed >= SPECIALIST_MIN_TAGS
@@ -265,16 +264,16 @@ fn rounded_percent(part: f64) -> i64 {
 pub fn persona_reason(s: &WrappedStats) -> String {
     let times = &s.action_times;
     match persona(s) {
-        Persona::NightShift => format!(
-            "{}% of your actions came between midnight and 6am UTC",
-            rounded_percent(share(times, |at| at.hour() < NIGHT_END_HOUR))
-        ),
         Persona::WeekendWarrior => format!(
             "{}% of your actions came on weekends",
             rounded_percent(share(times, |at| matches!(
                 at.weekday(),
                 Weekday::Sat | Weekday::Sun
             )))
+        ),
+        Persona::StreakSuperstar => format!(
+            "You added tags for {} days in a row",
+            longest_streak(&s.tags.by_day)
         ),
         Persona::Specialist(name) => {
             let top = s.tags.by_type.iter().map(|(_, c)| *c).max().unwrap_or(0);
@@ -648,16 +647,18 @@ mod tests {
 
     #[test]
     fn persona_reason_explains_the_title() {
-        let night = WrappedStats {
-            action_times: (0..30)
-                .map(|i| at("2026-03-10T02:00:00Z") + Duration::days(i))
-                .collect(),
+        let streak = WrappedStats {
+            tags: TagYear {
+                by_day: vec![1; 10],
+                ..TagYear::default()
+            },
             ..WrappedStats::default()
         };
-        assert_eq!(persona(&night), Persona::NightShift);
+        assert_eq!(persona(&streak), Persona::StreakSuperstar);
+        assert_eq!(persona(&streak).title(), "Streak Superstar");
         assert_eq!(
-            persona_reason(&night),
-            "100% of your actions came between midnight and 6am UTC"
+            persona_reason(&streak),
+            "You added tags for 10 days in a row"
         );
 
         let specialist = WrappedStats {
@@ -736,18 +737,23 @@ mod tests {
 
     #[test]
     fn persona_priority() {
+        let mut weekend_and_streak = with_times("2026-03-07T20:00:00Z", 25, 7);
+        weekend_and_streak.tags.by_day = vec![1; 12];
+        assert_eq!(persona(&weekend_and_streak), Persona::WeekendWarrior);
         assert_eq!(
-            persona(&with_times("2026-03-07T02:00:00Z", 25, 7)),
-            Persona::NightShift
-        );
-        assert_eq!(
-            persona(&with_times("2026-03-07T20:00:00Z", 25, 7)),
-            Persona::WeekendWarrior
-        );
-        assert_eq!(
-            persona(&with_times("2026-03-07T02:00:00Z", 19, 7)),
+            persona(&with_times("2026-03-07T20:00:00Z", 19, 7)),
             Persona::Observer
         );
+
+        let mut streak = WrappedStats::default();
+        streak.tags.placed = 20;
+        streak.tags.by_type = vec![("sniper".to_string(), 20)];
+        streak.tags.by_day = vec![1; 10];
+        assert_eq!(persona(&streak), Persona::StreakSuperstar);
+
+        let mut short_streak = WrappedStats::default();
+        short_streak.tags.by_day = vec![1; 9];
+        assert_eq!(persona(&short_streak), Persona::Observer);
 
         let mut specialist = WrappedStats::default();
         specialist.tags.placed = 20;
