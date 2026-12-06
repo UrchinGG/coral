@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use database::ReplayRecording;
 use replay_recorder::schedule::{
@@ -8,9 +9,12 @@ use replay_recorder::schedule::{
 use replay_recorder::{Control, Recording, Remote, Segment, TimedPacket};
 use uuid::Uuid;
 
+const FREE_FOR: Duration = Duration::from_secs(12);
+
 #[derive(Default)]
 pub struct Splitting {
     replays: Mutex<HashMap<Uuid, Shared>>,
+    free: Mutex<HashMap<i64, Free>>,
 }
 
 pub struct Assignment {
@@ -35,6 +39,11 @@ pub struct Recorded {
 pub struct Pieces {
     pub in_order: Vec<Vec<TimedPacket>>,
     pub duration_ms: u32,
+}
+
+struct Free {
+    rank: String,
+    seen: Instant,
 }
 
 struct Shared {
@@ -90,6 +99,16 @@ impl Splitting {
     }
 
     pub fn help(&self, account_id: i64, rank: &str) -> Option<Assignment> {
+        let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
+        free.retain(|_, bot| bot.seen.elapsed() < FREE_FOR);
+        let seen = Instant::now();
+        free.insert(
+            account_id,
+            Free {
+                rank: rank.to_owned(),
+                seen,
+            },
+        );
         let mut replays = self.replays();
         let (shared, split, _) = replays
             .values_mut()
@@ -97,11 +116,14 @@ impl Splitting {
             .filter_map(|shared| {
                 let duration_ms = shared.known_duration()?;
                 let stretches = shared.planned();
-                let split = choose_split(&stretches, duration_ms)?;
+                let able = |bot: &&Free| shared.recording.may_be_opened_by(&bot.rank);
+                let free_bots = free.values().filter(able).count() as u32;
+                let split = choose_split(&stretches, duration_ms, free_bots)?;
                 let remaining = stretches[split.stretch].remaining_ms(duration_ms);
                 Some((shared, split, remaining))
             })
             .max_by_key(|(_, _, remaining)| *remaining)?;
+        free.remove(&account_id);
         let relieved = &mut shared.stretches[split.stretch];
         relieved.to_ms = Some(split.at_ms);
         let (relieved, stops_at_ms) = (relieved.id, relieved.stops_at_ms);

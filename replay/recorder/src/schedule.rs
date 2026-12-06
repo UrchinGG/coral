@@ -44,18 +44,17 @@ impl Stretch {
     }
 }
 
-pub fn choose_split(stretches: &[Stretch], duration_ms: u32) -> Option<Split> {
+pub fn choose_split(stretches: &[Stretch], duration_ms: u32, free_bots: u32) -> Option<Split> {
     let (index, longest) = stretches
         .iter()
         .enumerate()
         .max_by_key(|(_, stretch)| stretch.remaining_ms(duration_ms))?;
     let end = longest.to_ms.unwrap_or(duration_ms);
-    let at_ms = (longest.position() + end + STARTUP_MS) / 2;
-    let each_records_enough =
-        at_ms >= longest.position() + MIN_STRETCH_MS && end >= at_ms + MIN_STRETCH_MS;
-    each_records_enough.then_some(Split {
+    let shareable_ms = longest.remaining_ms(duration_ms).saturating_sub(STARTUP_MS);
+    let parts = (free_bots + 1).min(shareable_ms / MIN_STRETCH_MS);
+    (parts > 1).then(|| Split {
         stretch: index,
-        at_ms,
+        at_ms: end - shareable_ms / parts,
         to_ms: longest.to_ms,
     })
 }
@@ -118,7 +117,7 @@ mod tests {
 
     #[test]
     fn a_free_bot_takes_the_back_half_of_the_longest_stretch() {
-        let split = choose_split(&[playing(0, None, 100_000)], TEN_MINUTES).unwrap();
+        let split = choose_split(&[playing(0, None, 100_000)], TEN_MINUTES, 1).unwrap();
         assert_eq!(
             split,
             Split {
@@ -132,7 +131,7 @@ mod tests {
             playing(0, Some(354_000), 130_000),
             playing(354_000, None, 360_000),
         ];
-        let second = choose_split(&halves, TEN_MINUTES).unwrap();
+        let second = choose_split(&halves, TEN_MINUTES, 1).unwrap();
         assert_eq!((second.stretch, second.to_ms), (1, None));
     }
 
@@ -143,24 +142,43 @@ mod tests {
             to_ms: None,
             position_ms: None,
         };
-        let split = choose_split(&[waiting], TEN_MINUTES).unwrap();
+        let split = choose_split(&[waiting], TEN_MINUTES, 1).unwrap();
         assert_eq!(split.at_ms, (8_000 + TEN_MINUTES + 8_000) / 2);
     }
 
     #[test]
     fn a_bot_only_joins_when_both_halves_record_twenty_seconds() {
         let with_left =
-            |left_ms| choose_split(&[playing(0, None, TEN_MINUTES - left_ms)], TEN_MINUTES);
+            |left_ms| choose_split(&[playing(0, None, TEN_MINUTES - left_ms)], TEN_MINUTES, 1);
         assert_eq!(with_left(47_000), None);
         let split = with_left(48_000).unwrap();
         assert_eq!(TEN_MINUTES - split.at_ms, MIN_STRETCH_MS);
-        assert_eq!(choose_split(&[], TEN_MINUTES), None);
+        assert_eq!(choose_split(&[], TEN_MINUTES, 1), None);
+    }
+
+    #[test]
+    fn free_bots_share_a_stretch_evenly() {
+        let mut stretches = vec![playing(0, None, 0)];
+        for free_bots in (1..=4).rev() {
+            let split = choose_split(&stretches, TEN_MINUTES, free_bots).unwrap();
+            stretches[split.stretch].to_ms = Some(split.at_ms);
+            stretches.push(playing(split.at_ms, split.to_ms, split.at_ms));
+        }
+        let mut starts: Vec<u32> = stretches.iter().map(|stretch| stretch.from_ms).collect();
+        starts.sort_unstable();
+        assert_eq!(starts, [0, 126_400, 244_800, 363_200, 481_600]);
+    }
+
+    #[test]
+    fn free_bots_beyond_what_fits_stay_out() {
+        let split = choose_split(&[playing(0, None, 0)], 60_000, 9).unwrap();
+        assert_eq!(split.at_ms, 34_000);
     }
 
     #[test]
     fn any_number_of_bots_may_share_a_replay() {
         let crowded = [playing(0, None, 0); 12];
-        assert!(choose_split(&crowded, TEN_MINUTES).is_some());
+        assert!(choose_split(&crowded, TEN_MINUTES, 1).is_some());
     }
 
     #[test]
