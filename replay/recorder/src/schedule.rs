@@ -1,6 +1,7 @@
-pub const OVERLAP_MS: u32 = 15_000;
-pub const MIN_JOIN_MS: u32 = 3_000;
+pub const HANDOVER_MS: u32 = 5_000;
+pub const MIN_JOIN_MS: u32 = 4_000;
 
+const GAP_MARGIN_MS: u32 = 6_000;
 const STARTUP_MS: u32 = 8_000;
 const MIN_STRETCH_MS: u32 = 20_000;
 const CLOCK_STEP_MS: u32 = 1_000;
@@ -16,7 +17,6 @@ pub struct Stretch {
 pub struct Split {
     pub stretch: usize,
     pub at_ms: u32,
-    pub from_ms: u32,
     pub to_ms: Option<u32>,
 }
 
@@ -51,16 +51,11 @@ pub fn choose_split(stretches: &[Stretch], duration_ms: u32) -> Option<Split> {
         .max_by_key(|(_, stretch)| stretch.remaining_ms(duration_ms))?;
     let end = longest.to_ms.unwrap_or(duration_ms);
     let at_ms = (longest.position() + end + STARTUP_MS) / 2;
-    let from_ms = at_ms.checked_sub(OVERLAP_MS)?;
     let each_records_enough =
         at_ms >= longest.position() + MIN_STRETCH_MS && end >= at_ms + MIN_STRETCH_MS;
-    if from_ms <= longest.position() || !each_records_enough {
-        return None;
-    }
-    Some(Split {
+    each_records_enough.then_some(Split {
         stretch: index,
         at_ms,
-        from_ms,
         to_ms: longest.to_ms,
     })
 }
@@ -71,15 +66,15 @@ pub fn uncovered(pieces: &[Covered], duration_ms: u32) -> Vec<Gap> {
     for piece in sorted(pieces) {
         if piece.start_ms > reached.saturating_sub(MIN_JOIN_MS) {
             gaps.push(Gap {
-                from_ms: reached.saturating_sub(MIN_JOIN_MS),
-                to_ms: Some(piece.start_ms + MIN_JOIN_MS),
+                from_ms: reached.saturating_sub(GAP_MARGIN_MS),
+                to_ms: Some(piece.start_ms + GAP_MARGIN_MS),
             });
         }
         reached = reached.max(piece.end_ms);
     }
     if reached + CLOCK_STEP_MS < duration_ms {
         gaps.push(Gap {
-            from_ms: reached.saturating_sub(MIN_JOIN_MS),
+            from_ms: reached.saturating_sub(GAP_MARGIN_MS),
             to_ms: None,
         });
     }
@@ -129,14 +124,13 @@ mod tests {
             Split {
                 stretch: 0,
                 at_ms: 354_000,
-                from_ms: 339_000,
                 to_ms: None,
             }
         );
 
         let halves = [
-            playing(0, Some(354_000), 110_000),
-            playing(339_000, None, 350_000),
+            playing(0, Some(354_000), 130_000),
+            playing(354_000, None, 360_000),
         ];
         let second = choose_split(&halves, TEN_MINUTES).unwrap();
         assert_eq!((second.stretch, second.to_ms), (1, None));
@@ -180,11 +174,11 @@ mod tests {
             uncovered(&apart, TEN_MINUTES),
             [
                 Gap {
-                    from_ms: 197_000,
-                    to_ms: Some(202_000)
+                    from_ms: 194_000,
+                    to_ms: Some(205_000)
                 },
                 Gap {
-                    from_ms: 397_000,
+                    from_ms: 394_000,
                     to_ms: None
                 },
             ]

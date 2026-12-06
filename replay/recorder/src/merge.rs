@@ -6,7 +6,7 @@ use replay_protocol::{Clientbound, PlayerListAction, Reader, decode};
 use crate::recorder::TimedPacket;
 use crate::wire::Writer;
 
-const SETTLE_MS: i64 = 5_000;
+const SETTLE_MS: i64 = 1_000;
 const SEAM_BEFORE_END_MS: i64 = 500;
 const SEARCH_MS: i64 = 1_500;
 const SEARCH_STEP_MS: usize = 10;

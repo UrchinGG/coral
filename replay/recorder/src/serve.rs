@@ -97,6 +97,7 @@ pub async fn serve(server: String) -> Outcome<()> {
             eprintln!("could not sweep the recording queue: {error}");
         }
         ticks = ticks.wrapping_add(1);
+        service.splitting.hand_over();
         if let Err(error) = service.publish_progress().await {
             eprintln!("could not publish recording progress: {error}");
         }

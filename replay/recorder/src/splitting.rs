@@ -3,7 +3,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use database::ReplayRecording;
 use replay_recorder::schedule::{
-    Covered, Gap, MIN_JOIN_MS, Stretch, chain, choose_split, uncovered,
+    Covered, Gap, HANDOVER_MS, MIN_JOIN_MS, Stretch, chain, choose_split, uncovered,
 };
 use replay_recorder::{Control, Recording, Remote, Segment, TimedPacket};
 use uuid::Uuid;
@@ -51,6 +51,7 @@ struct Running {
     account_id: i64,
     from_ms: u32,
     to_ms: Option<u32>,
+    relieves: Option<u32>,
     remote: Remote,
 }
 
@@ -96,14 +97,36 @@ impl Splitting {
                 Some((shared, split, remaining))
             })
             .max_by_key(|(_, _, remaining)| *remaining)?;
-        let shortened = &mut shared.stretches[split.stretch];
-        shortened.to_ms = Some(split.at_ms);
-        shortened.remote.end_ms.send_replace(Some(split.at_ms));
+        let relieved = &mut shared.stretches[split.stretch];
+        relieved.to_ms = Some(split.at_ms);
+        let relieves = Some(relieved.id);
         let back_half = Gap {
-            from_ms: split.from_ms,
+            from_ms: split.at_ms,
             to_ms: split.to_ms,
         };
-        Some(shared.start(account_id, back_half))
+        let assignment = shared.start(account_id, back_half);
+        if let Some(helper) = shared.stretches.last_mut() {
+            helper.relieves = relieves;
+        }
+        Some(assignment)
+    }
+
+    pub fn hand_over(&self) {
+        for shared in self.replays().values_mut() {
+            let playing: Vec<(usize, u32, u32)> = shared
+                .stretches
+                .iter()
+                .enumerate()
+                .filter_map(|(index, helper)| {
+                    let started = (*helper.remote.coverage.borrow())?.start_clock_ms;
+                    Some((index, helper.relieves?, started))
+                })
+                .collect();
+            for (index, relieved, started_ms) in playing {
+                shared.stretches[index].relieves = None;
+                shared.end_stretch(relieved, Some(started_ms + HANDOVER_MS));
+            }
+        }
     }
 
     pub fn finish(&self, replay_id: Uuid, stretch: u32, recording: Option<Recording>) {
@@ -119,6 +142,9 @@ impl Splitting {
             return;
         };
         let finished = shared.stretches.remove(index);
+        if let Some(relieved) = finished.relieves {
+            shared.end_stretch(relieved, finished.to_ms);
+        }
         let Some(recording) = recording else {
             shared.failed_accounts.push(finished.account_id);
             return;
@@ -204,6 +230,7 @@ impl Shared {
             account_id,
             from_ms: gap.from_ms,
             to_ms: gap.to_ms,
+            relieves: None,
             remote,
         });
         Assignment {
@@ -216,6 +243,14 @@ impl Shared {
             },
             control,
         }
+    }
+
+    fn end_stretch(&mut self, id: u32, to_ms: Option<u32>) {
+        let Some(stretch) = self.stretches.iter_mut().find(|running| running.id == id) else {
+            return;
+        };
+        stretch.to_ms = to_ms;
+        stretch.remote.end_ms.send_replace(to_ms);
     }
 
     fn accepts(&self, account_id: i64, rank: &str) -> bool {
@@ -327,8 +362,17 @@ mod tests {
             .remote
             .coverage = tokio::sync::watch::channel(Some(playing)).1;
         let back_half = splitting.help(HELPER, "vip").unwrap();
-        assert_eq!(back_half.segment.start_ms, 339_000);
+        assert_eq!(back_half.segment.start_ms, 354_000);
         assert_eq!(back_half.segment.end_ms, None);
+        let told_to_end = |stretch: usize| {
+            let replays = splitting.replays();
+            *replays[&replay.replay_id].stretches[stretch]
+                .remote
+                .end_ms
+                .borrow()
+        };
+        splitting.hand_over();
+        assert_eq!(told_to_end(0), None);
 
         let [shown] = &splitting.recorded()[..] else {
             panic!("expected one replay in progress");
@@ -336,16 +380,31 @@ mod tests {
         assert_eq!(shown.duration_ms, TEN_MINUTES);
         assert_eq!(shown.spans_ms, [0, 100_000]);
 
+        let landed = Coverage {
+            start_clock_ms: 355_000,
+            end_clock_ms: 355_000,
+            duration_ms: TEN_MINUTES,
+        };
+        splitting
+            .replays()
+            .get_mut(&replay.replay_id)
+            .unwrap()
+            .stretches[1]
+            .remote
+            .coverage = tokio::sync::watch::channel(Some(landed)).1;
+        splitting.hand_over();
+        assert_eq!(told_to_end(0), Some(360_000));
+
         splitting.finish(
             replay.replay_id,
             back_half.stretch,
-            recorded(339_000, 599_500),
+            recorded(355_000, 599_500),
         );
         assert!(matches!(
             splitting.progress(replay.replay_id),
             Progress::Recording
         ));
-        splitting.finish(replay.replay_id, whole.stretch, recorded(0, 354_000));
+        splitting.finish(replay.replay_id, whole.stretch, recorded(0, 360_000));
         assert!(matches!(
             splitting.progress(replay.replay_id),
             Progress::Complete
@@ -357,7 +416,7 @@ mod tests {
             .iter()
             .map(|piece| piece[0].data[0])
             .collect();
-        assert_eq!(first_bytes, [0, 339_000u32 as u8]);
+        assert_eq!(first_bytes, [0, 355_000u32 as u8]);
         assert_eq!(pieces.duration_ms, TEN_MINUTES);
     }
 
@@ -370,8 +429,10 @@ mod tests {
         let Progress::Missing(gap) = splitting.progress(replay.replay_id) else {
             panic!("expected a gap");
         };
-        assert_eq!((gap.from_ms, gap.to_ms), (197_000, None));
+        assert_eq!((gap.from_ms, gap.to_ms), (194_000, None));
 
+        let helping = splitting.help(HELPER, "vip_plus");
+        assert!(helping.is_none());
         let filling = splitting.fill(replay.replay_id, HELPER, gap).unwrap();
         splitting.finish(replay.replay_id, filling.stretch, None);
         let shared = splitting.replays();
