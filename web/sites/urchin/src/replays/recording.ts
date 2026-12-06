@@ -2,19 +2,23 @@ import { signInUrl } from "@shared/account";
 import { download } from "./engine";
 import type { SourceLink } from "./link";
 
-interface Recording {
+export interface Recording {
   state: "queued" | "recording" | "ready" | "failed";
   detail: string;
+  duration_ms: number | null;
+  recorded_ms: number[];
 }
 
-const POLL_MS = 5000;
+type Waiting = (message: string, recording: Recording) => void;
+
+const POLL_MS = { queued: 5000, recording: 3000 };
 const SIGNED_OUT = 401;
 const WAITING: Record<string, string> = {
   queued: "Waiting for a free bot…",
-  recording: "A bot is recording this replay…",
+  recording: "This replay is currently being recorded…",
 };
 
-const pause = () => new Promise((resolve) => setTimeout(resolve, POLL_MS));
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const refusal = (status: number) => {
   if (status === SIGNED_OUT) location.replace(signInUrl());
@@ -30,19 +34,19 @@ export const recordingSource = (id: string, key: string | null) => {
   const address = `/me/replays/${encodeURIComponent(id)}`;
   const link: SourceLink = key ? { id, key } : { id };
 
-  const ready = async (waiting: (message: string) => void) => {
+  const ready = async (waiting: Waiting) => {
     for (;;) {
       const response = await fetch(address + access);
       if (!response.ok) throw refusal(response.status);
-      const { state, detail }: Recording = await response.json();
-      if (state === "ready") return;
-      if (state === "failed") throw new Error(detail);
-      waiting(WAITING[state]);
-      await pause();
+      const recording: Recording = await response.json();
+      if (recording.state === "ready") return;
+      if (recording.state === "failed") throw new Error(recording.detail);
+      waiting(WAITING[recording.state], recording);
+      await pause(POLL_MS[recording.state]);
     }
   };
 
-  return (waiting: (message: string) => void) => {
+  return (waiting: Waiting) => {
     const fetched = ready(waiting).then(() =>
       download(`${address}/download${access}`),
     );

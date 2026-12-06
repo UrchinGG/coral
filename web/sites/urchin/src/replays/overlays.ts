@@ -1,8 +1,11 @@
+import { paintRecorded } from "@shared/recording";
 import { $, safely } from "./dom";
+import type { Recording } from "./recording";
 
 const screen = $("#loading");
 const bar = $("#loading-bar");
 const percent = $("#loading-percent");
+const recorded = $("#loading-recorded");
 const title = $("#loading h2");
 const OPENING = title.textContent;
 const GPU_NOTICE_DISMISSED = "replay.gpu-notice-dismissed";
@@ -16,11 +19,16 @@ export const loading = {
       fraction === null ? null : String(Math.round(fraction * 100));
     percent.textContent = bar.ariaValueNow ? `${bar.ariaValueNow}%` : "";
   },
-  waiting(message: string) {
+  waiting(message: string, { duration_ms, recorded_ms }: Recording) {
     title.textContent = message;
+    recorded.hidden = !duration_ms;
+    bar.hidden = !recorded.hidden;
+    if (duration_ms) paintRecorded(recorded, duration_ms, recorded_ms);
   },
   done() {
     screen.hidden = true;
+    recorded.hidden = true;
+    bar.hidden = false;
     title.textContent = OPENING;
   },
 };

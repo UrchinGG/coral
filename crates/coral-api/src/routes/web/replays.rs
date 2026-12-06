@@ -30,6 +30,7 @@ pub struct WatchedRecording {
     state: String,
     detail: String,
     duration_ms: Option<i32>,
+    recorded_ms: Vec<i32>,
 }
 
 pub async fn status(
@@ -43,6 +44,7 @@ pub async fn status(
         state: recording.state,
         detail: recording.state_detail,
         duration_ms: recording.duration_ms,
+        recorded_ms: recording.recorded_ms,
     }))
 }
 

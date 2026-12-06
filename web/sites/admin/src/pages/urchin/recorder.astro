@@ -139,6 +139,7 @@ import Admin from "@/layouts/Admin.astro";
   import { refLink, type Ref } from "@/lib/refs";
   import { can, session } from "@/lib/session";
   import { ago, time } from "@/lib/time";
+  import { paintRecorded } from "@shared/recording";
 
   interface SignIn {
     code: string;
@@ -446,18 +447,7 @@ import Admin from "@/layouts/Admin.astro";
 
   function paintProgress({ replay_id, duration_ms, recorded_ms }: Recording) {
     const bar = document.getElementById(`${PROGRESS_ID}${replay_id}`);
-    if (!bar || !duration_ms) return;
-    const share = (ms: number) => `${Math.min(100, (ms / duration_ms) * 100)}%`;
-    for (let index = 0; index * 2 < recorded_ms.length; index += 1) {
-      const [from, to] = recorded_ms.slice(index * 2, index * 2 + 2);
-      const span = bar.children[index] ?? bar.appendChild(el("i", {}));
-      Object.assign((span as HTMLElement).style, {
-        left: share(from),
-        width: share(to - from),
-      });
-    }
-    while (bar.children.length * 2 > recorded_ms.length)
-      bar.lastChild?.remove();
+    if (bar && duration_ms) paintRecorded(bar, duration_ms, recorded_ms);
   }
 
   async function refreshRecordings() {
