@@ -4,6 +4,7 @@ import { isOut, stateOf, type Match, type Player } from "./match";
 import { colored } from "./mctext";
 import { nickTag } from "./nicks";
 import { face } from "./skins";
+import { markNames, marks } from "./tags";
 
 const STATS: EventKind[][] = [["kill", "final"], ["final"], ["bed"]];
 
@@ -35,6 +36,7 @@ export const showRoster = (
         { className: "name mc" },
         player.username,
         h("span", { className: "nick", textContent: nickTag(player) }),
+        ...marks(player),
       ),
       h("span", { className: "stats" }, ...stats.map(({ cell }) => cell)),
     );
@@ -115,7 +117,7 @@ export const showRoster = (
           (cell.textContent = String(countUntil(times, time))),
       );
       element.dataset.state = state;
-      element.ariaLabel = `${player.username}${nickTag(player)}, ${kills} kills, ${finals} finals, ${beds} beds${state === "alive" ? "" : `, ${state}`}`;
+      element.ariaLabel = `${player.username}${nickTag(player)}${markNames(player)}, ${kills} kills, ${finals} finals, ${beds} beds${state === "alive" ? "" : `, ${state}`}`;
       element.ariaCurrent = player.index === watched ? "true" : null;
     }
     for (const group of groups) group.update(time);

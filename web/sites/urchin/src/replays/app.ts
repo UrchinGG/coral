@@ -32,6 +32,7 @@ import { recordingSource } from "./recording";
 import { showSkins } from "./skins";
 import { bindSound } from "./sound";
 import { showLoadingTitle, showSummary } from "./summary";
+import { nameSuffix } from "./tags";
 import { bindTimeline } from "./timeline";
 
 interface Session {
@@ -187,7 +188,14 @@ const run = async (viewer: Viewer) => {
       if (current !== opening) return;
       loading.progress(DOWNLOADED);
       await afterPaint();
-      const match = readMatch(viewer.load(bytes), await nickSkins);
+      const match = await readMatch(
+        viewer.load(bytes),
+        await nickSkins,
+        requested.suspect,
+      );
+      for (const player of match.players) {
+        viewer.setNameSuffix(player.index, nameSuffix(player));
+      }
       seek(match.info.startMs);
       const [first] = match.roster;
       if (first) viewer.setFollowed(first.index);
@@ -276,6 +284,7 @@ const run = async (viewer: Viewer) => {
     library.setOpen(true);
     return open;
   }
+  const suspect = match.players.find(({ suspect }) => suspect);
   if (time !== undefined) seek(time);
   if (
     player !== undefined &&
@@ -286,6 +295,8 @@ const run = async (viewer: Viewer) => {
     if (camera === "pov") setCamera("pov");
   } else if (camera && cameras.some(({ id }) => id === camera)) {
     setCamera(camera);
+  } else if (suspect && camera === undefined && player === undefined) {
+    follow(suspect.index);
   }
   if (chat) openChat();
   if (autoplay) viewer.toggle();

@@ -1,6 +1,8 @@
 import type { Camera } from "../viewer/pkg/replay_viewer.js";
 import { CAMERAS } from "./cameras";
 
+const UUID = /^[0-9a-f]{32}$/;
+
 const params = new URLSearchParams(location.search);
 
 export const requested = {
@@ -11,17 +13,24 @@ export const requested = {
   player: params.has("player") ? Number(params.get("player")) : undefined,
   chat: params.get("chat") === "1",
   autoplay: params.get("autoplay") === "1",
+  suspect: params
+    .get("suspect")
+    ?.replaceAll("-", "")
+    .toLowerCase()
+    .match(UUID)?.[0],
 };
 
 const pageUrl = () => new URL(location.pathname, location.href);
 
 export type SourceLink = Record<string, string>;
 
-const linked = (link: SourceLink = {}) => {
+const linked = (link?: SourceLink) => {
   const url = pageUrl();
+  if (!link) return url;
   for (const [name, value] of Object.entries(link)) {
     url.searchParams.set(name, value);
   }
+  if (requested.suspect) url.searchParams.set("suspect", requested.suspect);
   return url;
 };
 

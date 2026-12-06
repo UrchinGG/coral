@@ -272,7 +272,8 @@ mod tests {
     use axum::http::{Method, Request};
     use clients::MojangClient;
     use coral_redis::RedisPool;
-    use database::{Database, MemberRepository};
+    use coral_redis::web_session::{self, WebUser};
+    use database::{BlacklistRepository, Database, MemberRepository};
     use serde_json::{Value, json};
     use tower::ServiceExt;
 
@@ -348,6 +349,22 @@ mod tests {
             .await
             .unwrap();
             api_key
+        }
+
+        async fn site_tags(&self, cookie: &str, uuids: Value) -> (u16, Value) {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri("/me/replays/tags")
+                .header("Cookie", cookie)
+                .header("Content-Type", "application/json")
+                .body(Body::from(json!({ "uuids": uuids }).to_string()))
+                .unwrap();
+            let response = self.router.clone().oneshot(request).await.unwrap();
+            let status = response.status().as_u16();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap())
         }
     }
 
@@ -447,6 +464,66 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
         sqlx::query("DELETE FROM replay_recordings WHERE replay_id = $1")
             .bind(replay_id)
+            .execute(api.state.db.pool())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn tags_are_shown_to_signed_in_viewers_without_their_authors() {
+        let Some(api) = api().await else {
+            return;
+        };
+        let viewer = WebUser {
+            discord_id: 880_000_000_000_000_001,
+            name: "Viewer".into(),
+            username: "viewer".into(),
+            avatar: String::new(),
+        };
+        let token = web_session::start(&api.state.redis, &viewer).await.unwrap();
+        let cookie = format!("{}={token}", web_session::COOKIE);
+        let tagged = Uuid::new_v4();
+        let untagged = Uuid::new_v4();
+        let blacklist = BlacklistRepository::new(api.state.db.pool());
+        blacklist
+            .add_event(
+                &tagged.simple().to_string(),
+                "sniper",
+                "queue sniped twice",
+                true,
+                None,
+                None,
+                Some(viewer.discord_id),
+                &[],
+            )
+            .await
+            .unwrap();
+        let asked = json!([
+            tagged.hyphenated().to_string(),
+            untagged.simple().to_string()
+        ]);
+
+        assert_eq!(api.site_tags("", asked.clone()).await.0, 401);
+        let crowd = vec![untagged.simple().to_string(); 101];
+        assert_eq!(api.site_tags(&cookie, json!(crowd)).await.0, 400);
+        assert_eq!(api.site_tags(&cookie, json!(["steve"])).await.0, 400);
+
+        let (status, players) = api.site_tags(&cookie, asked).await;
+        assert_eq!(status, 200);
+        let added_on = players[tagged.simple().to_string()][0]["added_on"].clone();
+        assert!(added_on.is_i64());
+        assert_eq!(
+            players,
+            json!({ tagged.simple().to_string(): [{
+                "tag_type": "sniper",
+                "name": "Sniper",
+                "reason": "queue sniped twice",
+                "added_on": added_on,
+            }] })
+        );
+
+        sqlx::query("DELETE FROM player_events WHERE uuid = $1")
+            .bind(tagged.simple().to_string())
             .execute(api.state.db.pool())
             .await
             .unwrap();

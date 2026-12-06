@@ -1,11 +1,14 @@
 import type { ReplayInfo, ReplayPlayer } from "../viewer/pkg/replay_viewer.js";
 import { readEvents, type GameEvent } from "./events";
 import { denick, type Nick } from "./nicks";
+import { activeTags, labelled, type Tag } from "./tags";
 import { teamDyed, type Team } from "./teams";
 
 export interface Player extends ReplayPlayer {
   team: Team;
   nick?: Nick;
+  tags: Tag[];
+  suspect: boolean;
 }
 
 export interface Match {
@@ -18,11 +21,25 @@ export interface Match {
 
 export type PlayerState = "alive" | "dead" | "out";
 
-export const readMatch = (info: ReplayInfo, nickSkins: Set<string>): Match => {
-  const players = info.players.map((player) => ({
+const isIdentified = ({ nick }: { nick?: Nick }) =>
+  !nick || nick.realName !== null;
+
+export const readMatch = async (
+  info: ReplayInfo,
+  nickSkins: Set<string>,
+  suspect?: string,
+): Promise<Match> => {
+  const named = info.players.map((player) => ({
     ...player,
     ...denick(player, nickSkins),
     team: teamDyed(player.teamColor),
+  }));
+  const identified = named.filter(isIdentified);
+  const tags = await activeTags(identified.map(({ uuid }) => uuid));
+  const players = named.map((player) => ({
+    ...player,
+    tags: isIdentified(player) ? labelled(tags[player.uuid]) : [],
+    suspect: isIdentified(player) && player.uuid === suspect,
   }));
   const events = readEvents(info.chat, players);
   return {

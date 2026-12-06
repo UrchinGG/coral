@@ -28,6 +28,7 @@ export interface ReplayInfo {
 
 export interface ReplayPlayer {
     index: number;
+    uuid: string;
     username: string;
     teamColor: string;
     skinHash: string | null;
@@ -59,6 +60,7 @@ pub fn json(replay: &Replay, skins: &[String]) -> String {
         .map(|(index, player)| {
             json!({
                 "index": index,
+                "uuid": format!("{:032x}", player.uuid),
                 "username": player.username,
                 "teamColor": hex(player.team_color),
                 "skinHash": player.skin_hash,

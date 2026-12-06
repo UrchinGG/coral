@@ -175,6 +175,17 @@ impl Viewer {
         Ok(())
     }
 
+    #[wasm_bindgen(js_name = setNameSuffix)]
+    pub fn set_name_suffix(&mut self, index: u32, suffix: String) -> Result<(), JsError> {
+        let person = self
+            .session
+            .as_mut()
+            .and_then(|session| session.people.get_mut(index as usize))
+            .ok_or_else(|| JsError::new("no such player"))?;
+        person.suffix = suffix;
+        Ok(())
+    }
+
     pub fn toggle(&mut self) {
         if !self.playing && self.time >= self.duration {
             self.time = 0.0;
@@ -642,6 +653,7 @@ fn allocate_skins(
         .iter()
         .map(|player| Person {
             name: player.username.clone(),
+            suffix: String::new(),
             color: player.team_color,
             slim: player.slim,
             skin: layer(player.skin_hash.as_ref()),

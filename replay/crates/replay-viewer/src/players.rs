@@ -34,6 +34,7 @@ enum Slot {
 
 pub struct Person {
     pub name: String,
+    pub suffix: String,
     pub color: u32,
     pub slim: bool,
     pub skin: i32,
@@ -123,7 +124,7 @@ pub fn draw(draw: &mut Draw, frame: &PlayerFrame, person: &Person) {
         text::name_tag(
             draw,
             name_anchor,
-            &person.name,
+            &format!("{}{}", person.name, person.suffix),
             person.color,
             frame.sneaking(),
         );

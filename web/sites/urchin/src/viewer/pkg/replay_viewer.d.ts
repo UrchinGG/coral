@@ -25,6 +25,7 @@ export interface ReplayInfo {
 
 export interface ReplayPlayer {
     index: number;
+    uuid: string;
     username: string;
     teamColor: string;
     skinHash: string | null;
@@ -65,6 +66,7 @@ export class Viewer {
     setCamera(name: Camera): void;
     setFollowed(index: number): void;
     setInsets(right: number, bottom: number): void;
+    setNameSuffix(index: number, suffix: string): void;
     setReducedMotion(reduced: boolean): void;
     setSkin(index: number, rgba: Uint8Array): void;
     setSpeed(speed: number): void;
@@ -111,6 +113,7 @@ export interface InitOutput {
     readonly viewer_setCamera: (a: number, b: number, c: number) => void;
     readonly viewer_setFollowed: (a: number, b: number) => void;
     readonly viewer_setInsets: (a: number, b: number, c: number) => void;
+    readonly viewer_setNameSuffix: (a: number, b: number, c: number, d: number) => [number, number];
     readonly viewer_setReducedMotion: (a: number, b: number) => void;
     readonly viewer_setSkin: (a: number, b: number, c: number, d: number) => [number, number];
     readonly viewer_setSpeed: (a: number, b: number) => void;
@@ -118,11 +121,11 @@ export interface InitOutput {
     readonly viewer_soundNames: (a: number) => [number, number];
     readonly viewer_time: (a: number) => number;
     readonly viewer_toggle: (a: number) => void;
-    readonly wasm_bindgen_b45a68e03d5bb1f7___convert__closures_____invoke___js_sys_7ea326f30f3133ed___Function_fn_wasm_bindgen_b45a68e03d5bb1f7___JsValue_____wasm_bindgen_b45a68e03d5bb1f7___sys__Undefined___js_sys_7ea326f30f3133ed___Function_fn_wasm_bindgen_b45a68e03d5bb1f7___JsValue_____wasm_bindgen_b45a68e03d5bb1f7___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
-    readonly wasm_bindgen_b45a68e03d5bb1f7___convert__closures_____invoke___wasm_bindgen_b45a68e03d5bb1f7___sys__JsNullable_wgpu_62d8cbaefee4dd42___backend__webgpu__webgpu_sys__gen_GpuAdapter__GpuAdapter___core_260d1872709b9755___result__Result_____wasm_bindgen_b45a68e03d5bb1f7___JsError___true_: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_b45a68e03d5bb1f7___convert__closures_____invoke___wasm_bindgen_b45a68e03d5bb1f7___sys__JsNullable_wgpu_62d8cbaefee4dd42___backend__webgpu__webgpu_sys__gen_GpuAdapter__GpuAdapter___core_260d1872709b9755___result__Result_____wasm_bindgen_b45a68e03d5bb1f7___JsError___true__32: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_b45a68e03d5bb1f7___convert__closures_____invoke___wasm_bindgen_b45a68e03d5bb1f7___sys__JsNullable_wgpu_62d8cbaefee4dd42___backend__webgpu__webgpu_sys__gen_GpuAdapter__GpuAdapter___core_260d1872709b9755___result__Result_____wasm_bindgen_b45a68e03d5bb1f7___JsError___true__33: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_b45a68e03d5bb1f7___convert__closures_____invoke___wasm_bindgen_b45a68e03d5bb1f7___sys__JsNullable_wgpu_62d8cbaefee4dd42___backend__webgpu__webgpu_sys__gen_GpuAdapter__GpuAdapter___core_260d1872709b9755___result__Result_____wasm_bindgen_b45a68e03d5bb1f7___JsError___true__34: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_57b8e4491afe44a6___convert__closures_____invoke___js_sys_f4082a8f81e8f56d___Function_fn_wasm_bindgen_57b8e4491afe44a6___JsValue_____wasm_bindgen_57b8e4491afe44a6___sys__Undefined___js_sys_f4082a8f81e8f56d___Function_fn_wasm_bindgen_57b8e4491afe44a6___JsValue_____wasm_bindgen_57b8e4491afe44a6___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
+    readonly wasm_bindgen_57b8e4491afe44a6___convert__closures_____invoke___wasm_bindgen_57b8e4491afe44a6___sys__JsNullable_wgpu_a768daeec6c5b882___backend__webgpu__webgpu_sys__gen_GpuAdapter__GpuAdapter___core_37ee0ce0c4cd57d5___result__Result_____wasm_bindgen_57b8e4491afe44a6___JsError___true_: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_57b8e4491afe44a6___convert__closures_____invoke___wasm_bindgen_57b8e4491afe44a6___sys__JsNullable_wgpu_a768daeec6c5b882___backend__webgpu__webgpu_sys__gen_GpuAdapter__GpuAdapter___core_37ee0ce0c4cd57d5___result__Result_____wasm_bindgen_57b8e4491afe44a6___JsError___true__33: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_57b8e4491afe44a6___convert__closures_____invoke___wasm_bindgen_57b8e4491afe44a6___sys__JsNullable_wgpu_a768daeec6c5b882___backend__webgpu__webgpu_sys__gen_GpuAdapter__GpuAdapter___core_37ee0ce0c4cd57d5___result__Result_____wasm_bindgen_57b8e4491afe44a6___JsError___true__34: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_57b8e4491afe44a6___convert__closures_____invoke___wasm_bindgen_57b8e4491afe44a6___sys__JsNullable_wgpu_a768daeec6c5b882___backend__webgpu__webgpu_sys__gen_GpuAdapter__GpuAdapter___core_37ee0ce0c4cd57d5___result__Result_____wasm_bindgen_57b8e4491afe44a6___JsError___true__35: (a: number, b: number, c: any) => [number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_exn_store: (a: number) => void;
