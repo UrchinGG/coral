@@ -637,3 +637,58 @@ async fn the_rollup_state_lists_every_watermark_and_the_dirty_queue() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn player_views_roll_each_complete_day_once() {
+    let _state = ROLLUP_STATE.lock().await;
+    let Some(fixture) = fixture().await else {
+        return;
+    };
+    let player = Uuid::new_v4();
+    for minute in [5, 15, 25] {
+        sqlx::query(
+            "INSERT INTO api_request_subject (ts, request_id, key_kind, service, status, form, player)
+             VALUES ($1, uuidv7(), 1, 1, 200, $2, $3)",
+        )
+        .bind(at(9, minute, 0))
+        .bind(Form::Name.code())
+        .bind(player)
+        .execute(fixture.db.pool())
+        .await
+        .unwrap();
+    }
+    set_state(&fixture.db, rollup::PLAYER_VIEWS_WATERMARK, at(0, 0, 0)).await;
+    let views = |db: Arc<Database>| async move {
+        sqlx::query_scalar::<_, i32>("SELECT requests FROM api_player_day WHERE player = $1")
+            .bind(player)
+            .fetch_optional(db.pool())
+            .await
+            .unwrap()
+    };
+
+    let same_day = fixture.run(Pass::PlayerViews, at(18, 0, 0)).await;
+    assert_eq!(same_day.outcome, Outcome::Idle);
+    assert_eq!(views(fixture.db.clone()).await, None);
+
+    let next_day = at(0, 0, 0) + TimeDelta::days(1) + TimeDelta::hours(1);
+    let rolled = fixture.run(Pass::PlayerViews, next_day).await;
+    assert_eq!(rolled.outcome, Outcome::Done);
+    assert_eq!(views(fixture.db.clone()).await, Some(3));
+    assert_eq!(
+        state_of(&fixture.db, rollup::PLAYER_VIEWS_WATERMARK).await,
+        Some(at(0, 0, 0) + TimeDelta::days(1))
+    );
+    let again = fixture.run(Pass::PlayerViews, next_day).await;
+    assert_eq!(again.outcome, Outcome::Idle);
+
+    sqlx::query("DELETE FROM api_player_day WHERE player = $1")
+        .bind(player)
+        .execute(fixture.db.pool())
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM api_rollup_state WHERE name = $1")
+        .bind(rollup::PLAYER_VIEWS_WATERMARK)
+        .execute(fixture.db.pool())
+        .await
+        .unwrap();
+}

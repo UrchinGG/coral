@@ -6,9 +6,10 @@ use chrono::{DateTime, TimeDelta, Utc};
 use database::Database;
 use reqlog::rollup::{
     self, Attribution, CALLER_PASS_INTERVAL, CALLER_WATERMARK, CATCH_UP_CHUNK, HOUR, MINUTE,
-    NETWORK_PASS_INTERVAL, NETWORK_SETTLE, NETWORK_WATERMARK, PRUNE_BATCH, PRUNE_INTERVAL,
-    REROLL_WINDOW, ROLLUP_TABLES, Rewritten, SETTLE, Span, TOP_PLAYERS_INTERVAL,
-    TRAFFIC_PASS_INTERVAL, TRAFFIC_WATERMARK, floor_to,
+    NETWORK_PASS_INTERVAL, NETWORK_SETTLE, NETWORK_WATERMARK, PLAYER_VIEWS_INTERVAL,
+    PLAYER_VIEWS_WATERMARK, PRUNE_BATCH, PRUNE_INTERVAL, REROLL_WINDOW, ROLLUP_TABLES, Rewritten,
+    SETTLE, Span, TOP_PLAYERS_INTERVAL, TRAFFIC_PASS_INTERVAL, TRAFFIC_WATERMARK, day_start,
+    floor_to, next_day,
 };
 use serde::Serialize;
 use sqlx::{FromRow, PgConnection, Postgres, Transaction};
@@ -51,6 +52,7 @@ pub enum Pass {
     Callers,
     Network,
     TopPlayers,
+    PlayerViews,
     Prune,
 }
 
@@ -107,12 +109,13 @@ pub struct RunningHere {
 }
 
 impl Pass {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Traffic,
         Self::Dirty,
         Self::Callers,
         Self::Network,
         Self::TopPlayers,
+        Self::PlayerViews,
         Self::Prune,
     ];
 
@@ -122,6 +125,7 @@ impl Pass {
             Self::Callers => CALLER_PASS_INTERVAL,
             Self::Network => NETWORK_PASS_INTERVAL,
             Self::TopPlayers => TOP_PLAYERS_INTERVAL,
+            Self::PlayerViews => PLAYER_VIEWS_INTERVAL,
             Self::Prune => PRUNE_INTERVAL,
         }
     }
@@ -258,6 +262,7 @@ impl Rollups {
             Pass::Callers => self.callers(now, attribution).await,
             Pass::Network => self.network(now).await,
             Pass::TopPlayers => self.rank_players(now).await,
+            Pass::PlayerViews => self.player_views(now).await,
             Pass::Prune => self.prune(now).await,
         };
         if let Err(error) = &result {
@@ -489,8 +494,76 @@ impl Rollups {
         Ok(progress)
     }
 
+    async fn player_views(&self, now: DateTime<Utc>) -> Result<Progress, AdminError> {
+        let incomplete = (now - SETTLE).date_naive();
+        let mut conn = self.connection().await?;
+        let stored = rollup::watermark(&mut conn, PLAYER_VIEWS_WATERMARK)
+            .await
+            .context("read the player views watermark")?;
+        let start = match stored {
+            Some(at) => at,
+            None => match rollup::log_floor(&mut conn)
+                .await
+                .context("read the oldest request log partition")?
+            {
+                Some(floor) => floor,
+                None => return Ok(Progress::idle()),
+            },
+        };
+        drop(conn);
+        let mut day = start.date_naive();
+        let mut progress = Progress::idle();
+        for _ in 0..MAX_CHUNKS_PER_PASS {
+            if day >= incomplete {
+                return Ok(progress);
+            }
+            let Some(mut slice) = self.locked_slice().await? else {
+                return Ok(progress.locked());
+            };
+            let written = rollup::roll_player_day(&mut slice, day)
+                .await
+                .context(format!("roll up player views for {day}"))?;
+            rollup::record_player_views_coverage(&mut slice, day_start(day))
+                .await
+                .context("record where player views begin")?;
+            let next = next_day(day);
+            rollup::set_watermark(&mut slice, PLAYER_VIEWS_WATERMARK, day_start(next))
+                .await
+                .context("advance the player views watermark")?;
+            slice.commit().await.context("commit a player views day")?;
+            progress = progress.covering(
+                Span {
+                    from: day_start(day),
+                    to: day_start(next),
+                },
+                Rewritten {
+                    written: written as i64,
+                    removed: 0,
+                },
+            );
+            day = next;
+        }
+        match day >= incomplete {
+            true => Ok(progress),
+            false => Ok(progress.behind()),
+        }
+    }
+
     async fn prune(&self, now: DateTime<Utc>) -> Result<Progress, AdminError> {
         let mut progress = Progress::idle();
+        if let Some(mut slice) = self.locked_slice().await? {
+            let pruned = rollup::prune_player_days(&mut slice, now)
+                .await
+                .context("prune api_player_day")?;
+            slice
+                .commit()
+                .await
+                .context("commit the player views prune")?;
+            progress = progress.counting(Rewritten {
+                written: 0,
+                removed: pruned as i64,
+            });
+        }
         for table in ROLLUP_TABLES {
             for _ in 0..MAX_PRUNE_BATCHES {
                 let Some(mut slice) = self.locked_slice().await? else {
