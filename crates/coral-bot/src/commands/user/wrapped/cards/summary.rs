@@ -105,8 +105,8 @@ pub fn render(s: &WrappedStats, account: usize, skin: Option<&DynamicImage>) -> 
     if let Some((month, _, _)) = best_month(s) {
         facts.push(format!("Best month: {}", MONTH_NAMES[month]));
     }
-    if !s.catches.is_empty() {
-        facts.push(format!("{} cheaters caught", s.catches.len()));
+    if s.tags.active > 0 {
+        facts.push(format!("{} tags still active", number(s.tags.active)));
     }
     centered(canvas, 640, line(facts.join("   "), NamedColor::Gray), 1.4).build()
 }
