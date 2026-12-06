@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 use sqlx::{FromRow, PgConnection, PgPool, Postgres, Transaction};
+use uuid::Uuid;
 
 pub const EVIDENCE_LOCK_NAMESPACE: i32 = 7_210_001;
 
@@ -195,6 +196,28 @@ impl<'a> EvidencePostRepository<'a> {
         Ok(row.map(EvidencePost::from))
     }
 
+    pub async fn replays(&self, thread_id: i64) -> Result<Vec<Uuid>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT replay_id FROM evidence_post_replays WHERE thread_id = $1
+             ORDER BY added_at, replay_id",
+        )
+        .bind(thread_id)
+        .fetch_all(self.pool)
+        .await
+    }
+
+    pub async fn add_replays(&self, thread_id: i64, replays: &[Uuid]) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO evidence_post_replays (thread_id, replay_id)
+             SELECT $1, UNNEST($2::uuid[]) ON CONFLICT DO NOTHING",
+        )
+        .bind(thread_id)
+        .bind(replays)
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn link_target(&self, uuid: &str) -> Result<Option<EvidencePost>, sqlx::Error> {
         let row: Option<PostRow> = sqlx::query_as(&format!(
             "SELECT {POST_COLUMNS} FROM evidence_post WHERE uuid = $1
@@ -343,6 +366,29 @@ mod tests {
 
     fn unique() -> i64 {
         400_000_000_000_000_000 + Utc::now().timestamp_nanos_opt().unwrap() % 1_000_000_000_000
+    }
+
+    #[tokio::test]
+    async fn a_post_lists_each_replay_once_in_the_order_added() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let repo = EvidencePostRepository::new(&pool);
+        let thread_id = unique();
+        repo.insert(NewPost {
+            thread_id,
+            uuid: &format!("{:032x}", unique()),
+            origin: Origin::Coral,
+            status: Some(PostStatus::Pending),
+            title: "Hexze | replays",
+            created_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+        let replay = Uuid::from_u128(unique() as u128);
+        repo.add_replays(thread_id, &[replay]).await.unwrap();
+        repo.add_replays(thread_id, &[replay]).await.unwrap();
+        assert_eq!(repo.replays(thread_id).await.unwrap(), [replay]);
     }
 
     #[tokio::test]

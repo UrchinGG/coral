@@ -149,11 +149,17 @@ async fn classify(ctx: &Context, data: &Data, thread: &GuildThread, uuid: &str) 
     if holds(&["confirmed_cheater"]) {
         return PostStatus::Confirmed;
     }
-    let empty = current_media(ctx, thread.id.get() as i64)
+    let thread_id = thread.id.get() as i64;
+    let no_media = current_media(ctx, thread_id)
         .await
         .map(|media| gallery_files(&media).is_empty())
         .unwrap_or(true);
-    if holds(BASE_TAGS) && empty {
+    let no_replays = EvidencePostRepository::new(data.db.pool())
+        .replays(thread_id)
+        .await
+        .map(|replays| replays.is_empty())
+        .unwrap_or(true);
+    if holds(BASE_TAGS) && no_media && no_replays {
         PostStatus::Pending
     } else {
         PostStatus::Confirmed

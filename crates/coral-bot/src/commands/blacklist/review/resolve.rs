@@ -88,7 +88,7 @@ pub async fn resolve(
     let mut awaiting_confirmation = false;
     if outcome == Outcome::Accept {
         apply_tag(data, &review, &votes, staff).await?;
-        awaiting_confirmation = super::staff_ping::ping_if_media(ctx, data, &review).await;
+        awaiting_confirmation = super::staff_ping::ping_if_evidence(ctx, data, &review).await;
     }
     finish(ctx, data, &review, !awaiting_confirmation).await;
     Ok(true)

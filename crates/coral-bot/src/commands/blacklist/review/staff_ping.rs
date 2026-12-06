@@ -3,13 +3,14 @@ use blacklist::lookup as lookup_tag;
 use serenity::all::*;
 
 use database::{
-    BlacklistRepository, ConfirmState, EvidenceKind, EvidencePostRepository, Review,
-    ReviewGuideRepository, ReviewRepository,
+    BlacklistRepository, ConfirmState, Evidence, EvidenceKind, EvidencePostRepository,
+    ReplayRecordingRepository, Review, ReviewGuideRepository, ReviewRepository,
 };
+use uuid::Uuid;
 
 use super::super::evidence_post::confirm::{Reply, Target, confirm_flow};
-use super::super::evidence_post::convert::Credit;
-use super::super::evidence_post::{self, media::current_media, menu::add_sources, render};
+use super::super::evidence_post::convert::{Conversion, Credit};
+use super::super::evidence_post::{self, menu::add_sources, ops, render};
 use super::REVIEW_TAGS;
 use super::publish::{rerender_post, set_forum_tags};
 use crate::commands::blacklist::tag::get_rank;
@@ -18,7 +19,7 @@ use crate::interact;
 use crate::utils::discord_media::message_media;
 use crate::utils::resolve_username_or_fetch;
 
-const PROMPT: &str = "Accepted with media. Confirm or dismiss it on the post above.";
+const PROMPT: &str = "Accepted with evidence. Confirm or dismiss it on the post above.";
 const ALREADY_HANDLED: &str = "This tag was already confirmed or dismissed";
 const CONFIRMED_TAG: &str = "confirmed_cheater";
 
@@ -29,7 +30,7 @@ enum PlayerState {
     Ready,
 }
 
-pub async fn ping_if_media(ctx: &Context, data: &Data, review: &Review) -> bool {
+pub async fn ping_if_evidence(ctx: &Context, data: &Data, review: &Review) -> bool {
     post_ping(ctx, data, review).await.unwrap_or_else(|e| {
         tracing::warn!(
             "Failed to post the confirm ping in review {}: {e}",
@@ -101,25 +102,42 @@ async fn finish(
     else {
         return reply_error(ctx, component, "The evidence post could not be found").await;
     };
-    let summary = match media_sources(ctx, data, review).await {
-        Ok(sources) => {
-            add_sources(
-                ctx,
-                data,
-                post.thread_id,
-                &sources,
-                staff,
-                Credit::OriginalTagger,
-            )
-            .await
-        }
-        Err(message) => message,
-    };
-    let copied = current_media(ctx, post.thread_id)
-        .await
-        .is_ok_and(|media| media.iter().any(|m| m.in_gallery));
-    let mut lines = vec![summary.lines().collect::<Vec<_>>().join(" ")];
-    if !copied {
+    let evidence = live_evidence(data, review).await?;
+    let mut lines = Vec::new();
+    if evidence.iter().any(|e| e.kind == EvidenceKind::Media) {
+        let summary = match media_sources(ctx, review, &evidence).await {
+            Ok(sources) => {
+                add_sources(
+                    ctx,
+                    data,
+                    post.thread_id,
+                    &sources,
+                    staff,
+                    Credit::OriginalTagger,
+                )
+                .await
+            }
+            Err(message) => message,
+        };
+        lines.push(summary.lines().collect::<Vec<_>>().join(" "));
+    }
+    let replays = recorded_replays(data, &evidence).await?;
+    if !replays.is_empty() {
+        let added = ops::add_replays(
+            ctx,
+            data,
+            post.thread_id,
+            &replays,
+            staff,
+            Credit::OriginalTagger,
+        );
+        lines.push(match added.await {
+            Ok(Conversion::Failed(cause)) => format!("The tag could not be confirmed. {cause}"),
+            Ok(_) => format!("Added {} recorded replay(s).", replays.len()),
+            Err(e) => e.to_string(),
+        });
+    }
+    if !is_confirmed(data, &target.uuid).await? {
         lines.push("The tag is not confirmed yet. Finish with Add Media on the post.".to_string());
     }
     let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
@@ -170,13 +188,11 @@ async fn post_ping(ctx: &Context, data: &Data, review: &Review) -> Result<bool> 
     if !REVIEW_TAGS.contains(&revision.tag_type.as_str()) {
         return Ok(false);
     }
-    let has_media = repo
-        .evidence(review.id, revision.revision)
-        .await?
-        .iter()
-        .any(|e| e.kind == EvidenceKind::Media);
+    let evidence = repo.evidence(review.id, revision.revision).await?;
+    let has_evidence = evidence.iter().any(|e| e.kind == EvidenceKind::Media)
+        || !recorded_replays(data, &evidence).await?.is_empty();
     let uuid = evidence_post::normalize(&review.player_uuid);
-    if !has_media
+    if !has_evidence
         || is_confirmed(data, &uuid).await?
         || EvidencePostRepository::new(data.db.pool())
             .canonical(&uuid)
@@ -242,23 +258,31 @@ async fn set_thread_closed(ctx: &Context, thread: ThreadId, closed: bool) {
     }
 }
 
+async fn live_evidence(data: &Data, review: &Review) -> Result<Vec<Evidence>> {
+    let repo = ReviewRepository::new(data.db.pool());
+    let Some(revision) = repo.live_revision(review.id).await? else {
+        return Ok(Vec::new());
+    };
+    Ok(repo.evidence(review.id, revision.revision).await?)
+}
+
+async fn recorded_replays(data: &Data, evidence: &[Evidence]) -> Result<Vec<Uuid>> {
+    let cited: Vec<Uuid> = evidence
+        .iter()
+        .filter(|e| e.kind == EvidenceKind::Replay)
+        .filter_map(|e| e.replay_id.as_deref()?.parse().ok())
+        .collect();
+    Ok(ReplayRecordingRepository::new(data.db.pool())
+        .ready_among(&cited)
+        .await?)
+}
+
 async fn media_sources(
     ctx: &Context,
-    data: &Data,
     review: &Review,
+    evidence: &[Evidence],
 ) -> Result<Vec<(String, String)>, String> {
     let unreadable = || "The review's media could not be read, so nothing was added.".to_string();
-    let repo = ReviewRepository::new(data.db.pool());
-    let revision = repo
-        .live_revision(review.id)
-        .await
-        .ok()
-        .flatten()
-        .ok_or_else(unreadable)?;
-    let evidence = repo
-        .evidence(review.id, revision.revision)
-        .await
-        .map_err(|_| unreadable())?;
     let thread_id = review.thread_id.ok_or_else(unreadable)? as u64;
     let posted = message_media(
         &ctx.http,

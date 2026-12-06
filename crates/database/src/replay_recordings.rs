@@ -43,6 +43,13 @@ pub struct ReplayRecordingRepository<'a> {
     pool: &'a PgPool,
 }
 
+pub fn suspect_watch_url(replay_id: &str, suspect_uuid: &str) -> String {
+    format!(
+        "{WATCH_PAGE}?id={replay_id}&suspect={}",
+        suspect_uuid.replace('-', "")
+    )
+}
+
 impl ReplayRecording {
     pub fn may_be_opened_by(&self, rank: &str) -> bool {
         let place = |rank: &str| RANKS.iter().position(|known| *known == rank);
@@ -307,6 +314,20 @@ impl<'a> ReplayRecordingRepository<'a> {
         .await
     }
 
+    pub async fn ready_among(&self, replays: &[Uuid]) -> Result<Vec<Uuid>, sqlx::Error> {
+        let ready: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT replay_id FROM replay_recordings WHERE replay_id = ANY($1) AND state = 'ready'",
+        )
+        .bind(replays)
+        .fetch_all(self.pool)
+        .await?;
+        Ok(replays
+            .iter()
+            .copied()
+            .filter(|replay| ready.contains(replay))
+            .collect())
+    }
+
     pub async fn set_progress(
         &self,
         replay_id: Uuid,
@@ -441,6 +462,26 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_finished_recordings_count_as_ready() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let _queue = QUEUE.lock().await;
+        let repo = ReplayRecordingRepository::new(&pool);
+        let (finished, waiting, unknown) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        for replay in [finished, waiting] {
+            repo.enqueue(replay, 45, false).await.unwrap();
+        }
+        repo.mark_ready(finished, 1_000, 10).await.unwrap();
+        assert_eq!(
+            repo.ready_among(&[unknown, waiting, finished])
+                .await
+                .unwrap(),
+            [finished]
+        );
     }
 
     #[tokio::test]

@@ -12,6 +12,7 @@ use database::{
 };
 
 use super::super::channel::{format_ign, format_tag_block};
+use super::super::evidence_post::render::watch_row;
 use super::community::{ADD, DISMISS};
 use super::{
     EVIDENCE_VOTES_NEEDED, Loaded, REVIEW_TAGS, REVISION_VOTES_NEEDED, custom_id, custom_id_with,
@@ -280,9 +281,7 @@ pub fn public_post(
     if let Some(gallery) = media_gallery(&loaded.evidence, urls) {
         parts.push(gallery);
     }
-    if let Some(replays) = replay_lines(&loaded.evidence) {
-        parts.push(text(replays));
-    }
+    parts.extend(replay_rows(&loaded.evidence, &review.player_uuid));
     parts.push(tag_card(loaded, &face));
     if let Some(at) = state.edited_at {
         parts.push(text(format!("-# Edited <t:{}:R>", at.timestamp())));
@@ -621,13 +620,18 @@ fn media_gallery(
         .then(|| CreateContainerComponent::MediaGallery(CreateMediaGallery::new(items)))
 }
 
-fn replay_lines(evidence: &[Evidence]) -> Option<String> {
-    let lines: Vec<String> = evidence
+fn replay_rows(
+    evidence: &[Evidence],
+    suspect_uuid: &str,
+) -> Vec<CreateContainerComponent<'static>> {
+    evidence
         .iter()
         .filter(|e| e.kind == EvidenceKind::Replay)
-        .map(replay_line)
-        .collect();
-    (!lines.is_empty()).then(|| lines.join("\n"))
+        .map(|piece| {
+            let replay_id = piece.replay_id.as_deref().unwrap_or_default();
+            watch_row(piece_line(piece), replay_id, suspect_uuid)
+        })
+        .collect()
 }
 
 fn evidence_list(evidence: &[Evidence]) -> Option<String> {

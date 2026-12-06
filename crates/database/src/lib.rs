@@ -64,7 +64,7 @@ pub use plugin_registry::{
 };
 pub use pool::{Database, PoolSettings};
 pub use recorder::{RecorderAccount, RecorderProxy, RecorderRepository, RecorderState};
-pub use replay_recordings::{ReplayRecording, ReplayRecordingRepository};
+pub use replay_recordings::{ReplayRecording, ReplayRecordingRepository, suspect_watch_url};
 pub use review_guide::{ReviewGuideConfig, ReviewGuideRepository};
 pub use review_rules::{ReviewRules, ReviewRulesRepository};
 pub use reviews::{

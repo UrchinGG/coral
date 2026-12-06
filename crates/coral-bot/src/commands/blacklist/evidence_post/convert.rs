@@ -27,7 +27,7 @@ pub async fn run(
     conn: &mut PgConnection,
     data: &Data,
     post: &EvidencePost,
-    has_media: bool,
+    has_evidence: bool,
     actor: u64,
     credit: Credit,
 ) -> anyhow::Result<Conversion> {
@@ -40,7 +40,7 @@ pub async fn run(
         set_status(conn, post.thread_id, PostStatus::Confirmed).await?;
         return Ok(Conversion::AlreadyConfirmed);
     }
-    if !has_media {
+    if !has_evidence {
         return Ok(Conversion::NotApplicable);
     }
     let base = tags.iter().find(|t| {

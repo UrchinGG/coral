@@ -2,7 +2,8 @@ use std::collections::HashMap;
 
 use serenity::all::*;
 
-use database::EvidencePost;
+use database::{EvidencePost, EvidencePostRepository};
+use uuid::Uuid;
 
 use super::render::{self, Refs, TagView};
 use super::{FACE_FILENAME, face_attachment};
@@ -89,6 +90,10 @@ pub async fn edit_post(
     change: Change,
 ) -> Result<EditReport, EditError> {
     let current = current_media(ctx, post.thread_id).await?;
+    let replays = EvidencePostRepository::new(data.db.pool())
+        .replays(post.thread_id)
+        .await
+        .map_err(|e| EditError::Unreadable(e.to_string()))?;
     let gallery: Vec<&MessageMedia> = current.iter().filter(|m| m.in_gallery).collect();
     let face = current.iter().find(|m| !m.in_gallery);
     let rewrites_files = !matches!(change, Change::Rerender);
@@ -121,6 +126,7 @@ pub async fn edit_post(
                     .map(|f| format!("attachment://{}", f.filename)),
             )
             .collect(),
+        replays: replays.clone(),
         face: face.map_or_else(
             || format!("attachment://{FACE_FILENAME}"),
             |f| f.url.clone(),
@@ -148,6 +154,7 @@ pub async fn edit_post(
             view,
             username,
             tag,
+            replays: &replays,
         };
         verify(
             ctx,
@@ -168,6 +175,7 @@ struct Page<'a> {
     view: View,
     username: &'a str,
     tag: &'a TagView,
+    replays: &'a [Uuid],
 }
 
 fn render_view(
@@ -259,6 +267,7 @@ async fn verify(
                     .map_or_else(|| format!("attachment://{f}"), |url| url.to_string())
             })
             .collect(),
+        replays: page.replays.to_vec(),
         face: after_face.map_or_else(
             || format!("attachment://{FACE_FILENAME}"),
             |m| m.url.clone(),

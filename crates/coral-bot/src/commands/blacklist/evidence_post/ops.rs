@@ -1,4 +1,5 @@
 use serenity::all::*;
+use uuid::Uuid;
 
 use database::{EvidencePost, EvidencePostRepository, Origin, PostStatus, get_locked, set_status};
 
@@ -137,6 +138,54 @@ pub async fn upload(
     }
     tx.commit().await?;
     Ok(UploadResult { report, conversion })
+}
+
+pub async fn add_replays(
+    ctx: &Context,
+    data: &Data,
+    thread_id: i64,
+    replays: &[Uuid],
+    actor: u64,
+    credit: Credit,
+) -> Result<Conversion, OpError> {
+    let repo = EvidencePostRepository::new(data.db.pool());
+    let post = repo.get(thread_id).await?.ok_or(OpError::NoPost)?;
+    let mut tx = repo.begin_locked(&post.uuid).await?;
+    let post = get_locked(&mut tx, thread_id)
+        .await?
+        .ok_or(OpError::NoPost)?;
+    if post.origin != Origin::Coral {
+        return Err(OpError::NoPost);
+    }
+    if post.status == Some(PostStatus::Archived) {
+        return Err(OpError::Archived);
+    }
+    if super::reopen_if_idle(ctx, thread_id).await != super::ThreadState::Open {
+        return Err(OpError::Archived);
+    }
+    repo.add_replays(thread_id, replays).await?;
+    let conversion = convert::run(&mut tx, data, &post, !replays.is_empty(), actor, credit)
+        .await
+        .map_err(OpError::Database)?;
+    let post = get_locked(&mut tx, thread_id)
+        .await?
+        .ok_or(OpError::NoPost)?;
+    let username = username(data, &post).await;
+    let tag = render::tag_view(ctx, data, &post)
+        .await
+        .map_err(OpError::Database)?;
+    edit_post(
+        ctx,
+        data,
+        &post,
+        &username,
+        &tag,
+        View::Live,
+        Change::Rerender,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(conversion)
 }
 
 pub async fn remove(

@@ -1,13 +1,15 @@
 use blacklist::{EMOTE_EVIDENCE, EMOTE_NO_EVIDENCE};
 use serenity::all::*;
+use uuid::Uuid;
 
-use database::{BlacklistRepository, EvidencePost};
+use database::{BlacklistRepository, EvidencePost, suspect_watch_url};
 
 use super::super::channel::{format_added_line, format_reviewed_line, format_tag_block};
 use super::FACE_FILENAME;
 use crate::framework::Data;
 use crate::utils::{format_uuid_dashed, sanitize_reason, separator, text};
 
+const WATCH_LABEL: &str = "Watch";
 const REVIEW_TAGS: &[&str] = &["confirmed_cheater", "blatant_cheater", "closet_cheater"];
 
 pub struct TagView {
@@ -61,11 +63,12 @@ pub fn live(
     );
     let mut parts = vec![text(format!(
         "## {} Evidence — `{username}`",
-        header_emote(&refs.gallery)
+        header_emote(refs)
     ))];
-    match gallery(&refs.gallery) {
-        Some(gallery) => parts.push(gallery),
-        None => parts.push(text("-# No evidence added yet")),
+    parts.extend(gallery(&refs.gallery));
+    parts.extend(replay_rows(&refs.replays, uuid));
+    if !refs.has_evidence() {
+        parts.push(text("-# No evidence added yet"));
     }
     parts.push(face_section_with(
         format!("{block}\n-# UUID: {}", format_uuid_dashed(uuid)),
@@ -95,14 +98,13 @@ pub fn archived(username: &str, uuid: &str, refs: &Refs) -> Vec<CreateComponent<
     let mut parts = vec![face_section_with(
         format!(
             "## {} Evidence — `{username}` (Archived)\n-# UUID: {}",
-            header_emote(&refs.gallery),
+            header_emote(refs),
             format_uuid_dashed(uuid)
         ),
         &refs.face,
     )];
-    if let Some(gallery) = gallery(&refs.gallery) {
-        parts.push(gallery);
-    }
+    parts.extend(gallery(&refs.gallery));
+    parts.extend(replay_rows(&refs.replays, uuid));
     parts.push(history_row(uuid));
     parts.push(separator());
     vec![CreateComponent::Container(CreateContainer::new(parts))]
@@ -110,6 +112,7 @@ pub fn archived(username: &str, uuid: &str, refs: &Refs) -> Vec<CreateComponent<
 
 pub struct Refs {
     pub gallery: Vec<String>,
+    pub replays: Vec<Uuid>,
     pub face: String,
 }
 
@@ -117,8 +120,13 @@ impl Refs {
     pub fn fresh() -> Self {
         Self {
             gallery: Vec::new(),
+            replays: Vec::new(),
             face: format!("attachment://{FACE_FILENAME}"),
         }
+    }
+
+    fn has_evidence(&self) -> bool {
+        !self.gallery.is_empty() || !self.replays.is_empty()
     }
 }
 
@@ -137,12 +145,22 @@ fn face_section_with(content: String, face: &str) -> CreateContainerComponent<'s
     ))
 }
 
-fn header_emote(files: &[String]) -> &'static str {
-    if files.is_empty() {
-        EMOTE_NO_EVIDENCE
-    } else {
+fn header_emote(refs: &Refs) -> &'static str {
+    if refs.has_evidence() {
         EMOTE_EVIDENCE
+    } else {
+        EMOTE_NO_EVIDENCE
     }
+}
+
+fn replay_rows(replays: &[Uuid], uuid: &str) -> Vec<CreateContainerComponent<'static>> {
+    replays
+        .iter()
+        .map(|replay| {
+            let replay_id = replay.to_string();
+            watch_row(format!("`/replay {replay_id}`"), &replay_id, uuid)
+        })
+        .collect()
 }
 
 fn gallery(files: &[String]) -> Option<CreateContainerComponent<'static>> {
@@ -160,6 +178,21 @@ fn history_row(uuid: &str) -> CreateContainerComponent<'static> {
             .label("Tag History")
             .style(ButtonStyle::Secondary),
     ]))
+}
+
+pub fn watch_row(
+    line: String,
+    replay_id: &str,
+    suspect_uuid: &str,
+) -> CreateContainerComponent<'static> {
+    CreateContainerComponent::Section(CreateSection::new(
+        vec![CreateSectionComponent::TextDisplay(CreateTextDisplay::new(
+            line,
+        ))],
+        CreateSectionAccessory::Button(
+            CreateButton::new_link(suspect_watch_url(replay_id, suspect_uuid)).label(WATCH_LABEL),
+        ),
+    ))
 }
 
 pub fn notice(
