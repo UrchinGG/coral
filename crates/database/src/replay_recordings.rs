@@ -5,6 +5,7 @@ use uuid::Uuid;
 const COLUMNS: &str = "replay_id, requested_by, public, share_key, state, state_detail, account_id, attempts, \
      needs_rank_above, duration_ms, size_bytes, queued_at, started_at, finished_at";
 const RANK_ORDER: &str = "ARRAY['none', 'vip', 'vip_plus', 'mvp', 'mvp_plus', 'mvp_plus_plus']";
+const VIEWING_MINUTES: &str = "CASE $2 WHEN 'none' THEN 30 WHEN 'vip' THEN 1440 WHEN 'vip_plus' THEN 2880 WHEN 'mvp' THEN 4320 END";
 const WATCH_PAGE: &str = "https://urchin.gg/replays";
 const DASHED_UUID: &str = "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$";
 
@@ -93,15 +94,15 @@ impl<'a> ReplayRecordingRepository<'a> {
                  ORDER BY replay_id, added_at
              ),
              placed AS (
-                 SELECT replay_id, added_by,
+                 SELECT replay_id, added_by, added_at,
                         ROW_NUMBER() OVER (PARTITION BY added_by ORDER BY added_at) AS place,
                         (SELECT COUNT(*) FROM replay_recordings r
                          WHERE r.requested_by = fresh.added_by
                            AND r.state IN ('queued', 'recording')) AS waiting
                  FROM fresh
              )
-             INSERT INTO replay_recordings (replay_id, requested_by, public)
-             SELECT replay_id, added_by, TRUE FROM placed WHERE place + waiting <= $2
+             INSERT INTO replay_recordings (replay_id, requested_by, public, played_before)
+             SELECT replay_id, added_by, TRUE, added_at FROM placed WHERE place + waiting <= $2
              ON CONFLICT (replay_id) DO NOTHING"
         ))
         .bind(added_within_days)
@@ -126,7 +127,10 @@ impl<'a> ReplayRecordingRepository<'a> {
                    AND (needs_rank_above IS NULL
                         OR array_position({RANK_ORDER}, $2)
                            > array_position({RANK_ORDER}, needs_rank_above))
-                 ORDER BY queued_at LIMIT 1 FOR UPDATE SKIP LOCKED
+                   AND COALESCE(
+                       played_before > NOW() - make_interval(mins => {VIEWING_MINUTES}), TRUE
+                   )
+                 ORDER BY played_before LIMIT 1 FOR UPDATE SKIP LOCKED
              )
              RETURNING {COLUMNS}"
         ))
@@ -433,6 +437,53 @@ mod tests {
 
         sqlx::query("DELETE FROM replay_recordings WHERE replay_id = $1")
             .bind(replay)
+            .execute(&pool)
+            .await
+            .unwrap();
+        accounts.remove_account(account.id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_bot_claims_the_oldest_replay_its_rank_can_still_open() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let _whole_queue = QUEUE.lock().await;
+        let repo = ReplayRecordingRepository::new(&pool);
+        let accounts = RecorderRepository::new(&pool);
+        let account = accounts.request_account(43).await.unwrap();
+        sqlx::query("UPDATE replay_recordings SET retry_at = NOW() + INTERVAL '1 day' WHERE state = 'queued'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut replays = Vec::new();
+        for hours_old in [1, 12, 30, 80] {
+            let replay = Uuid::new_v4();
+            repo.enqueue(replay, 43, false).await.unwrap();
+            sqlx::query(
+                "UPDATE replay_recordings SET played_before = NOW() - make_interval(hours => $2)
+                 WHERE replay_id = $1",
+            )
+            .bind(replay)
+            .bind(hours_old)
+            .execute(&pool)
+            .await
+            .unwrap();
+            replays.push(replay);
+        }
+        let [fresh, half_day, over_a_day, over_three_days] = replays[..] else {
+            unreachable!()
+        };
+
+        let claim = async |rank| repo.claim(account.id, rank).await.unwrap();
+        assert_eq!(claim("none").await, None);
+        assert_eq!(claim("vip").await.unwrap().replay_id, half_day);
+        assert_eq!(claim("vip_plus").await.unwrap().replay_id, over_a_day);
+        assert_eq!(claim("mvp").await.unwrap().replay_id, fresh);
+        assert_eq!(claim("mvp").await, None);
+        assert_eq!(claim("mvp_plus").await.unwrap().replay_id, over_three_days);
+
+        sqlx::query("DELETE FROM replay_recordings WHERE requested_by = 43")
             .execute(&pool)
             .await
             .unwrap();
