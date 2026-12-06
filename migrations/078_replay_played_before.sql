@@ -1,4 +1,6 @@
-ALTER TABLE replay_recordings ADD COLUMN played_before TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE replay_recordings
+    ADD COLUMN played_before TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    ADD COLUMN recorded_ms INTEGER[] NOT NULL DEFAULT '{}';
 
 UPDATE replay_recordings r
 SET played_before = cited.first_cited

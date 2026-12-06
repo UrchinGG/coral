@@ -26,7 +26,7 @@ const PROXY_REMOVE_ACTION: &str = "recorder_proxy_remove";
 const RECORD_ACTION: &str = "replay_recording_request";
 const RETRY_ACTION: &str = "replay_recording_retry";
 const ACCESS_ACTION: &str = "replay_recording_access";
-const RECENT_RECORDINGS: i64 = 50;
+const RECORDINGS_SHOWN_AT_LEAST: i64 = 10;
 const ONLINE_STATES: [RecorderState; 2] = [RecorderState::Ready, RecorderState::Busy];
 const MAX_ADDRESS_CHARS: usize = 255;
 const MAX_NOTE_CHARS: usize = 200;
@@ -82,6 +82,7 @@ struct RecordingView {
     state: String,
     state_detail: String,
     duration_ms: Option<i32>,
+    recorded_ms: Vec<i32>,
     #[serde(serialize_with = "serde_ts::micros")]
     queued_at: DateTime<Utc>,
     #[serde(serialize_with = "serde_ts::micros_opt")]
@@ -165,6 +166,7 @@ impl From<ReplayRecording> for RecordingView {
             state: recording.state,
             state_detail: recording.state_detail,
             duration_ms: recording.duration_ms,
+            recorded_ms: recording.recorded_ms,
             queued_at: recording.queued_at,
             finished_at: recording.finished_at,
         }
@@ -357,7 +359,7 @@ async fn list_recordings(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<RecordingView>>, AdminError> {
     let recordings = ReplayRecordingRepository::new(state.db.pool())
-        .recent(RECENT_RECORDINGS)
+        .queue_and_latest(RECORDINGS_SHOWN_AT_LEAST)
         .await?;
     Ok(Json(
         recordings.into_iter().map(RecordingView::from).collect(),

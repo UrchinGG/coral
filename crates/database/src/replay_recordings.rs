@@ -3,7 +3,7 @@ use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
 const COLUMNS: &str = "replay_id, requested_by, public, share_key, state, state_detail, account_id, attempts, \
-     needs_rank_above, duration_ms, size_bytes, played_before, queued_at, started_at, finished_at";
+     needs_rank_above, duration_ms, size_bytes, played_before, recorded_ms, queued_at, started_at, finished_at";
 const RANK_ORDER: &str = "ARRAY['none', 'vip', 'vip_plus', 'mvp', 'mvp_plus', 'mvp_plus_plus']";
 const VIEWING_MINUTES: &str = "CASE $2 WHEN 'none' THEN 30 WHEN 'vip' THEN 1440 WHEN 'vip_plus' THEN 2880 WHEN 'mvp' THEN 4320 END";
 const RANKS: [&str; 6] = [
@@ -33,6 +33,7 @@ pub struct ReplayRecording {
     pub duration_ms: Option<i32>,
     pub size_bytes: Option<i64>,
     pub played_before: DateTime<Utc>,
+    pub recorded_ms: Vec<i32>,
     pub queued_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
@@ -146,7 +147,7 @@ impl<'a> ReplayRecordingRepository<'a> {
         sqlx::query_as(&format!(
             "UPDATE replay_recordings
              SET state = 'recording', state_detail = '', account_id = $1,
-                 attempts = attempts + 1, started_at = NOW()
+                 attempts = attempts + 1, started_at = NOW(), recorded_ms = '{{}}'
              WHERE replay_id = (
                  SELECT replay_id FROM replay_recordings
                  WHERE state = 'queued' AND retry_at <= NOW()
@@ -306,11 +307,44 @@ impl<'a> ReplayRecordingRepository<'a> {
         .await
     }
 
-    pub async fn recent(&self, limit: i64) -> Result<Vec<ReplayRecording>, sqlx::Error> {
+    pub async fn set_progress(
+        &self,
+        replay_id: Uuid,
+        duration_ms: i32,
+        recorded_ms: &[i32],
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE replay_recordings SET duration_ms = $2, recorded_ms = $3
+             WHERE replay_id = $1 AND state = 'recording'",
+        )
+        .bind(replay_id)
+        .bind(duration_ms)
+        .bind(recorded_ms)
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn queue_and_latest(
+        &self,
+        at_least: i64,
+    ) -> Result<Vec<ReplayRecording>, sqlx::Error> {
         sqlx::query_as(&format!(
-            "SELECT {COLUMNS} FROM replay_recordings ORDER BY queued_at DESC LIMIT $1"
+            "WITH waiting AS (
+                 SELECT {COLUMNS} FROM replay_recordings WHERE state IN ('queued', 'recording')
+             ),
+             settled AS (
+                 SELECT {COLUMNS} FROM replay_recordings
+                 WHERE state NOT IN ('queued', 'recording')
+                 ORDER BY COALESCE(finished_at, queued_at) DESC
+                 LIMIT GREATEST($1 - (SELECT COUNT(*) FROM waiting), 0)
+             )
+             SELECT * FROM (SELECT * FROM waiting UNION ALL SELECT * FROM settled) listed
+             ORDER BY array_position(ARRAY['recording', 'queued'], state),
+                      CASE WHEN state = 'queued' THEN played_before END,
+                      COALESCE(finished_at, started_at, queued_at) DESC"
         ))
-        .bind(limit)
+        .bind(at_least)
         .fetch_all(self.pool)
         .await
     }
@@ -463,6 +497,46 @@ mod tests {
 
         sqlx::query("DELETE FROM replay_recordings WHERE replay_id = $1")
             .bind(replay)
+            .execute(&pool)
+            .await
+            .unwrap();
+        accounts.remove_account(account.id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_listing_shows_the_whole_queue_and_fills_up_with_the_latest_settled() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let _whole_queue = QUEUE.lock().await;
+        let repo = ReplayRecordingRepository::new(&pool);
+        let accounts = RecorderRepository::new(&pool);
+        let account = accounts.request_account(44).await.unwrap();
+        sqlx::query("DELETE FROM replay_recordings")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut replays = Vec::new();
+        for _ in 0..6 {
+            let replay = Uuid::new_v4();
+            repo.enqueue(replay, 44, false).await.unwrap();
+            replays.push(replay);
+        }
+        for settled in &replays[..3] {
+            repo.mark_ready(*settled, 60_000, 1).await.unwrap();
+        }
+        let recording = repo.claim(account.id, "vip").await.unwrap().unwrap();
+        repo.set_progress(recording.replay_id, 60_000, &[0, 5_000])
+            .await
+            .unwrap();
+
+        let listed = repo.queue_and_latest(5).await.unwrap();
+        let states: Vec<&str> = listed.iter().map(|listed| listed.state.as_str()).collect();
+        assert_eq!(states, ["recording", "queued", "queued", "ready", "ready"]);
+        assert_eq!(listed[0].recorded_ms, [0, 5_000]);
+        assert_eq!(repo.queue_and_latest(1).await.unwrap().len(), 3);
+
+        sqlx::query("DELETE FROM replay_recordings WHERE requested_by = 44")
             .execute(&pool)
             .await
             .unwrap();

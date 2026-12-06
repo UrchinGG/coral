@@ -97,6 +97,9 @@ pub async fn serve(server: String) -> Outcome<()> {
             eprintln!("could not sweep the recording queue: {error}");
         }
         ticks = ticks.wrapping_add(1);
+        if let Err(error) = service.publish_progress().await {
+            eprintln!("could not publish recording progress: {error}");
+        }
         match service.accounts().accounts().await {
             Ok(accounts) => reconcile(&service, &mut bots, accounts),
             Err(error) => eprintln!("could not read the recorder accounts: {error}"),
@@ -164,6 +167,19 @@ impl Service {
             .enqueue_from_reviews(REVIEW_WINDOW_DAYS, WAITING_PER_SUBMITTER)
             .await?;
         queue.requeue_abandoned(ABANDONED_AFTER_HOURS).await?;
+        Ok(())
+    }
+
+    async fn publish_progress(&self) -> Outcome<()> {
+        for recorded in self.splitting.recorded() {
+            self.queue()
+                .set_progress(
+                    recorded.replay_id,
+                    recorded.duration_ms as i32,
+                    &recorded.spans_ms,
+                )
+                .await?;
+        }
         Ok(())
     }
 

@@ -109,6 +109,21 @@ import Admin from "@/layouts/Admin.astro";
     }
   }
 
+  #recorder .progress {
+    position: relative;
+    height: 8px;
+    border-radius: 4px;
+    background: var(--color-border);
+    overflow: hidden;
+
+    & > i {
+      position: absolute;
+      inset-block: 0;
+      background: var(--color-success);
+      transition: width 3s linear;
+    }
+  }
+
   #recorder .bot-actions {
     display: flex;
     gap: 8px;
@@ -158,6 +173,7 @@ import Admin from "@/layouts/Admin.astro";
     state: string;
     state_detail: string;
     duration_ms: number | null;
+    recorded_ms: number[];
     queued_at: string;
     finished_at: string | null;
   }
@@ -173,7 +189,8 @@ import Admin from "@/layouts/Admin.astro";
   const NO_LABELS = { discord: {}, minecraft: {} };
   const SIGNING_IN = ["sign_in_requested", "awaiting_approval"];
   const ONLINE = ["ready", "busy"];
-  const SIGN_IN_POLL_MS = 3_000;
+  const LIVE_POLL_MS = 3_000;
+  const PROGRESS_ID = "progress-";
   const IDLE_POLL_MS = 15_000;
   const REDRAW_MS = 60_000;
   const REQUESTING_CODE = "Requesting a sign-in code…";
@@ -192,6 +209,7 @@ import Admin from "@/layouts/Admin.astro";
     root.querySelector<T>(`[data-${name}]`)!;
   let poll: ReturnType<typeof setTimeout>;
   let owner = false;
+  let recording = false;
   let botNames = new Map<number, string>();
   const drawn = new Map<string, string>();
 
@@ -380,10 +398,15 @@ import Admin from "@/layouts/Admin.astro";
         className: RECORDING_CLASS[recording.state] ?? "dim",
         textContent: titleCase(recording.state),
       }),
-      el("span", {
-        className: "dim",
-        textContent: recording.state_detail || length,
-      }),
+      recording.state === "recording" && recording.duration_ms
+        ? el("span", {
+            className: "progress",
+            id: `${PROGRESS_ID}${recording.replay_id}`,
+          })
+        : el("span", {
+            className: "dim",
+            textContent: recording.state_detail || length,
+          }),
       el("span", {
         className: "dim",
         textContent: ago(recording.finished_at ?? recording.queued_at),
@@ -421,15 +444,33 @@ import Admin from "@/layouts/Admin.astro";
     );
   }
 
+  function paintProgress({ replay_id, duration_ms, recorded_ms }: Recording) {
+    const bar = document.getElementById(`${PROGRESS_ID}${replay_id}`);
+    if (!bar || !duration_ms) return;
+    const share = (ms: number) => `${Math.min(100, (ms / duration_ms) * 100)}%`;
+    for (let index = 0; index * 2 < recorded_ms.length; index += 1) {
+      const [from, to] = recorded_ms.slice(index * 2, index * 2 + 2);
+      const span = bar.children[index] ?? bar.appendChild(el("i", {}));
+      Object.assign((span as HTMLElement).style, {
+        left: share(from),
+        width: share(to - from),
+      });
+    }
+    while (bar.children.length * 2 > recorded_ms.length)
+      bar.lastChild?.remove();
+  }
+
   async function refreshRecordings() {
     const recordings = await load<Recording[]>("/recorder/recordings");
+    recording = recordings.some(({ state }) => state === "recording");
     table(
       "recordings",
-      recordings,
+      recordings.map((shown) => ({ ...shown, recorded_ms: [] })),
       head("recording", ["Replay", "State", "Detail", "When", "Access"]),
       recordings.map(recordingRow),
       "Nothing has been recorded yet.",
     );
+    recordings.forEach(paintProgress);
   }
 
   async function refreshProxies() {
@@ -475,7 +516,8 @@ import Admin from "@/layouts/Admin.astro";
     if (requesting) part("status").textContent = REQUESTING_CODE;
     else if (part("status").textContent === REQUESTING_CODE)
       part("status").textContent = "";
-    poll = setTimeout(refresh, signingIn ? SIGN_IN_POLL_MS : IDLE_POLL_MS);
+    const live = signingIn || recording;
+    poll = setTimeout(refresh, live ? LIVE_POLL_MS : IDLE_POLL_MS);
   }
 
   part("add").addEventListener("click", async () => {

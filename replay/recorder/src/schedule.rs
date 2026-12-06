@@ -1,9 +1,8 @@
-pub const MAX_BOTS_PER_REPLAY: usize = 4;
 pub const OVERLAP_MS: u32 = 10_000;
 pub const MIN_JOIN_MS: u32 = 3_000;
 
 const STARTUP_MS: u32 = 8_000;
-const MIN_SPLIT_MS: u32 = 60_000;
+const MIN_STRETCH_MS: u32 = 20_000;
 const CLOCK_STEP_MS: u32 = 1_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,18 +45,16 @@ impl Stretch {
 }
 
 pub fn choose_split(stretches: &[Stretch], duration_ms: u32) -> Option<Split> {
-    if stretches.len() >= MAX_BOTS_PER_REPLAY {
-        return None;
-    }
     let (index, longest) = stretches
         .iter()
         .enumerate()
-        .filter(|(_, stretch)| stretch.remaining_ms(duration_ms) >= MIN_SPLIT_MS)
         .max_by_key(|(_, stretch)| stretch.remaining_ms(duration_ms))?;
     let end = longest.to_ms.unwrap_or(duration_ms);
     let at_ms = (longest.position() + end + STARTUP_MS) / 2;
     let from_ms = at_ms.checked_sub(OVERLAP_MS)?;
-    if from_ms <= longest.position() || at_ms + OVERLAP_MS >= end {
+    let each_records_enough =
+        at_ms >= longest.position() + MIN_STRETCH_MS && end >= at_ms + MIN_STRETCH_MS;
+    if from_ms <= longest.position() || !each_records_enough {
         return None;
     }
     Some(Split {
@@ -157,13 +154,19 @@ mod tests {
     }
 
     #[test]
-    fn short_remainders_and_full_replays_are_not_split() {
-        assert_eq!(
-            choose_split(&[playing(0, None, 550_000)], TEN_MINUTES),
-            None
-        );
-        let four = [playing(0, None, 0); MAX_BOTS_PER_REPLAY];
-        assert_eq!(choose_split(&four, TEN_MINUTES), None);
+    fn a_bot_only_joins_when_both_halves_record_twenty_seconds() {
+        let with_left =
+            |left_ms| choose_split(&[playing(0, None, TEN_MINUTES - left_ms)], TEN_MINUTES);
+        assert_eq!(with_left(47_000), None);
+        let split = with_left(48_000).unwrap();
+        assert_eq!(TEN_MINUTES - split.at_ms, MIN_STRETCH_MS);
+        assert_eq!(choose_split(&[], TEN_MINUTES), None);
+    }
+
+    #[test]
+    fn any_number_of_bots_may_share_a_replay() {
+        let crowded = [playing(0, None, 0); 12];
+        assert!(choose_split(&crowded, TEN_MINUTES).is_some());
     }
 
     #[test]

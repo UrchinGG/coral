@@ -26,6 +26,12 @@ pub enum Progress {
     Complete,
 }
 
+pub struct Recorded {
+    pub replay_id: Uuid,
+    pub duration_ms: u32,
+    pub spans_ms: Vec<i32>,
+}
+
 pub struct Pieces {
     pub in_order: Vec<Vec<TimedPacket>>,
     pub duration_ms: u32,
@@ -158,6 +164,18 @@ impl Splitting {
         }
     }
 
+    pub fn recorded(&self) -> Vec<Recorded> {
+        let replays = self.replays();
+        let recorded = |shared: &Shared| {
+            Some(Recorded {
+                replay_id: shared.recording.replay_id,
+                duration_ms: shared.known_duration()?,
+                spans_ms: shared.spans_ms(),
+            })
+        };
+        replays.values().filter_map(recorded).collect()
+    }
+
     pub fn close(&self, replay_id: Uuid) -> Option<Pieces> {
         let shared = self.replays().remove(&replay_id)?;
         let covered: Vec<Covered> = shared.pieces.iter().map(|piece| piece.covered).collect();
@@ -211,6 +229,21 @@ impl Shared {
             .or_else(|| self.stretches.iter().find_map(playing))
     }
 
+    fn spans_ms(&self) -> Vec<i32> {
+        let finished = self.pieces.iter().map(|piece| piece.covered);
+        let playing = self.stretches.iter().filter_map(|running| {
+            let coverage = (*running.remote.coverage.borrow())?;
+            Some(Covered {
+                start_ms: coverage.start_clock_ms,
+                end_ms: coverage.end_clock_ms,
+            })
+        });
+        finished
+            .chain(playing)
+            .flat_map(|span| [span.start_ms as i32, span.end_ms as i32])
+            .collect()
+    }
+
     fn planned(&self) -> Vec<Stretch> {
         let planned = |running: &Running| Stretch {
             from_ms: running.from_ms,
@@ -251,6 +284,7 @@ mod tests {
             duration_ms: None,
             size_bytes: None,
             played_before: Utc::now() - chrono::Duration::hours(played_hours_ago),
+            recorded_ms: Vec::new(),
             queued_at: Utc::now(),
             started_at: None,
             finished_at: None,
@@ -295,6 +329,12 @@ mod tests {
         let back_half = splitting.help(HELPER, "vip").unwrap();
         assert_eq!(back_half.segment.start_ms, 344_000);
         assert_eq!(back_half.segment.end_ms, None);
+
+        let [shown] = &splitting.recorded()[..] else {
+            panic!("expected one replay in progress");
+        };
+        assert_eq!(shown.duration_ms, TEN_MINUTES);
+        assert_eq!(shown.spans_ms, [0, 100_000]);
 
         splitting.finish(
             replay.replay_id,
