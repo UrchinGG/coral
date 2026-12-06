@@ -327,7 +327,7 @@ mod tests {
             .remote
             .coverage = tokio::sync::watch::channel(Some(playing)).1;
         let back_half = splitting.help(HELPER, "vip").unwrap();
-        assert_eq!(back_half.segment.start_ms, 344_000);
+        assert_eq!(back_half.segment.start_ms, 339_000);
         assert_eq!(back_half.segment.end_ms, None);
 
         let [shown] = &splitting.recorded()[..] else {
@@ -339,7 +339,7 @@ mod tests {
         splitting.finish(
             replay.replay_id,
             back_half.stretch,
-            recorded(344_000, 599_500),
+            recorded(339_000, 599_500),
         );
         assert!(matches!(
             splitting.progress(replay.replay_id),
@@ -357,7 +357,7 @@ mod tests {
             .iter()
             .map(|piece| piece[0].data[0])
             .collect();
-        assert_eq!(first_bytes, [0, 344_000u32 as u8]);
+        assert_eq!(first_bytes, [0, 339_000u32 as u8]);
         assert_eq!(pieces.duration_ms, TEN_MINUTES);
     }
 

@@ -6,7 +6,7 @@ use replay_protocol::{Clientbound, PlayerListAction, Reader, decode};
 use crate::recorder::TimedPacket;
 use crate::wire::Writer;
 
-const SETTLE_MS: i64 = 2_000;
+const SETTLE_MS: i64 = 5_000;
 const SEAM_BEFORE_END_MS: i64 = 500;
 const SEARCH_MS: i64 = 1_500;
 const SEARCH_STEP_MS: usize = 10;
@@ -139,11 +139,11 @@ pub fn merge(pieces: Vec<Vec<TimedPacket>>) -> Result<Merged, MergeError> {
 fn join(current: &Described, next: &Described) -> Result<(Vec<TimedPacket>, Seam), MergeError> {
     let rough = rough_offset(current, next).ok_or(MergeError::NoSharedClock)?;
     let latest_seam = current.end_ms - rough - SEAM_BEFORE_END_MS;
-    let seam_next = (next.landed_ms + SETTLE_MS).min(latest_seam);
+    let seam_next = latest_seam.min(next.end_ms);
     if seam_next < next.landed_ms {
         return Err(MergeError::ShortOverlap);
     }
-    let overlap = next.landed_ms + SETTLE_MS / 2..=current.end_ms - rough;
+    let overlap = next.landed_ms + SETTLE_MS..=current.end_ms - rough;
     let (offset, position_error, samples) = refine_offset(current, next, rough, overlap);
     let seam_current = seam_next + offset;
 
@@ -763,7 +763,7 @@ mod tests {
                 .count()
         };
         assert_eq!(steps_after(FIRST_ENTITY), 0);
-        assert!(steps_after(SECOND_ENTITY) > 100);
+        assert!(steps_after(SECOND_ENTITY) > 50);
     }
 
     #[test]

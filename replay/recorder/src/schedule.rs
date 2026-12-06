@@ -1,4 +1,4 @@
-pub const OVERLAP_MS: u32 = 10_000;
+pub const OVERLAP_MS: u32 = 15_000;
 pub const MIN_JOIN_MS: u32 = 3_000;
 
 const STARTUP_MS: u32 = 8_000;
@@ -129,14 +129,14 @@ mod tests {
             Split {
                 stretch: 0,
                 at_ms: 354_000,
-                from_ms: 344_000,
+                from_ms: 339_000,
                 to_ms: None,
             }
         );
 
         let halves = [
             playing(0, Some(354_000), 110_000),
-            playing(344_000, None, 350_000),
+            playing(339_000, None, 350_000),
         ];
         let second = choose_split(&halves, TEN_MINUTES).unwrap();
         assert_eq!((second.stretch, second.to_ms), (1, None));
