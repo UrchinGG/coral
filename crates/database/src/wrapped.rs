@@ -15,7 +15,7 @@ pub const CHEATER_TAG_TYPES: [&str; 4] = [
 
 const EASTERN: &str = "'America/New_York'";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct YearWindow {
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,

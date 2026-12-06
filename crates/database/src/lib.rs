@@ -55,7 +55,7 @@ pub use guild_subscriptions::{GuildSubscription, GuildSubscriptionRepository};
 pub use leaderboards::{Leaderboard, LeaderboardRepository, LeaderboardRow};
 pub use members::{Member, MemberRepository, ReviewCounterDelta};
 pub use minecraft_blocks::{MinecraftBlock, MinecraftBlockRepository};
-pub use periods::{Period, yearly_reset};
+pub use periods::{Period, to_eastern, yearly_reset};
 pub use plugin_registry::{
     DisabledEntry, InstalledWithLatest, NewPlugin, NewRelease, OwnedPluginSummary, Plugin,
     PluginInstall, PluginRating, PluginRegistryRepository, PluginRelease, PluginSortConfig,
