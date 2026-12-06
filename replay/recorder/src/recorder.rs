@@ -6,6 +6,7 @@ use tokio::time::sleep_until;
 use crate::client::Client;
 use crate::failure::Failure;
 use crate::flow::{Action, Coverage, Flow, Segment};
+use crate::steady::spread_stalls;
 
 const PLAY_ITEM_SLOT: u8 = 4;
 const NUDGE_INTERVAL: Duration = Duration::from_secs(20);
@@ -89,6 +90,7 @@ pub async fn record(client: &mut Client, segment: Segment, control: Control) -> 
             break outcome;
         }
     };
+    spread_stalls(&mut packets);
     Recording {
         packets,
         coverage: flow.coverage(),

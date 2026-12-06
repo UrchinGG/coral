@@ -37,7 +37,7 @@ const ALL_SKIN_PARTS: u8 = 0x7F;
 const BRAND_CHANNEL: &str = "MC|Brand";
 const BRAND: &str = "vanilla";
 
-mod clientbound {
+pub(crate) mod clientbound {
     pub const KEEP_ALIVE: i32 = 0x00;
     pub const JOIN_GAME: i32 = 0x01;
     pub const POSITION: i32 = 0x08;

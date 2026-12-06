@@ -11,6 +11,7 @@ mod merge;
 mod profile;
 mod recorder;
 pub mod schedule;
+mod steady;
 mod wire;
 
 pub use auth::{DeviceCode, Http, Identity, Session, await_approval, request_device_code, sign_in};
