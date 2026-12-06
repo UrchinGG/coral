@@ -2,19 +2,26 @@
 import LegalPage from "@shared/components/LegalPage.astro";
 import { DISCORD_URL } from "@shared/links";
 import Layout from "@/layouts/Layout.astro";
+
+const PRIVACY_EMAIL = "privacy@urchin.gg";
 ---
 
 <Layout
-  title="Privacy Policy"
-  description="What data Urchin collects, why, and how long it keeps it"
+    title="Privacy Policy"
+    description="What data Urchin collects, why, how long it keeps it, and your rights"
 >
-  <LegalPage title="Privacy Policy" updated="November 30, 2026">
+  <LegalPage title="Privacy Policy" updated="6 December 2026">
     <p>
-      This Privacy Policy explains what information the Urchin team ("we", "us"
-      or "our") collects when you use Urchin, including the Urchin Discord bot,
-      the Urchin blacklist, the Urchin API and the urchin.gg website (together,
-      the "Service"), and what we do with it. Starfish purchases are handled by
-      PayNow, whose own privacy policy covers your payment details.
+      This Privacy Policy explains how{" "}
+      <strong>Urchin</strong> ("we",
+      "us" or "our"), acting as data controller, collects and uses personal data
+      when you use Urchin—including the Urchin Discord bot, the Urchin
+      blacklist, the Coral API, the urchin.gg website, and the Starfish client
+      software (together, the "Service").
+    </p>
+    <p>
+      Starfish purchases are processed by PayNow acting as merchant of record;
+      PayNow's own privacy policy governs your payment and billing details.
     </p>
 
     <section>
@@ -29,7 +36,7 @@ import Layout from "@/layouts/Layout.astro";
 
       <h3>Linked Minecraft accounts</h3>
       <p>
-        When you link a Minecraft account, we store its UUID and the history of
+        When you link a Minecraft account, we store its UUID and a record of
         accounts you have linked and unlinked. We verify ownership through
         Mojang's authentication servers; we never see your Microsoft or Mojang
         password.
@@ -46,7 +53,9 @@ import Layout from "@/layouts/Layout.astro";
       <h3>Players who are looked up or tagged</h3>
       <p>
         The Service processes information about Minecraft players whether or not
-        they use Urchin: their UUID and username, public statistics and guild
+        they use Urchin. This information is obtained indirectly from public
+        sources (the Hypixel API and Mojang) and from user-submitted reports. It
+        includes a player's UUID and username, public statistics and guild
         membership from the Hypixel API, tags placed on them, and snapshots of
         their statistics over time so that changes can be tracked.
       </p>
@@ -68,20 +77,31 @@ import Layout from "@/layouts/Layout.astro";
         IP addresses and user agents have used it and when, so we can detect
         shared or stolen keys.
       </p>
+
+      <h3>Starfish client software</h3>
+      <p>
+        Starfish runs locally on your device and queries our API using the same
+        request framework described above. It does not transmit local game
+        memory, chat logs, or Microsoft session tokens to our servers. Starfish
+        may collect Hardware IDs (HWIDs) and licencing information to prevent piracy.{" "}
+      </p>
     </section>
 
     <section>
       <h2>2. Cookies and Local Storage</h2>
       <p>
-        Signing in on urchin.gg sets a session cookie that keeps you signed in,
-        and a short-lived cookie (ten minutes) that protects the sign-in flow.
-        The replay viewer stores your display preferences in your browser's
-        local storage. We do not use advertising or analytics trackers.
+        Signing in on urchin.gg sets a strictly necessary session cookie that
+        keeps you signed in, and a short-lived cookie that protects the sign-in
+        flow against cross-site request forgery. The replay viewer stores your
+        display preferences in your browser's local storage. Because we only
+        use strictly necessary cookies and local preferences, and do not use
+        advertising or analytics trackers, no marketing cookie consent is required.
       </p>
       <p>
-        Replay files you open in the replay viewer are read in your browser and
-        are not uploaded to us. To draw player skins, your browser loads them
-        directly from Mojang's texture servers, which see your IP address.
+        Replay files you open in the replay viewer are read locally in your
+        browser and are not uploaded to us. To draw player skins, your browser
+        loads them directly from Mojang's texture servers, which see your IP
+        address.
       </p>
     </section>
 
@@ -101,7 +121,10 @@ import Layout from "@/layouts/Layout.astro";
           including detecting shared keys, abusive reports and attacks;
         </li>
         <li>to debug problems and understand how the Service is used; and</li>
-        <li>to respond to you when you contact us.</li>
+        <li>
+          to respond to you when you contact us, including fulfilling data
+          protection rights requests and investigating complaints.
+        </li>
       </ul>
       <p>We do not sell your information or use it for advertising.</p>
     </section>
@@ -109,22 +132,31 @@ import Layout from "@/layouts/Layout.astro";
     <section>
       <h2>4. Legal Bases</h2>
       <p>
-        Where laws such as the GDPR apply, we rely on the following legal bases:
+        Where the UK GDPR or EU GDPR applies, we rely on the following legal
+        bases:
       </p>
       <ul>
         <li>
-          <strong>Providing the Service</strong> you asked for: your Discord
-          account, linked Minecraft accounts, API keys and server settings.
+          <strong>Performance of a contract (Article 6(1)(b))</strong> -
+          providing the Service you asked for: your Discord account, linked
+          Minecraft accounts, API keys and server settings.
         </li>
         <li>
-          <strong>Our legitimate interest</strong> in keeping an accurate
-          blacklist and preventing cheating: tags, evidence, moderation records,
-          and information about Minecraft players who do not use Urchin.
+          <strong>Legitimate interests (Article 6(1)(f))</strong> - keeping an
+          accurate anti-cheating blacklist and preventing sniping or abuse:
+          tags, evidence, moderation records, and publicly sourced information
+          about Minecraft players who do not use Urchin.
         </li>
         <li>
-          <strong>Our legitimate interest</strong> in securing the Service and
-          preventing abuse: request logs and the IP addresses and user agents
-          seen on API keys.
+          <strong>Legitimate interests (Article 6(1)(f))</strong> - securing the
+          Service, enforcing rate limits and preventing credential sharing or
+          attacks: request logs and the IP addresses and user agents seen on API
+          keys.
+        </li>
+        <li>
+          <strong>Legal obligation (Article 6(1)(c))</strong> - responding to
+          statutory data protection requests, handling formal data protection
+          complaints, and complying with binding legal orders.
         </li>
       </ul>
     </section>
@@ -142,76 +174,147 @@ import Layout from "@/layouts/Layout.astro";
     </section>
 
     <section>
-      <h2>6. Service Providers</h2>
+      <h2>6. Service Providers and International Transfers</h2>
       <p>
         We rely on a small number of providers to run the Service: Discord (the
         bot, sign-in and evidence threads), Cloudflare (network delivery and
-        protection, which sees request metadata such as your IP address), the
-        Hypixel API and Mojang (player data and account verification). We share
-        only what each needs to do its job. We may also disclose information if
-        required by law or to protect the Service and its users.
+        protection, which sees request metadata such as your IP address),{" "}
+        the Hypixel API (public player data), and Mojang (account verification).
+        We share only what each needs to do its job. We may also disclose
+        information if required by law or where necessary to protect the
+        Service and its users.
       </p>
       <p>
-        We run our own servers, located in the United States. If you use the
-        Service from elsewhere, your information is transferred to and processed
-        in the United States.
+        Our servers and several of our providers are located in the United
+        States. Where personal data is transferred from the UK or European
+        Economic Area (EEA) to the United States or another third country
+        without a general adequacy decision, we ensure appropriate legal
+        safeguards are in place:
+      </p>
+      <ul>
+        <li>
+          <strong>Certified US providers:</strong> Where a US service provider
+          (such as Discord or Cloudflare) maintains an active certification
+          under the EU-US Data Privacy Framework and the UK Extension to the
+          EU-US Data Privacy Framework for non-HR data, transfers rely on those
+          adequacy decisions.
+        </li>
+        <li>
+          <strong>Other transfers:</strong> Where a recipient or hosting
+          provider is not certified under the Data Privacy Framework, transfers
+          are governed by the European Commission's Standard Contractual Clauses
+          (SCCs) and, for UK personal data, the UK International Data Transfer
+          Addendum (IDTA), supported by a transfer risk assessment confirming
+          that the standard of protection is not materially lower than under
+          UK/EU law.
+        </li>
+      </ul>
+      <p>
+        You can request a copy of the relevant transfer safeguards by emailing{" "}
+        <a href={`mailto:${PRIVACY_EMAIL}`}>{PRIVACY_EMAIL}</a>.
       </p>
     </section>
 
     <section>
-      <h2>7. How Long We Keep It</h2>
+      <h2>7. How Long We Keep Information</h2>
       <ul>
         <li>
-          <strong>Request logs</strong>, including IP addresses, headers and
-          bodies: 14 days.
+          <strong>Raw API and website request logs</strong> (IP addresses,
+          headers and bodies): <strong>14 days</strong>.
         </li>
         <li>
-          <strong>Aggregated usage statistics</strong> per API key: up to 400
-          days.
+          <strong>Aggregated API usage statistics</strong>: up
+          to <strong>400 days</strong>.
         </li>
         <li>
-          <strong>Account data</strong>, linked accounts and the IP addresses
-          and user agents seen on your API keys: while your account exists.
+          <strong>Account data and linked Minecraft accounts</strong>: kept
+          while your account exists and erased within <strong>30 days</strong>{" "}
+          of an account deletion request.
         </li>
         <li>
-          <strong>Tags, reviews, strikes and appeals</strong>: as long as they
-          are needed to keep the blacklist accurate and prevent abuse, which can
-          outlast your account.
+          <strong>Tags, reviews, strikes and appeals</strong>: retained while
+          the tag or record remains active on the Service. Active tags are
+          subject to periodic review and removal upon successful appeal or
+          verified account transfer.
         </li>
       </ul>
     </section>
 
     <section>
-      <h2>8. Your Choices and Rights</h2>
+      <h2>8. Your Choices, Rights and Complaints</h2>
       <p>
         You can unlink Minecraft accounts and manage your API keys from your
-        dashboard. You can ask us for a copy of the information we hold about
-        you, to correct it or to delete your account by opening a ticket in the{" "}
-        <a href={DISCORD_URL}>Urchin Discord</a>. Depending on where you live,
-        you may have further rights under laws such as the GDPR, and you can
-        complain to your local data protection authority. We respond to requests
-        within 30 days.
+        dashboard at any time. Depending on where you live, including under the
+        UK GDPR and EU GDPR, you have the right to:
+      </p>
+      <ul>
+        <li>
+          <strong>Access</strong> a copy of the personal data we hold about you,
+          including confirmation of where we obtained it if collected
+          indirectly;
+        </li>
+        <li>
+          <strong>Rectify</strong> inaccurate or incomplete personal data;
+        </li>
+        <li>
+          <strong>Erase</strong> your personal data, subject to lawful
+          exceptions;
+        </li>
+        <li>
+          <strong>Restrict</strong> or <strong>object</strong> to processing
+          based on our legitimate interests; and
+        </li>
+        <li>
+          <strong>Data portability</strong> for personal data you provided to us
+          under contract.
+        </li>
+      </ul>
+      <p>
+        <strong>How we handle requests:</strong> To exercise any of these
+        rights, contact us using any channel in Section 12. We may ask for
+        reasonable verification of account ownership (such as confirming a
+        Discord ID or Minecraft UUID) before acting on a request. We respond
+        within <strong>one month</strong> (extendable by up to two further
+        months for complex or numerous requests, in which case we will notify
+        you within the first month).
       </p>
       <p>
-        Some records are kept even after a deletion request, where we have a
-        legitimate interest in doing so: in particular, tags on Minecraft
-        players and the moderation history behind them, since removing them
-        would let the blacklist be evaded. We still consider every such request
-        individually, including from Minecraft players who do not use Urchin:
-        you can object to how we process information about you or ask us to
-        erase it, and we will weigh your request against the purpose of the
-        blacklist rather than refuse it automatically. If you believe a tag
-        about you is wrong, appeal it as described in our{" "}
-        <a href="/terms">Terms of Service</a>.
+        Some records may be retained after an erasure or objection request where
+        we have a compelling legitimate interest in doing so—in particular,
+        verified tags on Minecraft players and the moderation history behind
+        them, since automatic deletion would allow the blacklist to be evaded.
+        We assess every request individually, including from Minecraft players
+        who do not use Urchin, balancing your rights against the purpose of the
+        blacklist, and we will provide our written reasons if we decline to erase
+        a record. If you believe a tag about you is factually wrong, you may also
+        appeal it as described in our <a href="/terms">Terms of Service</a>.
+      </p>
+      <p>
+        <strong>Data protection complaints:</strong> If you are unhappy with how
+        we have handled your personal data, you have the right to lodge a formal
+        data protection complaint directly with us using the channels in Section
+        12. We will acknowledge your complaint within <strong>30 days</strong>{" "}
+        of receipt, take appropriate steps to investigate without undue delay,
+        keep you informed of its progress, and notify you of the outcome in
+        writing.
+      </p>
+      <p>
+        You also have the continuing right to complain at any time to your local
+        data protection supervisory authority: in the UK, the{" "}
+        <a href="https://ico.org.uk" rel="noopener noreferrer" target="_blank">
+          Information Commission (ICO)
+        </a>
+        , or in the EEA, the supervisory authority in your country of residence,
+        work, or where the alleged infringement occurred.
       </p>
     </section>
 
     <section>
       <h2>9. Security</h2>
       <p>
-        We protect your information with access controls and encrypted
-        connections, and limit staff access to what they need. No service is
-        perfectly secure, so please keep your API keys private.
+        We protect your information with access controls, least-privilege staff
+        permissions, and encrypted connections. No service is perfectly secure,
+        so please keep your API keys private.
       </p>
     </section>
 
@@ -219,7 +322,10 @@ import Layout from "@/layouts/Layout.astro";
       <h2>10. Children</h2>
       <p>
         The Service is not intended for anyone under 13 or under the minimum age
-        to hold a Discord account in their country.
+        required to hold a Discord account or consent to digital services in
+        their country. If we learn we have collected personal data from a child
+        below the applicable minimum age without required authorisation, we will
+        delete it promptly.
       </p>
     </section>
 
@@ -227,17 +333,34 @@ import Layout from "@/layouts/Layout.astro";
       <h2>11. Changes</h2>
       <p>
         We may update this Privacy Policy from time to time. The date of the
-        current version is shown above.
+        current version is shown at the top of this page, and we will provide
+        additional notice on urchin.gg or in our Discord server if we make
+        material changes.
       </p>
     </section>
 
     <section>
       <h2>12. Contact</h2>
       <p>
-        For privacy questions or requests, open a ticket in the{" "}
-        <a href={DISCORD_URL}>Urchin Discord</a>. This is the only way to
-        contact us, and being banned from the server removes it, as set out in
-        our <a href="/terms">Terms of Service</a>.
+        To exercise your data protection rights, submit a data protection
+        complaint, or ask questions about this Privacy Policy, contact us via:
+      </p>
+      <ul>
+        <li>
+          <strong>Email:</strong>{" "}
+          <a href={`mailto:${PRIVACY_EMAIL}`}>{PRIVACY_EMAIL}</a> (available to
+          everyone, including non-users and individuals banned from our Discord
+          server); or
+        </li>
+        <li>
+          <strong>Discord:</strong> Opening a ticket in the{" "}
+          <a href={DISCORD_URL}>Urchin Discord</a> (recommended).
+        </li>
+      </ul>
+      <p>
+        Being banned from the Urchin Discord server or not holding a Discord
+        account never removes your ability to contact us by email or exercise
+        your statutory data protection rights.
       </p>
     </section>
   </LegalPage>
