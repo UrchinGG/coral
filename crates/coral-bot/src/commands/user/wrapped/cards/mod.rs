@@ -14,6 +14,7 @@ use std::sync::LazyLock;
 
 use anyhow::Result;
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use color_quant::NeuQuant;
 use image::{DynamicImage, RgbaImage};
 
 use database::to_eastern;
@@ -66,6 +67,9 @@ const LOGO_SIZE: u32 = 300;
 const LOGO_ALPHA: f32 = 0.07;
 const CELL: u32 = 10;
 const CELL_PITCH: u32 = 13;
+const BACKDROP_COLORS: usize = 64;
+const LEGEND_SCALE: f32 = 1.25;
+const LEGEND_GAP: i32 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Motion(f64);
@@ -198,6 +202,7 @@ fn compose_backdrop(slide: Slide, logo: &RgbaImage) -> DynamicImage {
         -(LOGO_SIZE as i64) / 5,
         CARD_SIZE as i64 - LOGO_SIZE as i64 * 4 / 5,
     );
+    posterize(&mut image);
     let (r, g, b) = accent(slide);
     for y in 0..ACCENT_HEIGHT {
         for x in 0..CARD_SIZE {
@@ -205,6 +210,14 @@ fn compose_backdrop(slide: Slide, logo: &RgbaImage) -> DynamicImage {
         }
     }
     DynamicImage::ImageRgba8(image)
+}
+
+fn posterize(image: &mut RgbaImage) {
+    let quant = NeuQuant::new(1, BACKDROP_COLORS, image.as_raw());
+    for pixel in image.pixels_mut() {
+        quant.map_pixel(&mut pixel.0);
+        pixel[3] = 255;
+    }
 }
 
 fn backdrop(slide: Slide) -> &'static DynamicImage {
@@ -485,7 +498,9 @@ fn type_breakdown(
     let total: i64 = by_type.iter().map(|(_, n)| n).sum::<i64>().max(1);
     let shown = m.scale(CONTENT_WIDTH as f64) as i32;
     let mut x = MARGIN;
+    let mut starts = Vec::with_capacity(by_type.len());
     for (i, (tag_type, count)) in by_type.iter().enumerate() {
+        starts.push(x);
         let last = i + 1 == by_type.len();
         let full = if last {
             (MARGIN + CONTENT_WIDTH as i32 - x).max(0)
@@ -506,26 +521,42 @@ fn type_breakdown(
         x += full;
     }
     let column = CONTENT_WIDTH as i32 / 3;
+    let single_row = legend <= 3;
+    let right = MARGIN + CONTENT_WIDTH as i32;
+    let mut next_free = MARGIN;
     for (i, (tag_type, count)) in by_type.iter().take(legend).enumerate() {
-        let lx = MARGIN + (i as i32 % 3) * column;
-        let ly = y + 36 + (i as i32 / 3) * 30;
-        let mut tx = lx;
-        if let Some(icon) = tag_icon(tag_type, 20) {
+        let label = join(vec![
+            line(
+                format!("{} ", super::stats::tag_display_name(tag_type)),
+                tag_color(tag_type),
+            ),
+            line(super::stats::share_of(*count, total), NamedColor::Gray),
+        ]);
+        let icon = tag_icon(tag_type, 20);
+        let icon_width = if icon.is_some() { 26 } else { 0 };
+        let (lx, ly, max_width) = if single_row {
+            let width = icon_width + text_width(&label, LEGEND_SCALE) as i32;
+            let lx = starts[i].max(next_free).min(right - width).max(MARGIN);
+            if lx < next_free {
+                break;
+            }
+            next_free = lx + width + LEGEND_GAP;
+            (lx, y + 36, (right - lx - icon_width) as u32)
+        } else {
+            let lx = MARGIN + (i as i32 % 3) * column;
+            (
+                lx,
+                y + 36 + (i as i32 / 3) * 30,
+                (column - icon_width - 8) as u32,
+            )
+        };
+        if let Some(icon) = icon {
             canvas = canvas.draw(lx, ly - 2, &Image::new(&icon));
-            tx += 26;
         }
         canvas = canvas.draw(
-            tx,
+            lx + icon_width,
             ly,
-            &Text::new(join(vec![
-                line(
-                    format!("{} ", super::stats::tag_display_name(tag_type)),
-                    tag_color(tag_type),
-                ),
-                line(super::stats::share_of(*count, total), NamedColor::Gray),
-            ]))
-            .scale(1.25)
-            .max_width((column - (tx - lx) - 8) as u32),
+            &Text::new(label).scale(LEGEND_SCALE).max_width(max_width),
         );
     }
     canvas
@@ -698,6 +729,29 @@ mod tests {
                     "{slide:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn animated_slides_encode_nearly_pixel_exact() {
+        ::render::init_canvas();
+        let s = fixture();
+        for slide in slides(&s).into_iter().filter(|slide| is_animated(*slide)) {
+            let file = render_file(slide, &s, 0, None).unwrap();
+            let frames: Vec<_> = GifDecoder::new(std::io::Cursor::new(file.bytes))
+                .unwrap()
+                .into_frames()
+                .collect_frames()
+                .unwrap();
+            let decoded = frames.last().unwrap().buffer();
+            let rendered = render_slide(slide, &s, 0, None, Motion::DONE);
+            let same = decoded
+                .pixels()
+                .zip(rendered.pixels())
+                .filter(|(a, b)| a.0[..3] == b.0[..3])
+                .count();
+            let share = same as f64 / (CARD_SIZE * CARD_SIZE) as f64;
+            assert!(share >= 0.98, "{slide:?} only {share:.4} exact");
         }
     }
 

@@ -4,7 +4,6 @@ use render::cards::format_ratio;
 
 use crate::commands::stats::bedwars::cards::prestiges::render_prestige;
 
-use super::super::YEAR;
 use super::super::stats::{
     Slide, WrappedStats, best_month, longest_streak, persona, persona_reason,
 };
@@ -16,7 +15,7 @@ use super::{
 const SKIN_HEIGHT: u32 = 300;
 
 pub fn render(s: &WrappedStats, account: usize, skin: Option<&DynamicImage>) -> RgbaImage {
-    let canvas = frame(Slide::Summary, &format!("{YEAR} Wrapped"), &s.name);
+    let canvas = frame(Slide::Summary, "Summary", &s.name);
     let canvas = skin_image(canvas, MARGIN, 136, SKIN_HEIGHT, skin);
     let text_x = if skin.is_some() { MARGIN + 230 } else { MARGIN };
     let text_width = CARD_SIZE - text_x as u32 - MARGIN as u32;

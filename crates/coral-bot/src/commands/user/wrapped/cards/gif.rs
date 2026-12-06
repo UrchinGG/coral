@@ -2,19 +2,15 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use anyhow::{Result, anyhow};
-use color_quant::NeuQuant;
 use gif::{DisposalMethod, Encoder, Frame};
 use image::RgbaImage;
 
-const SAMPLE_FACTOR: i32 = 10;
 const COLORS: usize = 255;
-const EXACT_COLORS: usize = 112;
-const EXACT_MIN_PIXELS: u32 = 24;
 const TRANSPARENT: u8 = 255;
 
 struct Palette {
-    exact: HashMap<[u8; 3], u8>,
-    quant: NeuQuant,
+    index: HashMap<[u8; 3], u8>,
+    colors: Vec<[u8; 3]>,
     rgb: Vec<u8>,
 }
 
@@ -24,41 +20,39 @@ impl Palette {
         for pixel in image.pixels() {
             *counts.entry([pixel[0], pixel[1], pixel[2]]).or_default() += 1;
         }
-        let mut frequent: Vec<([u8; 3], u32)> = counts
-            .into_iter()
-            .filter(|(_, count)| *count >= EXACT_MIN_PIXELS)
-            .collect();
+        let mut frequent: Vec<([u8; 3], u32)> = counts.into_iter().collect();
         frequent.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        frequent.truncate(EXACT_COLORS);
-        let exact: HashMap<[u8; 3], u8> = frequent
+        frequent.truncate(COLORS);
+        let colors: Vec<[u8; 3]> = frequent.into_iter().map(|(color, _)| color).collect();
+        let index = colors
             .iter()
             .enumerate()
-            .map(|(i, (color, _))| (*color, i as u8))
+            .map(|(i, color)| (*color, i as u8))
             .collect();
-        let mut rest: Vec<u8> = image
-            .pixels()
-            .filter(|pixel| !exact.contains_key(&[pixel[0], pixel[1], pixel[2]]))
-            .flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255])
-            .collect();
-        if rest.is_empty() {
-            rest.extend([0, 0, 0, 255]);
-        }
-        let quant = NeuQuant::new(SAMPLE_FACTOR, COLORS - exact.len(), &rest);
-        let mut rgb: Vec<u8> = frequent.iter().flat_map(|(color, _)| *color).collect();
-        rgb.extend(quant.color_map_rgb());
-        rgb.resize(COLORS * 3, 0);
-        rgb.extend([0, 0, 0]);
-        Self { exact, quant, rgb }
+        let mut rgb: Vec<u8> = colors.iter().flatten().copied().collect();
+        rgb.resize((COLORS + 1) * 3, 0);
+        Self { index, colors, rgb }
     }
 
-    fn index(&self, pixel: &[u8; 4]) -> u8 {
-        match self.exact.get(&[pixel[0], pixel[1], pixel[2]]) {
-            Some(index) => *index,
-            None => {
-                (self.exact.len() + self.quant.index_of(&[pixel[0], pixel[1], pixel[2], 255])) as u8
-            }
+    fn index(&mut self, pixel: &[u8; 4]) -> u8 {
+        let color = [pixel[0], pixel[1], pixel[2]];
+        if let Some(index) = self.index.get(&color) {
+            return *index;
         }
+        let nearest = self
+            .colors
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, candidate)| distance(color, **candidate))
+            .map_or(0, |(i, _)| i as u8);
+        self.index.insert(color, nearest);
+        nearest
     }
+}
+
+fn distance(a: [u8; 3], b: [u8; 3]) -> u32 {
+    let d = |i: usize| (a[i] as i32 - b[i] as i32).unsigned_abs();
+    2 * d(0).pow(2) + 4 * d(1).pow(2) + 3 * d(2).pow(2)
 }
 
 pub fn encode(frames: &[RgbaImage], delays: &[u16]) -> Result<Vec<u8>> {
@@ -66,7 +60,7 @@ pub fn encode(frames: &[RgbaImage], delays: &[u16]) -> Result<Vec<u8>> {
         .last()
         .ok_or_else(|| anyhow!("no frames to encode"))?;
     let (width, height) = last.dimensions();
-    let palette = Palette::new(last);
+    let mut palette = Palette::new(last);
     let mut out = Vec::new();
     {
         let mut encoder = Encoder::new(&mut out, width as u16, height as u16, &palette.rgb)?;

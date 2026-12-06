@@ -8,7 +8,7 @@ use super::super::stats::{
 };
 use super::{
     CONTENT_WIDTH, MARGIN, MONTH_NAMES, Motion, accent, centered, day_label, frame, headline,
-    heatmap, highlight, line, note, number, tile_color, type_breakdown, window_year,
+    heatmap, highlight, line, number, tile_color, type_breakdown, window_year,
 };
 
 pub fn render(s: &WrappedStats, m: Motion) -> RgbaImage {
@@ -81,5 +81,5 @@ pub fn render(s: &WrappedStats, m: Motion) -> RgbaImage {
         }
         _ => canvas,
     };
-    note(canvas, "Includes tags carried over from the previous bot.").build()
+    canvas.build()
 }

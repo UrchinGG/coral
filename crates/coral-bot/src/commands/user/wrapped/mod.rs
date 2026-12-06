@@ -50,6 +50,7 @@ pub enum Action {
     Nav,
     Acct,
     Sum,
+    Share,
 }
 
 impl Action {
@@ -58,11 +59,12 @@ impl Action {
             Self::Nav => "nav",
             Self::Acct => "acct",
             Self::Sum => "sum",
+            Self::Share => "share",
         }
     }
 
     fn from_key(key: &str) -> Option<Self> {
-        [Self::Nav, Self::Acct, Self::Sum]
+        [Self::Nav, Self::Acct, Self::Sum, Self::Share]
             .into_iter()
             .find(|action| action.key() == key)
     }
@@ -209,10 +211,43 @@ pub async fn handle_component(
             }
         }
         Action::Sum => view.slide = slides(&stats).len() - 1,
+        Action::Share => return share(ctx, component, data, stats, view).await,
         Action::Nav => {}
     }
     component
         .edit_response(&ctx.http, slide_response(data, stats, view).await?)
+        .await?;
+    Ok(())
+}
+
+async fn share(
+    ctx: &Context,
+    component: &ComponentInteraction,
+    data: &Data,
+    stats: Arc<WrappedStats>,
+    view: ViewId,
+) -> Result<()> {
+    if view.target != view.viewer {
+        return Ok(());
+    }
+    let deck = slides(&stats);
+    let slide = deck[view.slide.min(deck.len() - 1)];
+    let account = if view.account < stats.bedwars.len() {
+        view.account
+    } else {
+        0
+    };
+    let bytes = slide_file(data, &stats, view.target, slide, account).await?;
+    component
+        .create_followup(
+            &ctx.http,
+            CreateInteractionResponseFollowup::new()
+                .allowed_mentions(CreateAllowedMentions::new())
+                .add_file(CreateAttachment::bytes(
+                    bytes.as_ref().clone(),
+                    cards::file_name(slide),
+                )),
+        )
         .await?;
     Ok(())
 }
@@ -363,6 +398,19 @@ async fn slide_response(
                     .style(ButtonStyle::Success)
                     .disabled(index == last),
             ]
+            .into_iter()
+            .chain((view.viewer == view.target).then(|| {
+                CreateButton::new(
+                    ViewId {
+                        action: Action::Share,
+                        ..at(index)
+                    }
+                    .encode(),
+                )
+                .label("Share")
+                .style(ButtonStyle::Secondary)
+            }))
+            .collect::<Vec<_>>()
             .into(),
         ),
     ));
@@ -406,7 +454,7 @@ mod tests {
 
     #[test]
     fn custom_id_round_trips_and_rejects_other_viewer() {
-        for action in [Action::Nav, Action::Acct, Action::Sum] {
+        for action in [Action::Nav, Action::Acct, Action::Sum, Action::Share] {
             let view = ViewId {
                 action,
                 viewer: 111,
