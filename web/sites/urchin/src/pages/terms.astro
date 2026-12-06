@@ -2,27 +2,37 @@
 import LegalPage from "@shared/components/LegalPage.astro";
 import { DISCORD_URL, STARFISH_TERMS_URL } from "@shared/links";
 import Layout from "@/layouts/Layout.astro";
+
+const PRIVACY_EMAIL = "privacy@racon.rip";
 ---
 
 <Layout
   title="Terms of Service"
-  description="The terms for using Urchin, its Discord bot, API and website"
+  description="The terms for using Urchin, its Discord bot, Coral API and website"
 >
-  <LegalPage title="Terms of Service" updated="November 30, 2026">
+  <LegalPage title="Terms of Service" updated="6 December 2026">
     <p>
       These Terms of Service (the "Terms") govern your use of Urchin, including
-      the Urchin Discord bot, the Urchin blacklist, the Urchin API and the
-      urchin.gg website (together, the "Service"), operated by the Urchin team
-      ("we", "us" or "our"). By using the Service, you agree to these Terms. If
-      you do not agree, do not use the Service.
+      the Urchin Discord bot, the Urchin blacklist, the Coral API (published as
+      the Urchin API) and the urchin.gg website (together, the "Service",
+      operated by <strong>Urchin</strong> ("we", "us" or "our")). By using the
+      Service, you agree to these Terms. If you do not agree, do not use the
+      Service.
     </p>
 
     <section>
       <h2>1. Eligibility</h2>
       <p>
-        You must be old enough to hold a Discord account in your country, and in
-        any case at least 13 years old, to use the Service. You must also comply
-        with <a href="https://discord.com/terms">Discord's Terms of Service</a>{" "}
+        You must be at least 13 years old and old enough to hold a Discord
+        account or consent to digital services in your country to use the
+        Service. You must also comply with{" "}
+        <a
+          href="https://discord.com/terms"
+          rel="noopener noreferrer"
+          target="_blank"
+        >
+          Discord's Terms of Service
+        </a>{" "}
         while using the bot.
       </p>
     </section>
@@ -50,7 +60,7 @@ import Layout from "@/layouts/Layout.astro";
         </li>
         <li>
           any evidence you submit is genuine, unedited in any misleading way,
-          and yours to share;
+          and yours to share; and
         </li>
         <li>
           you will not use tags to harass, target or retaliate against anyone.
@@ -58,15 +68,22 @@ import Layout from "@/layouts/Layout.astro";
       </ul>
       <p>
         Staff decide whether to confirm, change or remove a tag, and their
-        decision is final. False, abusive or low-effort reports may lead to
-        strikes, loss of tagging access or termination of your account.
+        decision is final for the purposes of our internal appeal process.
+        False, abusive or nuisance reports may lead to strikes, loss of tagging
+        access or termination of your account.
       </p>
       <p>
         Tags reflect the judgement of Urchin members and staff. They are not
         statements by Hypixel Inc. or any server, and they are not legal
         findings. If you believe a tag on your account is wrong, you can appeal
         it through our ticket system in the{" "}
-        <a href={DISCORD_URL}>Urchin Discord</a>.
+        <a href={DISCORD_URL}>Urchin Discord</a>. Nothing in this section
+        affects your statutory data protection rights, including the right to
+        request rectification or object to processing, as set out in our{" "}
+        <a href="/privacy">Privacy Policy</a>; if you do not have a Discord
+        account or are banned from our Discord server, you may exercise those
+        statutory rights by emailing{" "}
+        <a href={`mailto:${PRIVACY_EMAIL}`}>{PRIVACY_EMAIL}</a>.
       </p>
     </section>
 
@@ -75,26 +92,29 @@ import Layout from "@/layouts/Layout.astro";
       <p>
         You keep ownership of the tags, reasons, evidence and other content you
         submit. By submitting it, you grant us a worldwide, royalty-free,
-        perpetual license to store, reproduce, display and distribute it as part
-        of the Service, including to other users through the bot, the API and
-        Starfish. This license continues after your account is deleted, so that
-        tags and the records behind them remain accurate.
+        perpetual licence to store, reproduce, display and distribute it as part
+        of the Service, including to other users through the bot, the Coral API
+        and Starfish. Subject to your statutory rights under our{" "}
+        <a href="/privacy">Privacy Policy</a>, this licence continues after your
+        account is deleted so that verified tags and the moderation records
+        behind them remain accurate.
       </p>
     </section>
 
     <section>
-      <h2>5. The API</h2>
+      <h2>5. The Coral API</h2>
       <p>
         API keys are personal. You must not share, sell or publish your key, or
         use multiple keys to get around rate limits. We may change rate limits,
         endpoints or access at any time, and may suspend or revoke a key that is
         shared, abused or used in breach of these Terms. If you build something
-        on the API, you must not present it as an official Urchin product.
+        on the Coral API, you must not present it as an official Urchin product.
       </p>
       <p>
-        You may use data from the API in your own tools and to show to your own
-        users, but you must not copy the blacklist in bulk, mirror or resell it,
-        or use it to build a competing blacklist without our written permission.
+        You may use data from the Coral API in your own tools and to show to
+        your own users, but you must not copy the blacklist in bulk, mirror or
+        resell it, or use it to build a competing blacklist without our written
+        permission.
       </p>
     </section>
 
@@ -134,7 +154,9 @@ import Layout from "@/layouts/Layout.astro";
       <p>
         Starfish, our paid desktop companion, is covered by the separate{" "}
         <a href={STARFISH_TERMS_URL}>Starfish Terms</a>, which apply in addition
-        to these Terms when you buy or use it.
+        to these Terms when you buy or use it. Personal data processed in
+        connection with Starfish is governed by our{" "}
+        <a href="/privacy">Privacy Policy</a>.
       </p>
     </section>
 
@@ -152,7 +174,8 @@ import Layout from "@/layouts/Layout.astro";
       <p>
         The Service is provided free of charge, and we may change, limit or
         discontinue any part of it at any time. This does not affect a Starfish
-        license you have purchased, which is governed by the Starfish Terms.
+        licence you have purchased, which is governed by the{" "}
+        <a href={STARFISH_TERMS_URL}>Starfish Terms</a>.
       </p>
     </section>
 
@@ -160,13 +183,13 @@ import Layout from "@/layouts/Layout.astro";
       <h2>11. Suspension and Termination</h2>
       <p>
         We may refuse, suspend or terminate your access to all or part of the
-        Service, including the bot, the API, tagging and the website, at any
-        time and at our sole discretion, with or without notice. You may stop
-        using the Service at any time, and you can ask us to delete your account
-        as described in our <a href="/privacy">Privacy Policy</a>. This section
-        does not change your rights under the{" "}
-        <a href={STARFISH_TERMS_URL}>Starfish Terms</a> for a Starfish license
-        you have purchased.
+        Service, including the bot, the Coral API, tagging and the website, at
+        any time and at our sole discretion, with or without notice. You may
+        stop using the Service at any time, and you can ask us to delete your
+        account at any time as described in our{" "}
+        <a href="/privacy">Privacy Policy</a>. This section does not change your
+        rights under the <a href={STARFISH_TERMS_URL}>Starfish Terms</a> for a
+        Starfish licence you have purchased.
       </p>
     </section>
 
@@ -196,19 +219,41 @@ import Layout from "@/layouts/Layout.astro";
       <h2>14. Changes</h2>
       <p>
         We may update these Terms from time to time. The date of the current
-        version is shown above, and continuing to use the Service after a change
+        version is shown at the top of this page, and we will provide additional
+        notice on urchin.gg or in our Discord server if we make material
+        changes. Continuing to use the Service after an update takes effect
         means you accept the updated Terms.
       </p>
     </section>
 
     <section>
-      <h2>15. Contact</h2>
+      <h2>15. Severability</h2>
       <p>
-        Support, tag appeals and privacy requests are handled only through
+        If any provision of these Terms is found to be unlawful, invalid or
+        unenforceable, that provision will be severed or limited to the minimum
+        extent necessary, and the remaining provisions will continue in full
+        force and effect.
+      </p>
+    </section>
+
+    <section>
+      <h2>16. Contact</h2>
+      <p>
+        <strong>General support and tag appeals:</strong> Handled through
         tickets in the <a href={DISCORD_URL}>Urchin Discord</a>. The Urchin
-        Discord has its own rules, posted in its rules channel. If you break
-        them, you may be banned from the server, and you understand that a ban
-        also removes your access to support, appeals and privacy requests.
+        Discord has its own rules, posted in its rules channel; if you break
+        them, you may be banned from the server, which removes access to
+        Discord-based support and ticket appeals.
+      </p>
+      <p>
+        <strong>Privacy requests and data protection complaints:</strong>{" "}
+        Handled by email at{" "}
+        <a href={`mailto:${PRIVACY_EMAIL}`}>{PRIVACY_EMAIL}</a> (or, if you are
+        an active server member, via a ticket in the{" "}
+        <a href={DISCORD_URL}>Urchin Discord</a>). Being banned from the Urchin
+        Discord server or not holding a Discord account never removes your
+        ability to contact us by email or exercise your statutory data
+        protection rights under our <a href="/privacy">Privacy Policy</a>.
       </p>
     </section>
   </LegalPage>

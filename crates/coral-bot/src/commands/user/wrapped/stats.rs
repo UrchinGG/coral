@@ -13,7 +13,7 @@ use super::YEAR;
 
 const TIME_MIN_ACTIONS: usize = 20;
 const TIME_SHARE: f64 = 0.5;
-const STREAK_MIN_DAYS: usize = 10;
+const STREAK_MIN_DAYS: usize = 14;
 const SPECIALIST_MIN_TAGS: i64 = 10;
 const SPECIALIST_SHARE: f64 = 0.6;
 const MEANINGFUL_TAGS: i64 = 10;
@@ -71,8 +71,8 @@ impl Slide {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Persona {
     WeekendWarrior,
-    StreakSuperstar,
     Specialist(String),
+    StreakSuperstar,
     AllRounder,
     Reviewer,
     Investigator,
@@ -85,8 +85,8 @@ impl Persona {
     pub fn title(&self) -> String {
         match self {
             Self::WeekendWarrior => "Weekend Warrior".into(),
-            Self::StreakSuperstar => "Streak Superstar".into(),
             Self::Specialist(tag) => format!("{tag} Specialist"),
+            Self::StreakSuperstar => "Streak Superstar".into(),
             Self::AllRounder => "The All-Rounder".into(),
             Self::Reviewer => "Roaming Reviewer".into(),
             Self::Investigator => "Intrepid Investigator".into(),
@@ -221,15 +221,15 @@ pub fn persona(s: &WrappedStats) -> Persona {
     {
         return Persona::WeekendWarrior;
     }
-    if longest_streak(&s.tags.by_day) >= STREAK_MIN_DAYS {
-        return Persona::StreakSuperstar;
-    }
     let placed = s.tags.placed;
     if placed >= SPECIALIST_MIN_TAGS
         && let Some((tag_type, count)) = s.tags.by_type.iter().max_by_key(|(_, count)| *count)
         && *count as f64 / placed as f64 > SPECIALIST_SHARE
     {
         return Persona::Specialist(tag_display_name(tag_type));
+    }
+    if longest_streak(&s.tags.by_day) >= STREAK_MIN_DAYS {
+        return Persona::StreakSuperstar;
     }
     let votes = s.reviews.votes_cast;
     let evidence = s.reviews.evidence_added;
@@ -271,10 +271,6 @@ pub fn persona_reason(s: &WrappedStats) -> String {
                 Weekday::Sat | Weekday::Sun
             )))
         ),
-        Persona::StreakSuperstar => format!(
-            "You added tags for {} days in a row",
-            longest_streak(&s.tags.by_day)
-        ),
         Persona::Specialist(name) => {
             let top = s.tags.by_type.iter().map(|(_, c)| *c).max().unwrap_or(0);
             format!(
@@ -282,6 +278,10 @@ pub fn persona_reason(s: &WrappedStats) -> String {
                 rounded_percent(top as f64 / s.tags.placed.max(1) as f64)
             )
         }
+        Persona::StreakSuperstar => format!(
+            "You added tags for {} days in a row",
+            longest_streak(&s.tags.by_day)
+        ),
         Persona::AllRounder => {
             let areas: Vec<&str> = [
                 (s.tags.placed >= MEANINGFUL_TAGS, "tagging"),
@@ -649,7 +649,7 @@ mod tests {
     fn persona_reason_explains_the_title() {
         let streak = WrappedStats {
             tags: TagYear {
-                by_day: vec![1; 10],
+                by_day: vec![1; 14],
                 ..TagYear::default()
             },
             ..WrappedStats::default()
@@ -658,7 +658,7 @@ mod tests {
         assert_eq!(persona(&streak).title(), "Streak Superstar");
         assert_eq!(
             persona_reason(&streak),
-            "You added tags for 10 days in a row"
+            "You added tags for 14 days in a row"
         );
 
         let specialist = WrappedStats {
@@ -737,23 +737,14 @@ mod tests {
 
     #[test]
     fn persona_priority() {
-        let mut weekend_and_streak = with_times("2026-03-07T20:00:00Z", 25, 7);
-        weekend_and_streak.tags.by_day = vec![1; 12];
-        assert_eq!(persona(&weekend_and_streak), Persona::WeekendWarrior);
+        let mut weekend_and_specialist = with_times("2026-03-07T20:00:00Z", 25, 7);
+        weekend_and_specialist.tags.placed = 20;
+        weekend_and_specialist.tags.by_type = vec![("sniper".to_string(), 20)];
+        assert_eq!(persona(&weekend_and_specialist), Persona::WeekendWarrior);
         assert_eq!(
             persona(&with_times("2026-03-07T20:00:00Z", 19, 7)),
             Persona::Observer
         );
-
-        let mut streak = WrappedStats::default();
-        streak.tags.placed = 20;
-        streak.tags.by_type = vec![("sniper".to_string(), 20)];
-        streak.tags.by_day = vec![1; 10];
-        assert_eq!(persona(&streak), Persona::StreakSuperstar);
-
-        let mut short_streak = WrappedStats::default();
-        short_streak.tags.by_day = vec![1; 9];
-        assert_eq!(persona(&short_streak), Persona::Observer);
 
         let mut specialist = WrappedStats::default();
         specialist.tags.placed = 20;
@@ -761,11 +752,23 @@ mod tests {
             ("sniper".to_string(), 13),
             ("blatant_cheater".to_string(), 7),
         ];
+        specialist.tags.by_day = vec![1; 14];
         assert_eq!(
             persona(&specialist),
             Persona::Specialist("Sniper".to_string())
         );
         assert_eq!(persona(&specialist).title(), "Sniper Specialist");
+
+        let mut streak = WrappedStats::default();
+        streak.tags.placed = 14;
+        streak.reviews.votes_cast = 10;
+        streak.reviews.evidence_added = 5;
+        streak.tags.by_day = vec![1; 14];
+        assert_eq!(persona(&streak), Persona::StreakSuperstar);
+
+        let mut short_streak = WrappedStats::default();
+        short_streak.tags.by_day = vec![1; 13];
+        assert_eq!(persona(&short_streak), Persona::Observer);
 
         let mut all_rounder = WrappedStats::default();
         all_rounder.tags.placed = 10;
