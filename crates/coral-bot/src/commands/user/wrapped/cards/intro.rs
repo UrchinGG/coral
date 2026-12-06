@@ -2,12 +2,13 @@ use image::{DynamicImage, RgbaImage};
 use render::canvas::NamedColor;
 
 use super::super::YEAR;
+use super::super::stats::Slide;
 use super::super::stats::{WrappedStats, persona};
 use super::{CARD_SIZE, centered, frame, line, skin_image};
 
 pub fn render(s: &WrappedStats, skin: Option<&DynamicImage>) -> RgbaImage {
     let skin_height = 330;
-    let canvas = frame("Your year", &s.name);
+    let canvas = frame(Slide::Intro, "Your year", &s.name);
     let canvas = skin_image(
         canvas,
         (CARD_SIZE as i32 - skin_height as i32 * 2 / 3) / 2,

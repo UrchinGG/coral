@@ -4,6 +4,7 @@ use render::cards::format_ratio;
 
 use database::to_eastern;
 
+use super::super::stats::Slide;
 use super::super::stats::WrappedStats;
 use super::{Tile, centered, frame, headline, line, note, number, tiles};
 
@@ -14,9 +15,9 @@ pub fn render(s: &WrappedStats, account: usize) -> RgbaImage {
         .filter(|a| a.year.is_some())
         .or_else(|| s.bedwars.iter().find(|a| a.year.is_some()));
     let Some((name, year)) = selected.and_then(|a| a.year.as_ref().map(|y| (&a.name, y))) else {
-        return frame("Bedwars", &s.name).build();
+        return frame(Slide::Bedwars, "Bedwars", &s.name).build();
     };
-    let canvas = frame("Bedwars", name);
+    let canvas = frame(Slide::Bedwars, "Bedwars", name);
     let canvas = headline(
         canvas,
         130,

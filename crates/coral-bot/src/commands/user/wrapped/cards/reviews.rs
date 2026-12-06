@@ -1,12 +1,13 @@
 use image::RgbaImage;
 use render::canvas::NamedColor;
 
+use super::super::stats::Slide;
 use super::super::stats::WrappedStats;
 use super::{Tile, frame, headline, note, number, percent, since_note, tiles};
 
 pub fn render(s: &WrappedStats) -> RgbaImage {
     let r = &s.reviews;
-    let canvas = frame("Reviews", &s.name);
+    let canvas = frame(Slide::Reviews, "Reviews", &s.name);
     let canvas = if r.votes_cast > 0 {
         headline(
             canvas,

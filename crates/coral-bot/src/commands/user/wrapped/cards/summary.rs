@@ -3,11 +3,12 @@ use render::canvas::{NamedColor, Text};
 use render::cards::format_ratio;
 
 use super::super::YEAR;
+use super::super::stats::Slide;
 use super::super::stats::{WrappedStats, persona};
 use super::{MARGIN, Tile, frame, line, number, skin_image, tiles};
 
 pub fn render(s: &WrappedStats, account: usize, skin: Option<&DynamicImage>) -> RgbaImage {
-    let canvas = frame(&format!("{YEAR} Wrapped"), &s.name);
+    let canvas = frame(Slide::Summary, &format!("{YEAR} Wrapped"), &s.name);
     let canvas = skin_image(canvas, MARGIN, 140, 270, skin);
     let text_x = if skin.is_some() { MARGIN + 210 } else { MARGIN };
     let canvas = canvas

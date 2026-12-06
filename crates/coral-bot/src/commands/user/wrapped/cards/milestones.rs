@@ -1,13 +1,14 @@
 use image::RgbaImage;
 use render::canvas::{NamedColor, RoundedRect, Text};
 
+use super::super::stats::Slide;
 use super::super::stats::WrappedStats;
 use super::{CONTENT_WIDTH, MARGIN, frame, line, tile_color};
 
 const MAX_ROWS: usize = 7;
 
 pub fn render(s: &WrappedStats) -> RgbaImage {
-    let mut canvas = frame("Milestones", &s.name);
+    let mut canvas = frame(Slide::Milestones, "Milestones", &s.name);
     for (i, milestone) in s.milestones.iter().take(MAX_ROWS).enumerate() {
         let y = 150 + i as i32 * 82;
         canvas = canvas

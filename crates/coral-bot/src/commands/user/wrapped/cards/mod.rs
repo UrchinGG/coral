@@ -12,7 +12,11 @@ use chrono::{DateTime, Datelike, Utc};
 use image::{DynamicImage, RgbaImage};
 
 use database::to_eastern;
-use render::canvas::{Align, Canvas, Image, MCText, NamedColor, RoundedRect, Text, rgb, rgba};
+use std::sync::LazyLock;
+
+use render::canvas::{
+    Align, Canvas, Image, MCText, NamedColor, RoundedRect, Text, blend, rgb, rgba,
+};
 use render::cards::format_number;
 
 use super::YEAR;
@@ -36,12 +40,50 @@ const WEEKDAYS: [&str; 7] = [
     "Saturday",
 ];
 
-fn background() -> image::Rgba<u8> {
-    rgb(17, 17, 22)
+const SHADE: [u8; 4] = [10, 10, 14, 175];
+
+static BACKDROPS: LazyLock<Vec<(Slide, DynamicImage)>> = LazyLock::new(|| {
+    Slide::ALL
+        .into_iter()
+        .map(|slide| (slide, shaded(backdrop_bytes(slide))))
+        .collect()
+});
+
+fn backdrop_bytes(slide: Slide) -> &'static [u8] {
+    match slide {
+        Slide::Intro => include_bytes!("../../../../../assets/wrapped/intro.jpg"),
+        Slide::Tagging => include_bytes!("../../../../../assets/wrapped/tagging.jpg"),
+        Slide::Reviews => include_bytes!("../../../../../assets/wrapped/reviews.jpg"),
+        Slide::Lookups => include_bytes!("../../../../../assets/wrapped/lookups.jpg"),
+        Slide::Bedwars => include_bytes!("../../../../../assets/wrapped/bedwars.jpg"),
+        Slide::Rankings => include_bytes!("../../../../../assets/wrapped/rankings.jpg"),
+        Slide::Milestones => include_bytes!("../../../../../assets/wrapped/milestones.jpg"),
+        Slide::Community => include_bytes!("../../../../../assets/wrapped/community.jpg"),
+        Slide::Summary => include_bytes!("../../../../../assets/wrapped/summary.jpg"),
+    }
+}
+
+fn shaded(bytes: &[u8]) -> DynamicImage {
+    let mut image = image::load_from_memory(bytes)
+        .map(|img| img.to_rgba8())
+        .unwrap_or_else(|_| RgbaImage::from_pixel(CARD_SIZE, CARD_SIZE, rgb(17, 17, 22)));
+    let shade = rgba(SHADE[0], SHADE[1], SHADE[2], SHADE[3]);
+    for pixel in image.pixels_mut() {
+        *pixel = blend(*pixel, shade);
+    }
+    DynamicImage::ImageRgba8(image)
+}
+
+fn backdrop(slide: Slide) -> &'static DynamicImage {
+    BACKDROPS
+        .iter()
+        .find(|(s, _)| *s == slide)
+        .map(|(_, image)| image)
+        .expect("every slide has a backdrop")
 }
 
 fn tile_color() -> image::Rgba<u8> {
-    rgba(255, 255, 255, 16)
+    rgba(8, 8, 12, 150)
 }
 
 pub fn render_slide(
@@ -74,9 +116,9 @@ fn tag_color(tag_type: &str) -> (u8, u8, u8) {
     ((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
 }
 
-fn frame(title: &str, name: &str) -> Canvas {
+fn frame(slide: Slide, title: &str, name: &str) -> Canvas {
     Canvas::new(CARD_SIZE, CARD_SIZE)
-        .background(background())
+        .draw(0, 0, &Image::new(backdrop(slide)))
         .draw(
             MARGIN,
             36,
@@ -98,7 +140,7 @@ fn frame(title: &str, name: &str) -> Canvas {
         .draw(
             0,
             CARD_SIZE as i32 - 46,
-            &Text::new(line(WATERMARK, NamedColor::DarkGray))
+            &Text::new(line(WATERMARK, NamedColor::Gray))
                 .scale(1.5)
                 .align_x(Align::Right)
                 .max_width(CARD_SIZE - MARGIN as u32),
@@ -294,6 +336,23 @@ mod tests {
         for slide in slides(&s) {
             render_slide(slide, &s, 0, None);
         }
+    }
+
+    #[test]
+    fn slides_have_their_own_background() {
+        ::render::init_canvas();
+        let s = fixture();
+        let intro = render_slide(Slide::Intro, &s, 0, None);
+        let tagging = render_slide(Slide::Tagging, &s, 0, None);
+        let region = |img: &RgbaImage| {
+            image::imageops::crop_imm(img, 0, 300, 30, 200)
+                .to_image()
+                .pixels()
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        assert_ne!(region(&intro), region(&tagging));
+        assert!(region(&intro).windows(2).any(|w| w[0] != w[1]));
     }
 
     #[test]

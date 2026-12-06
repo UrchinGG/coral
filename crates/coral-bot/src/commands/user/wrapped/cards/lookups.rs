@@ -1,6 +1,7 @@
 use image::RgbaImage;
 use render::canvas::NamedColor;
 
+use super::super::stats::Slide;
 use super::super::stats::WrappedStats;
 use super::{
     MONTHS, WEEKDAYS, bars, busiest, centered, frame, headline, line, note, number, since_note,
@@ -8,7 +9,7 @@ use super::{
 
 pub fn render(s: &WrappedStats) -> RgbaImage {
     let l = &s.lookups;
-    let canvas = frame("Lookups", &s.name);
+    let canvas = frame(Slide::Lookups, "Lookups", &s.name);
     let canvas = headline(
         canvas,
         130,

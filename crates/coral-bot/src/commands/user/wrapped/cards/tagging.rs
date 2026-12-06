@@ -1,6 +1,7 @@
 use image::RgbaImage;
 use render::canvas::NamedColor;
 
+use super::super::stats::Slide;
 use super::super::stats::{WrappedStats, tag_display_name};
 use super::{
     MONTHS, Tile, WEEKDAYS, bars, busiest, centered, frame, headline, line, note, number,
@@ -9,7 +10,7 @@ use super::{
 
 pub fn render(s: &WrappedStats) -> RgbaImage {
     let t = &s.tags;
-    let canvas = frame("Tagging", &s.name);
+    let canvas = frame(Slide::Tagging, "Tagging", &s.name);
     let canvas = headline(
         canvas,
         130,

@@ -2,12 +2,13 @@ use image::RgbaImage;
 use render::canvas::{MCText, NamedColor, RoundedRect, Text, rgb};
 
 use super::super::YEAR;
+use super::super::stats::Slide;
 use super::super::stats::{WrappedStats, tag_display_name};
 use super::{CONTENT_WIDTH, MARGIN, Tile, frame, headline, line, number, tag_color, tiles};
 
 pub fn render(s: &WrappedStats) -> RgbaImage {
     let c = &s.community;
-    let canvas = frame(&format!("Urchin in {YEAR}"), &s.name);
+    let canvas = frame(Slide::Community, &format!("Urchin in {YEAR}"), &s.name);
     let canvas = headline(
         canvas,
         120,

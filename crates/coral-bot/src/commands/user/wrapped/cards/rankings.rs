@@ -1,13 +1,14 @@
 use image::RgbaImage;
 use render::canvas::{Align, NamedColor, RoundedRect, Text};
 
+use super::super::stats::Slide;
 use super::super::stats::WrappedStats;
 use super::{CONTENT_WIDTH, MARGIN, frame, line, tile_color};
 
 const MAX_ROWS: usize = 6;
 
 pub fn render(s: &WrappedStats) -> RgbaImage {
-    let mut canvas = frame("Rankings", &s.name);
+    let mut canvas = frame(Slide::Rankings, "Rankings", &s.name);
     let mut ranks: Vec<_> = s.ranks.iter().collect();
     ranks.sort_by_key(|rank| rank.top_percent);
     for (i, rank) in ranks.into_iter().take(MAX_ROWS).enumerate() {
