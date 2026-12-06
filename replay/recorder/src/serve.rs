@@ -395,7 +395,7 @@ impl Service {
                 if self.record_stretch(&jobs, back_half).await.is_none() {
                     return std::future::pending().await;
                 }
-                sleep(REST_BETWEEN_RECORDINGS).await;
+                self.rest(id, &rank).await;
                 continue;
             };
             let Some(recording) = self.record_shared(id, &claimed, &jobs).await? else {
@@ -410,8 +410,13 @@ impl Service {
                 return std::future::pending().await;
             };
             self.settle(&claimed, &rank, recording).await?;
-            sleep(REST_BETWEEN_RECORDINGS).await;
+            self.rest(id, &rank).await;
         }
+    }
+
+    async fn rest(&self, id: i64, rank: &str) {
+        self.splitting.rest(id, rank, REST_BETWEEN_RECORDINGS);
+        sleep(REST_BETWEEN_RECORDINGS).await;
     }
 
     async fn record_stretch(
