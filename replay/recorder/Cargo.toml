@@ -12,6 +12,7 @@ chrono.workspace = true
 database = { path = "../../crates/database" }
 flate2.workspace = true
 rand.workspace = true
+replay-file.workspace = true
 replay-model.workspace = true
 replay-protocol.workspace = true
 rsa.workspace = true
@@ -24,6 +25,3 @@ tokio-socks.workspace = true
 uuid = "1.29.3"
 ureq = { workspace = true, features = ["json", "socks-proxy"] }
 zip.workspace = true
-
-[dev-dependencies]
-replay-file.workspace = true

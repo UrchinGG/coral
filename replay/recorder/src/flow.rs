@@ -191,6 +191,10 @@ impl Flow {
         actions
     }
 
+    pub fn shorten(&mut self, end_ms: u32) {
+        self.segment.end_ms = Some(end_ms);
+    }
+
     pub fn next_wake(&self) -> Option<Instant> {
         self.timers.earliest()
     }

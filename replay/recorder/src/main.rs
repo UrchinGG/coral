@@ -5,19 +5,21 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use replay_recorder::{
-    Bot, BotState, Endpoint, Error, Http, Identity, Job, Proxy, Segment, await_approval,
-    request_device_code, sign_in, write_mcpr,
+    Bot, BotState, Control, Endpoint, Error, Http, Identity, Job, MergeError, Proxy, Segment,
+    TimedPacket, Writer, await_approval, merge, request_device_code, sign_in, write_mcpr,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 
 mod serve;
+mod splitting;
 mod vault;
 
 const USAGE: &str = "usage:
   replay-recorder sign-in <account.json> [--proxy socks5://host:port]
   replay-recorder record <account.json> (<replay-id> <output.mcpr>)...
       [--proxy socks5://host:port] [--from <seconds>] [--to <seconds>] [--server <host>]
+  replay-recorder merge <output.mcpr> <piece.mcpr> <piece.mcpr>...
   replay-recorder serve [--server <host>]";
 const DEFAULT_SERVER: &str = "mc.hypixel.net";
 const MINECRAFT_PORT: u16 = 25565;
@@ -45,6 +47,10 @@ enum CliError {
     Recorder(#[from] Error),
     #[error("recording failed: {0}")]
     Recording(#[from] replay_recorder::Failure),
+    #[error("{0} is not a recording: {1:?}")]
+    Unreadable(String, replay_file::Error),
+    #[error("merging failed: {0}")]
+    Merge(#[from] MergeError),
     #[error("the bot stopped: {0:?}")]
     Stopped(BotState),
     #[error("the recorder service stopped: {0}")]
@@ -69,6 +75,9 @@ async fn run(arguments: Vec<String>) -> Result<(), CliError> {
         ["sign-in", account] => sign_in_account(Path::new(account), &options).await,
         ["record", account, replays @ ..] if !replays.is_empty() && replays.len() % 2 == 0 => {
             record_replays(Path::new(account), replays, &options).await
+        }
+        ["merge", output, pieces @ ..] if pieces.len() > 1 => {
+            merge_pieces(Path::new(output), pieces, &options.server)
         }
         ["serve"] => serve::serve(options.server.clone())
             .await
@@ -144,7 +153,12 @@ async fn record_replay(
         end_ms: options.to_seconds.map(|seconds| seconds * MS_PER_SECOND),
     };
     let (done, finished) = oneshot::channel();
-    let _ = jobs.send(Job { segment, done }).await;
+    let job = Job {
+        segment,
+        control: Control::unattended(),
+        done,
+    };
+    let _ = jobs.send(job).await;
     let Ok(recording) = finished.await else {
         return std::future::pending().await;
     };
@@ -163,6 +177,34 @@ async fn record_replay(
     recording
         .failure
         .map_or(Ok(()), |failure| Err(failure.into()))
+}
+
+fn merge_pieces(output: &Path, pieces: &[&str], server: &str) -> Result<(), CliError> {
+    let pieces: Result<Vec<_>, _> = pieces.iter().map(|path| read_piece(path)).collect();
+    let merged = merge(pieces?)?;
+    write_mcpr(output, &merged.packets, server)?;
+    for seam in &merged.seams {
+        println!(
+            "Joined at {} ms: offset {} ms, {} samples, mean distance {:?}",
+            seam.at_ms, seam.offset_ms, seam.samples, seam.position_error
+        );
+    }
+    println!(
+        "Saved {} packets to {}",
+        merged.packets.len(),
+        output.display()
+    );
+    Ok(())
+}
+
+fn read_piece(path: &str) -> Result<Vec<TimedPacket>, CliError> {
+    let recording = replay_file::Recording::open(&fs::read(path).map_err(Error::from)?)
+        .map_err(|error| CliError::Unreadable(path.to_owned(), error))?;
+    let packets = recording.packets().map(|packet| TimedPacket {
+        time_ms: packet.time,
+        data: Writer::packet(packet.id).bytes(packet.body).finish(),
+    });
+    Ok(packets.collect())
 }
 
 fn load_account(path: &Path) -> Result<Account, Error> {

@@ -1,7 +1,7 @@
 use replay_protocol::Reader;
 use replay_recorder::{
-    Bot, BotState, Coverage, Endpoint, Http, Identity, Job, PacketReader, PacketWriter, Segment,
-    Writer, write_mcpr,
+    Bot, BotState, Control, Coverage, Endpoint, Http, Identity, Job, PacketReader, PacketWriter,
+    Segment, Writer, write_mcpr,
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -237,8 +237,15 @@ async fn a_parked_bot_reconnects_after_a_kick_and_records_a_replay() {
         end_ms: None,
     };
     let (done, finished) = oneshot::channel();
-    assert!(job_sender.send(Job { segment, done }).await.is_ok());
+    let (control, remote) = Control::remote();
+    let job = Job {
+        segment,
+        control,
+        done,
+    };
+    assert!(job_sender.send(job).await.is_ok());
     let recording = finished.await.unwrap();
+    assert_eq!(*remote.coverage.borrow(), recording.coverage);
     let _server = server.await.unwrap();
     let ready = |state: &BotState| *state == BotState::Ready;
     states.wait_for(ready).await.unwrap();

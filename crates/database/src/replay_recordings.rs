@@ -1,11 +1,21 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
 const COLUMNS: &str = "replay_id, requested_by, public, share_key, state, state_detail, account_id, attempts, \
-     needs_rank_above, duration_ms, size_bytes, queued_at, started_at, finished_at";
+     needs_rank_above, duration_ms, size_bytes, played_before, queued_at, started_at, finished_at";
 const RANK_ORDER: &str = "ARRAY['none', 'vip', 'vip_plus', 'mvp', 'mvp_plus', 'mvp_plus_plus']";
 const VIEWING_MINUTES: &str = "CASE $2 WHEN 'none' THEN 30 WHEN 'vip' THEN 1440 WHEN 'vip_plus' THEN 2880 WHEN 'mvp' THEN 4320 END";
+const RANKS: [&str; 6] = [
+    "none",
+    "vip",
+    "vip_plus",
+    "mvp",
+    "mvp_plus",
+    "mvp_plus_plus",
+];
+const VIEWING_MINUTES_BY_RANK: [Option<i64>; 6] =
+    [Some(30), Some(1440), Some(2880), Some(4320), None, None];
 const WATCH_PAGE: &str = "https://urchin.gg/replays";
 const DASHED_UUID: &str = "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$";
 
@@ -22,6 +32,7 @@ pub struct ReplayRecording {
     pub needs_rank_above: Option<String>,
     pub duration_ms: Option<i32>,
     pub size_bytes: Option<i64>,
+    pub played_before: DateTime<Utc>,
     pub queued_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
@@ -32,6 +43,21 @@ pub struct ReplayRecordingRepository<'a> {
 }
 
 impl ReplayRecording {
+    pub fn may_be_opened_by(&self, rank: &str) -> bool {
+        let place = |rank: &str| RANKS.iter().position(|known| *known == rank);
+        let Some(held) = place(rank) else {
+            return false;
+        };
+        let above_floor = self
+            .needs_rank_above
+            .as_deref()
+            .and_then(place)
+            .is_none_or(|floor| held > floor);
+        let in_window = VIEWING_MINUTES_BY_RANK[held]
+            .is_none_or(|minutes| self.played_before > Utc::now() - Duration::minutes(minutes));
+        above_floor && in_window
+    }
+
     pub fn watch_url(&self) -> String {
         let page = format!("{WATCH_PAGE}?id={}", self.replay_id);
         if self.public {

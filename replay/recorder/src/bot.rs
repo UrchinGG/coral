@@ -11,7 +11,7 @@ use crate::client::Client;
 use crate::connection::{Endpoint, Proxy, connect};
 use crate::failure::{Failure, FailureCode};
 use crate::flow::Segment;
-use crate::recorder::{Recording, record};
+use crate::recorder::{Control, Recording, record};
 
 const LIMBO_COMMAND: &str = "/limbo";
 const LIMBO_ARRIVAL: &str = "spawned in limbo";
@@ -32,6 +32,7 @@ pub struct Bot {
 
 pub struct Job {
     pub segment: Segment,
+    pub control: Control,
     pub done: oneshot::Sender<Recording>,
 }
 
@@ -120,7 +121,7 @@ async fn serve(
             }
         };
         state.send_replace(BotState::Busy);
-        let recording = record(client, job.segment).await;
+        let recording = record(client, job.segment, job.control).await;
         let lost = recording.failure.clone().filter(Failure::ends_connection);
         let _ = job.done.send(recording);
         if let Some(failure) = lost {

@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use tokio::sync::watch;
 use tokio::time::sleep_until;
 
 use crate::client::Client;
@@ -20,12 +21,38 @@ pub struct Recording {
     pub failure: Option<Failure>,
 }
 
+pub struct Control {
+    end_ms: watch::Receiver<Option<u32>>,
+    coverage: watch::Sender<Option<Coverage>>,
+}
+
+pub struct Remote {
+    pub end_ms: watch::Sender<Option<u32>>,
+    pub coverage: watch::Receiver<Option<Coverage>>,
+}
+
 enum Outcome {
     Finished,
     Failed(Failure),
 }
 
-pub async fn record(client: &mut Client, segment: Segment) -> Recording {
+impl Control {
+    pub fn remote() -> (Control, Remote) {
+        let (end_sender, end_ms) = watch::channel(None);
+        let (coverage, coverage_receiver) = watch::channel(None);
+        let remote = Remote {
+            end_ms: end_sender,
+            coverage: coverage_receiver,
+        };
+        (Control { end_ms, coverage }, remote)
+    }
+
+    pub fn unattended() -> Control {
+        Control::remote().0
+    }
+}
+
+pub async fn record(client: &mut Client, segment: Segment, control: Control) -> Recording {
     let started_at = Instant::now();
     let mut flow = Flow::new(segment, started_at);
     let mut packets = Vec::new();
@@ -46,8 +73,14 @@ pub async fn record(client: &mut Client, segment: Segment) -> Recording {
             },
             _ = sleep_until(wake.into()) => Vec::new(),
         };
+        if let Some(end_ms) = *control.end_ms.borrow() {
+            flow.shorten(end_ms);
+        }
         let now = Instant::now();
         actions.extend(flow.on_time(now));
+        control
+            .coverage
+            .send_if_modified(|seen| std::mem::replace(seen, flow.coverage()) != flow.coverage());
         if now >= nudge_at {
             client.nudge();
             nudge_at = now + NUDGE_INTERVAL;
