@@ -6,11 +6,14 @@ use database::ReplayRecording;
 use replay_recorder::schedule::{
     Covered, GAP_MARGIN_MS, Gap, HANDOVER_MS, MIN_JOIN_MS, Stretch, chain, choose_split, uncovered,
 };
-use replay_recorder::{Control, Recording, Remote, Segment, TimedPacket};
+use replay_recorder::{Control, Failure, FailureCode, Recording, Remote, Segment, TimedPacket};
 use uuid::Uuid;
 
 const FREE_FOR: Duration = Duration::from_secs(12);
-const FREE_SOON: Duration = Duration::from_secs(20);
+const UNCLAIMED_FOR: Duration = Duration::from_secs(120);
+const MAX_RETRIES: u32 = 3;
+pub const INCOMPLETE: &str = "Parts of the replay could not be recorded.";
+const BOT_STOPPED: &str = "The bot stopped before recording.";
 const CLOCK_STEP_MS: u32 = 1_000;
 
 #[derive(Default)]
@@ -28,8 +31,8 @@ pub struct Assignment {
 
 pub enum Progress {
     Recording,
-    Missing(Gap),
     Complete,
+    Failed(Failure),
 }
 
 pub struct Recorded {
@@ -45,7 +48,6 @@ pub struct Pieces {
 
 struct Free {
     rank: String,
-    from: Instant,
     until: Instant,
 }
 
@@ -55,6 +57,9 @@ struct Shared {
     stretches_started: u32,
     stretches: Vec<Running>,
     abandoned: Vec<Gap>,
+    retries: u32,
+    idle_since: Option<Instant>,
+    failure: Option<Failure>,
     pieces: Vec<Piece>,
     failed_accounts: Vec<i64>,
 }
@@ -82,6 +87,9 @@ impl Splitting {
             stretches_started: 0,
             stretches: Vec::new(),
             abandoned: Vec::new(),
+            retries: 0,
+            idle_since: None,
+            failure: None,
             pieces: Vec::new(),
             failed_accounts: Vec::new(),
         };
@@ -95,34 +103,12 @@ impl Splitting {
         assignment
     }
 
-    pub fn fill(&self, replay_id: Uuid, account_id: i64, gap: Gap) -> Option<Assignment> {
-        let mut replays = self.replays();
-        let shared = replays.get_mut(&replay_id)?;
-        if shared.stretches.is_empty() {
-            shared.abandoned.clear();
-        } else {
-            shared.abandoned.retain(|abandoned| *abandoned != gap);
-        }
-        Some(shared.start(account_id, gap, gap.to_ms))
-    }
-
-    pub fn rest(&self, account_id: i64, rank: &str, rest: Duration) {
-        let back = Instant::now() + rest;
-        let resting = Free {
-            rank: rank.to_owned(),
-            from: back.checked_sub(FREE_SOON).unwrap_or(back),
-            until: back + FREE_FOR,
-        };
-        self.free().insert(account_id, resting);
-    }
-
     pub fn help(&self, account_id: i64, rank: &str) -> Option<Assignment> {
         let now = Instant::now();
         let mut free = self.free();
         free.retain(|_, bot| bot.until > now);
         let asking = Free {
             rank: rank.to_owned(),
-            from: now,
             until: now + FREE_FOR,
         };
         free.insert(account_id, asking);
@@ -142,8 +128,7 @@ impl Splitting {
             .filter_map(|shared| {
                 let duration_ms = shared.known_duration()?;
                 let stretches = shared.planned();
-                let able =
-                    |bot: &&Free| bot.from <= now && shared.recording.may_be_opened_by(&bot.rank);
+                let able = |bot: &&Free| shared.recording.may_be_opened_by(&bot.rank);
                 let free_bots = free.values().filter(able).count() as u32;
                 let split = choose_split(&stretches, duration_ms, free_bots)?;
                 let remaining = stretches[split.stretch].remaining_ms(duration_ms);
@@ -205,21 +190,17 @@ impl Splitting {
         if let Some(relieved) = never_relieved {
             relieved.to_ms = finished.to_ms;
         }
-        let failed = recording
-            .as_ref()
-            .is_none_or(|recording| recording.failure.is_some());
-        if failed {
-            shared.failed_accounts.push(finished.account_id);
-            let reached_ms = recording
-                .as_ref()
-                .and_then(|recording| recording.coverage)
-                .map(|coverage| coverage.end_clock_ms);
-            shared.abandon(&finished, reached_ms);
-        }
-        let Some(coverage) = recording.as_ref().and_then(|recording| recording.coverage) else {
-            return;
+        let failure = match &recording {
+            Some(recording) => recording.failure.clone(),
+            None => Some(Failure::new(FailureCode::ConnectionEnded, BOT_STOPPED)),
         };
-        let Some(recording) = recording else {
+        let coverage = recording.as_ref().and_then(|recording| recording.coverage);
+        if let Some(failure) = failure {
+            shared.failed_accounts.push(finished.account_id);
+            let reached_ms = coverage.map(|coverage| coverage.end_clock_ms);
+            shared.recover(&finished, reached_ms, failure);
+        }
+        let (Some(recording), Some(coverage)) = (recording, coverage) else {
             return;
         };
         shared.duration_ms.get_or_insert(coverage.duration_ms);
@@ -236,27 +217,31 @@ impl Splitting {
     }
 
     pub fn progress(&self, replay_id: Uuid) -> Progress {
-        let replays = self.replays();
-        let Some(shared) = replays.get(&replay_id) else {
+        let mut replays = self.replays();
+        let Some(shared) = replays.get_mut(&replay_id) else {
             return Progress::Complete;
         };
-        if let Some(abandoned) = shared.abandoned.first() {
-            return Progress::Missing(*abandoned);
+        if let Some(failure) = &shared.failure {
+            return Progress::Failed(failure.clone());
         }
         if !shared.stretches.is_empty() {
+            shared.idle_since = None;
             return Progress::Recording;
         }
-        let whole = Gap {
-            from_ms: 0,
-            to_ms: None,
-        };
-        let Some(duration_ms) = shared.duration_ms else {
-            return Progress::Missing(whole);
-        };
         let covered: Vec<Covered> = shared.pieces.iter().map(|piece| piece.covered).collect();
-        match uncovered(&covered, duration_ms).first() {
-            Some(gap) => Progress::Missing(*gap),
-            None => Progress::Complete,
+        let missing = shared
+            .duration_ms
+            .and_then(|duration_ms| uncovered(&covered, duration_ms).first().copied());
+        let waited = shared.idle_since.get_or_insert_with(Instant::now).elapsed();
+        match missing {
+            None if shared.duration_ms.is_some() => Progress::Complete,
+            Some(gap) if shared.abandoned.is_empty() && shared.retries < MAX_RETRIES => {
+                shared.retries += 1;
+                shared.abandoned.push(gap);
+                Progress::Recording
+            }
+            _ if !shared.abandoned.is_empty() && waited < UNCLAIMED_FOR => Progress::Recording,
+            _ => Progress::Failed(Failure::new(FailureCode::RecordingTimeout, INCOMPLETE)),
         }
     }
 
@@ -320,9 +305,10 @@ impl Shared {
         }
     }
 
-    fn abandon(&mut self, finished: &Running, reached_ms: Option<u32>) {
+    fn recover(&mut self, finished: &Running, reached_ms: Option<u32>, failure: Failure) {
         let handed_on = finished.relieves.is_some();
         let Some(planned_end_ms) = finished.to_ms.or(self.known_duration()) else {
+            self.failure.get_or_insert(failure);
             return;
         };
         let reached_ms = reached_ms.unwrap_or(finished.from_ms);
@@ -354,7 +340,9 @@ impl Shared {
     }
 
     fn accepts(&self, account_id: i64, rank: &str) -> bool {
-        !self.failed_accounts.contains(&account_id) && self.recording.may_be_opened_by(rank)
+        self.failure.is_none()
+            && !self.failed_accounts.contains(&account_id)
+            && self.recording.may_be_opened_by(rank)
     }
 
     fn known_duration(&self) -> Option<u32> {
@@ -402,7 +390,7 @@ mod tests {
     use super::*;
 
     const TEN_MINUTES: u32 = 600_000;
-    const OWNER: i64 = 1;
+    const FIRST: i64 = 1;
     const HELPER: i64 = 2;
 
     fn queued(played_hours_ago: i64) -> ReplayRecording {
@@ -413,7 +401,7 @@ mod tests {
             share_key: String::new(),
             state: "recording".to_owned(),
             state_detail: String::new(),
-            account_id: Some(OWNER),
+            account_id: Some(FIRST),
             attempts: 1,
             needs_rank_above: None,
             duration_ms: None,
@@ -447,7 +435,7 @@ mod tests {
     fn a_helper_takes_the_back_half_and_the_pieces_come_back_in_order() {
         let splitting = Splitting::default();
         let replay = queued(1);
-        let whole = splitting.open(&replay, OWNER);
+        let whole = splitting.open(&replay, FIRST);
         assert!(splitting.help(HELPER, "vip").is_none());
 
         let playing = Coverage {
@@ -547,36 +535,39 @@ mod tests {
     }
 
     #[test]
-    fn only_bots_that_can_still_join_count_as_free() {
+    fn a_bot_that_took_a_replay_no_longer_counts_as_free() {
         let splitting = Splitting::default();
         let replay = queued(1);
-        assert!(splitting.help(OWNER, "vip").is_none());
-        splitting.open(&replay, OWNER);
+        assert!(splitting.help(FIRST, "vip").is_none());
+        splitting.open(&replay, FIRST);
         playing(&splitting, &replay, 0, 100_000);
-        splitting.rest(3, "vip", Duration::from_secs(600));
-        splitting.rest(4, "vip", Duration::from_secs(5));
         let split = splitting.help(HELPER, "vip").unwrap();
-        assert_eq!(split.segment.start_ms, 436_000);
+        assert_eq!(split.segment.start_ms, 354_000);
+    }
+
+    #[test]
+    fn a_replay_nobody_could_open_fails_with_the_first_bots_reason() {
+        let splitting = Splitting::default();
+        let replay = queued(1);
+        let whole = splitting.open(&replay, FIRST);
+        splitting.finish(replay.replay_id, whole.stretch, None);
+        let Progress::Failed(failure) = splitting.progress(replay.replay_id) else {
+            panic!("expected a failure");
+        };
+        assert_eq!(failure.code, FailureCode::ConnectionEnded);
+        assert!(splitting.help(HELPER, "vip").is_none());
     }
 
     #[test]
     fn a_failed_bots_remainder_goes_to_the_next_free_bot() {
         let splitting = Splitting::default();
         let replay = queued(1);
-        splitting.open(&replay, OWNER);
+        splitting.open(&replay, FIRST);
         playing(&splitting, &replay, 0, 100_000);
         let last = splitting.help(HELPER, "vip").unwrap();
         playing(&splitting, &replay, 1, 357_000);
         splitting.hand_over();
         splitting.finish(replay.replay_id, last.stretch, None);
-        assert!(matches!(
-            splitting.progress(replay.replay_id),
-            Progress::Missing(Gap {
-                from_ms: 354_000,
-                to_ms: None
-            })
-        ));
-
         let rescue = splitting.help(3, "vip").unwrap();
         assert_eq!(
             (rescue.segment.start_ms, rescue.segment.end_ms),
@@ -593,7 +584,7 @@ mod tests {
     fn a_bot_joining_between_two_others_waits_for_its_own_hand_over() {
         let splitting = Splitting::default();
         let replay = queued(1);
-        splitting.open(&replay, OWNER);
+        splitting.open(&replay, FIRST);
         let show = |stretch: usize, end_clock_ms: u32, corrected_clock_ms: Option<u32>| {
             let coverage = Coverage {
                 start_clock_ms: end_clock_ms,
@@ -637,16 +628,17 @@ mod tests {
     fn a_lost_stretch_leaves_a_gap_and_its_bot_is_not_asked_again() {
         let splitting = Splitting::default();
         let replay = queued(30);
-        let whole = splitting.open(&replay, OWNER);
+        let whole = splitting.open(&replay, FIRST);
         splitting.finish(replay.replay_id, whole.stretch, recorded(0, 200_000));
-        let Progress::Missing(gap) = splitting.progress(replay.replay_id) else {
-            panic!("expected a gap");
-        };
-        assert_eq!((gap.from_ms, gap.to_ms), (194_000, None));
-
-        let helping = splitting.help(HELPER, "vip_plus");
-        assert!(helping.is_none());
-        let filling = splitting.fill(replay.replay_id, HELPER, gap).unwrap();
+        assert!(matches!(
+            splitting.progress(replay.replay_id),
+            Progress::Recording
+        ));
+        let filling = splitting.help(HELPER, "vip_plus").unwrap();
+        assert_eq!(
+            (filling.segment.start_ms, filling.segment.end_ms),
+            (194_000, None)
+        );
         splitting.finish(replay.replay_id, filling.stretch, None);
         let shared = splitting.replays();
         let shared = &shared[&replay.replay_id];

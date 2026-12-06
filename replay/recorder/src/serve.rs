@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{MissedTickBehavior, interval, sleep};
 use uuid::Uuid;
 
-use crate::splitting::{Assignment, Progress, Splitting};
+use crate::splitting::{Assignment, INCOMPLETE, Progress, Splitting};
 use crate::vault::Vault;
 
 const POOL: PoolSettings = PoolSettings {
@@ -48,15 +48,12 @@ const REVIEW_WINDOW_DAYS: i32 = 3;
 const WAITING_PER_SUBMITTER: i64 = 5;
 const ABANDONED_AFTER_HOURS: i32 = 3;
 const QUEUE_POLL: Duration = Duration::from_secs(5);
-const REST_BETWEEN_RECORDINGS: Duration = Duration::from_secs(60);
 const DAILY_WINDOW_HOURS: i32 = 24;
 const DAILY_RECORDINGS: i64 = 60;
 const DAILY_CAP_RECHECK: Duration = Duration::from_secs(600);
 const RETRY_DELAYS_SECONDS: [f64; 3] = [5.0, 20.0, 60.0];
 const UNRANKED: &str = "none";
 const SHARED_POLL: Duration = Duration::from_secs(1);
-const MAX_GAP_FILLS: u32 = 3;
-const INCOMPLETE: &str = "Parts of the replay could not be recorded.";
 const PLAYER_UUID_VERSION: u128 = 4;
 const UUID_VERSION_SHIFT: u32 = 76;
 const UUID_VERSION_MASK: u128 = 0xf;
@@ -226,7 +223,7 @@ impl Service {
         RecorderRepository::new(self.database.pool())
     }
 
-    async fn run_account(&self, account: &RecorderAccount) -> Outcome<()> {
+    async fn run_account(self: &Arc<Self>, account: &RecorderAccount) -> Outcome<()> {
         let Some(exit) = self.accounts().claim_proxy(account.id).await? else {
             self.accounts()
                 .set_state_detail(account.id, WAITING_FOR_EXIT)
@@ -331,7 +328,7 @@ impl Service {
         Ok(())
     }
 
-    async fn run_bot(&self, id: i64, proxy: Proxy, http: Http) -> Outcome<()> {
+    async fn run_bot(self: &Arc<Self>, id: i64, proxy: Proxy, http: Http) -> Outcome<()> {
         let bot = Bot {
             endpoint: Endpoint {
                 host: self.server.clone(),
@@ -363,7 +360,7 @@ impl Service {
     }
 
     async fn dispatch(
-        &self,
+        self: &Arc<Self>,
         id: i64,
         jobs: mpsc::Sender<Job>,
         mut states: watch::Receiver<BotState>,
@@ -387,36 +384,24 @@ impl Service {
                 .await?
                 .and_then(|account| account.hypixel_rank)
                 .unwrap_or_else(|| UNRANKED.to_owned());
-            let Some(claimed) = queue.claim(id, &rank).await? else {
-                let Some(back_half) = self.splitting.help(id, &rank) else {
-                    sleep(QUEUE_POLL).await;
-                    continue;
-                };
-                if self.record_stretch(&jobs, back_half).await.is_none() {
-                    return std::future::pending().await;
+            let assignment = match queue.claim(id, &rank).await? {
+                Some(claimed) => {
+                    let whole = self.splitting.open(&claimed, id);
+                    tokio::spawn(self.clone().coordinate(claimed, rank));
+                    whole
                 }
-                self.rest(id, &rank).await;
-                continue;
+                None => match self.splitting.help(id, &rank) {
+                    Some(assignment) => assignment,
+                    None => {
+                        sleep(QUEUE_POLL).await;
+                        continue;
+                    }
+                },
             };
-            let Some(recording) = self.record_shared(id, &claimed, &jobs).await? else {
-                queue
-                    .requeue(
-                        claimed.replay_id,
-                        "The bot stopped before recording.",
-                        0.0,
-                        None,
-                    )
-                    .await?;
+            if self.record_stretch(&jobs, assignment).await.is_none() {
                 return std::future::pending().await;
-            };
-            self.settle(&claimed, &rank, recording).await?;
-            self.rest(id, &rank).await;
+            }
         }
-    }
-
-    async fn rest(&self, id: i64, rank: &str) {
-        self.splitting.rest(id, rank, REST_BETWEEN_RECORDINGS);
-        sleep(REST_BETWEEN_RECORDINGS).await;
     }
 
     async fn record_stretch(
@@ -445,49 +430,37 @@ impl Service {
         failure
     }
 
-    async fn record_shared(
-        &self,
-        id: i64,
-        claimed: &ReplayRecording,
-        jobs: &mpsc::Sender<Job>,
-    ) -> Outcome<Option<Recording>> {
+    async fn coordinate(self: Arc<Self>, claimed: ReplayRecording, rank: String) {
         let replay_id = claimed.replay_id;
-        let whole = self.splitting.open(claimed, id);
-        let mut last = self.record_stretch(jobs, whole).await;
-        let mut fills = 0;
-        loop {
-            let failure = match (&last, self.splitting.progress(replay_id)) {
-                (None, _) => {
-                    self.splitting.close(replay_id);
-                    return Ok(None);
-                }
-                (Some(Some(failure)), _) if fills == 0 => Some(failure.clone()),
-                (_, Progress::Recording) => {
-                    sleep(SHARED_POLL).await;
-                    continue;
-                }
-                (_, Progress::Complete) => break,
-                (_, Progress::Missing(_)) if fills == MAX_GAP_FILLS => Some(RecordingFailure::new(
-                    FailureCode::RecordingTimeout,
-                    INCOMPLETE,
-                )),
-                (_, Progress::Missing(gap)) => {
-                    fills += 1;
-                    if let Some(filling) = self.splitting.fill(replay_id, id, gap) {
-                        last = self.record_stretch(jobs, filling).await;
-                    }
-                    continue;
-                }
-            };
-            self.splitting.close(replay_id);
-            return Ok(Some(Recording {
+        if let Err(error) = self.finish_shared(&claimed, &rank).await {
+            eprintln!("could not finish replay {replay_id}: {error}");
+        }
+        self.splitting.close(replay_id);
+    }
+
+    async fn finish_shared(&self, claimed: &ReplayRecording, rank: &str) -> Outcome<()> {
+        let replay_id = claimed.replay_id;
+        let failure = loop {
+            match self.splitting.progress(replay_id) {
+                Progress::Recording => sleep(SHARED_POLL).await,
+                Progress::Complete => break None,
+                Progress::Failed(failure) => break Some(failure),
+            }
+        };
+        let pieces = self
+            .splitting
+            .close(replay_id)
+            .filter(|_| failure.is_none());
+        let Some(pieces) = pieces else {
+            let failure = failure.unwrap_or_else(|| {
+                RecordingFailure::new(FailureCode::RecordingTimeout, INCOMPLETE)
+            });
+            let failed = Recording {
                 packets: Vec::new(),
                 coverage: None,
-                failure,
-            }));
-        }
-        let Some(pieces) = self.splitting.close(replay_id) else {
-            return Ok(None);
+                failure: Some(failure),
+            };
+            return self.settle(claimed, rank, failed).await;
         };
         let duration_ms = pieces.duration_ms;
         let merged = tokio::task::spawn_blocking(move || merge(pieces.in_order)).await??;
@@ -497,7 +470,7 @@ impl Service {
                 seam.at_ms, seam.offset_ms, seam.samples, seam.position_error
             );
         }
-        Ok(Some(Recording {
+        let recorded = Recording {
             packets: merged.packets,
             coverage: Some(Coverage {
                 start_clock_ms: 0,
@@ -506,7 +479,8 @@ impl Service {
                 corrected_clock_ms: Some(0),
             }),
             failure: None,
-        }))
+        };
+        self.settle(claimed, rank, recorded).await
     }
 
     async fn settle(
