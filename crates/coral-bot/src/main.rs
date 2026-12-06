@@ -99,6 +99,7 @@ async fn init_data() -> Result<Data> {
             .unwrap_or(0),
         info_cache: Arc::new(Mutex::new(Default::default())),
         leaderboard_cache: Arc::new(Mutex::new(Default::default())),
+        wrapped: Arc::new(Default::default()),
     })
 }
 

@@ -217,6 +217,24 @@ impl<'a> WrappedRepository<'a> {
         .await
     }
 
+    pub async fn catch_experience(
+        &self,
+        uuids: &[String],
+    ) -> Result<Vec<(String, i64)>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT uuid, experience FROM (
+                 SELECT DISTINCT ON (uuid) uuid,
+                        (data->'stats'->'Bedwars'->>'Experience')::numeric::bigint AS experience
+                 FROM player_snapshots
+                 WHERE uuid = ANY($1) AND is_baseline
+                 ORDER BY uuid, timestamp DESC
+             ) latest WHERE experience IS NOT NULL",
+        )
+        .bind(uuids)
+        .fetch_all(self.pool)
+        .await
+    }
+
     pub async fn reviews(
         &self,
         discord_id: i64,
@@ -867,6 +885,38 @@ mod tests {
                     .unwrap();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn catch_experience_reads_latest_baseline() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let seed = unique(968_000_000_000_000_000);
+        let (a, b) = (format!("wa{seed:x}"), format!("wb{seed:x}"));
+        for (uuid, exp, ts) in [
+            (&a, 1000, "2026-02-01T00:00:00Z"),
+            (&a, 5000, "2026-09-01T00:00:00Z"),
+            (&b, 9000, "2026-03-01T00:00:00Z"),
+        ] {
+            sqlx::query(
+                "INSERT INTO player_snapshots (uuid, timestamp, is_baseline, data)
+                 VALUES ($1, $2, TRUE, jsonb_build_object('stats',
+                     jsonb_build_object('Bedwars', jsonb_build_object('Experience', $3::bigint))))",
+            )
+            .bind(uuid)
+            .bind(at(ts))
+            .bind(exp)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let mut rows = WrappedRepository::new(&pool)
+            .catch_experience(&[a.clone(), b.clone(), "missing".into()])
+            .await
+            .unwrap();
+        rows.sort();
+        assert_eq!(rows, vec![(a, 5000), (b, 9000)]);
     }
 
     #[tokio::test]

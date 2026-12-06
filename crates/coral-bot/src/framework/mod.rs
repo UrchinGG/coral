@@ -60,6 +60,7 @@ pub struct Data {
     pub started_at: i64,
     pub info_cache: Arc<Mutex<commands::admin::info::InfoCache>>,
     pub leaderboard_cache: Arc<Mutex<commands::user::leaderboard::LeaderboardCache>>,
+    pub wrapped: Arc<commands::user::wrapped::cache::WrappedCache>,
 }
 
 impl Data {
@@ -167,6 +168,7 @@ impl Handler {
             commands::user::help::register(),
             commands::admin::info::register(),
             commands::user::leaderboard::register(),
+            commands::user::wrapped::register(),
             commands::admin::manage::register(),
             commands::admin::strike::register(),
             commands::blacklist::evidence_post::confirm::register(),
@@ -245,6 +247,7 @@ impl Handler {
             "help" => commands::user::help::run(ctx, command, &self.data).await,
             "info" => commands::admin::info::run(ctx, command, &self.data).await,
             "leaderboard" => commands::user::leaderboard::run(ctx, command, &self.data).await,
+            "wrapped" => commands::user::wrapped::run(ctx, command, &self.data).await,
             "manage" => commands::admin::manage::run(ctx, command, &self.data).await,
             "strike" => commands::admin::strike::run(ctx, command, &self.data).await,
             "confirm" => {
@@ -372,6 +375,9 @@ impl Handler {
             }
             _ if id.starts_with(commands::user::leaderboard::SELECT_PREFIX) => {
                 commands::user::leaderboard::handle_select(ctx, component, &self.data).await
+            }
+            _ if id.starts_with(commands::user::wrapped::ID_PREFIX) => {
+                commands::user::wrapped::handle_component(ctx, component, &self.data).await
             }
             "help_button" => {
                 commands::user::help::handle_help_button(ctx, component, &self.data).await

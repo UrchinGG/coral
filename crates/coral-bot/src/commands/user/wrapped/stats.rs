@@ -5,6 +5,8 @@ use database::{
     to_eastern,
 };
 
+use render::cards::format_number;
+
 use super::YEAR;
 use super::bedwars::BedwarsYear;
 
@@ -144,8 +146,23 @@ pub fn top_percent(rank: usize, of: usize) -> u32 {
     (rank * 100).div_ceil(of.max(1)) as u32
 }
 
+pub fn rank_of(rows: &[(i64, i64)], discord_id: i64) -> Option<(usize, usize)> {
+    let mine = rows
+        .iter()
+        .find(|(id, total)| *id == discord_id && *total > 0)?
+        .1;
+    let ahead = rows.iter().filter(|(_, total)| *total > mine).count();
+    let of = rows.iter().filter(|(_, total)| *total > 0).count();
+    Some((ahead + 1, of))
+}
+
 pub fn rank_line(rank: usize, of: usize, noun: &str) -> String {
-    format!("#{rank} of {of} {noun} (top {}%)", top_percent(rank, of))
+    format!(
+        "#{} of {} {noun} (top {}%)",
+        format_number(rank as u64),
+        format_number(of as u64),
+        top_percent(rank, of)
+    )
 }
 
 pub fn slides(s: &WrappedStats) -> Vec<Slide> {
@@ -367,6 +384,15 @@ mod tests {
 
     fn at(s: &str) -> DateTime<Utc> {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn rank_counts_strictly_greater_totals() {
+        let rows = vec![(1, 10), (2, 8), (3, 8), (4, 5)];
+        assert_eq!(rank_of(&rows, 3), Some((2, 4)));
+        assert_eq!(rank_of(&rows, 4), Some((4, 4)));
+        assert_eq!(rank_of(&rows, 9), None);
+        assert_eq!(rank_of(&[(1, 0)], 1), None);
     }
 
     #[test]
