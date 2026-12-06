@@ -8,6 +8,7 @@ use reqwest::blocking::Client;
 use serde::Deserialize;
 use serde_json::Value;
 
+use coral_bot::commands::user::wrapped;
 use coral_bot::preview::PlayerData;
 
 type RenderFn = fn(&PlayerData, &[String]) -> RgbaImage;
@@ -53,6 +54,66 @@ fn cards() -> Vec<Card> {
                 coral_bot::commands::stats::bedwars::cards::prestiges::render_prestiges()
             },
         },
+        Card {
+            name: "wrapped_intro",
+            description: "Wrapped intro slide (fixture data)",
+            needs_player: false,
+            render: |p, _| wrapped::cards::preview(wrapped::stats::Slide::Intro, p),
+        },
+        Card {
+            name: "wrapped_tagging",
+            description: "Wrapped tagging slide (fixture data)",
+            needs_player: false,
+            render: |p, _| wrapped::cards::preview(wrapped::stats::Slide::Tagging, p),
+        },
+        Card {
+            name: "wrapped_catches",
+            description: "Wrapped catches slide (fixture data)",
+            needs_player: false,
+            render: |p, _| wrapped::cards::preview(wrapped::stats::Slide::Catches, p),
+        },
+        Card {
+            name: "wrapped_reviews",
+            description: "Wrapped reviews slide (fixture data)",
+            needs_player: false,
+            render: |p, _| wrapped::cards::preview(wrapped::stats::Slide::Reviews, p),
+        },
+        Card {
+            name: "wrapped_lookups",
+            description: "Wrapped lookups slide (fixture data)",
+            needs_player: false,
+            render: |p, _| wrapped::cards::preview(wrapped::stats::Slide::Lookups, p),
+        },
+        Card {
+            name: "wrapped_bedwars",
+            description: "Wrapped bedwars slide (fixture data)",
+            needs_player: false,
+            render: |p, _| wrapped::cards::preview(wrapped::stats::Slide::Bedwars, p),
+        },
+        Card {
+            name: "wrapped_rankings",
+            description: "Wrapped rankings slide (fixture data)",
+            needs_player: false,
+            render: |p, _| wrapped::cards::preview(wrapped::stats::Slide::Rankings, p),
+        },
+        Card {
+            name: "wrapped_milestones",
+            description: "Wrapped milestones slide (fixture data)",
+            needs_player: false,
+            render: |p, _| wrapped::cards::preview(wrapped::stats::Slide::Milestones, p),
+        },
+        Card {
+            name: "wrapped_community",
+            description: "Wrapped community slide (fixture data)",
+            needs_player: false,
+            render: |p, _| wrapped::cards::preview(wrapped::stats::Slide::Community, p),
+        },
+        Card {
+            name: "wrapped_summary",
+            description: "Wrapped summary slide (fixture data)",
+            needs_player: false,
+            render: |p, _| wrapped::cards::preview(wrapped::stats::Slide::Summary, p),
+        },
     ]
 }
 
@@ -95,13 +156,30 @@ fn main() {
         (PlayerData::empty(), args[1..].to_vec())
     };
 
-    let image = (card.render)(&player_data, &extra_args);
-
     let output = args
         .iter()
         .find_map(|a| a.strip_prefix("--out="))
         .unwrap_or("preview.png");
-    image.save(output).expect("Failed to save image");
+    let animated = card
+        .name
+        .strip_prefix("wrapped_")
+        .and_then(|key| {
+            wrapped::stats::Slide::ALL
+                .into_iter()
+                .find(|slide| slide.key() == key)
+        })
+        .filter(|_| output.ends_with(".gif"));
+    match animated {
+        Some(slide) => {
+            let file = wrapped::cards::preview_file(slide, &player_data)
+                .expect("Failed to render animation");
+            std::fs::write(output, file.bytes).expect("Failed to save animation");
+        }
+        None => {
+            let image = (card.render)(&player_data, &extra_args);
+            image.save(output).expect("Failed to save image");
+        }
+    }
     println!("Saved {} to {output}", card.name);
 }
 

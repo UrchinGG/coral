@@ -12,6 +12,7 @@ use crate::subjects::Form;
 
 mod keys;
 mod network;
+mod players;
 pub(crate) mod rows;
 mod span;
 mod tables;
@@ -20,6 +21,10 @@ mod tests;
 
 pub use keys::{KeySeries, requests_by_key};
 pub use network::{NETWORK_FOLD, advance_network};
+pub use players::{
+    PLAYER_DAY_RETENTION_DAYS, PLAYER_VIEWS_FEATURE, PLAYER_VIEWS_INTERVAL, PLAYER_VIEWS_WATERMARK,
+    day_start, next_day, prune_player_days, record_player_views_coverage, roll_player_day,
+};
 pub use span::{HOUR, MINUTE, Span, ceil_to, floor_to};
 pub use tables::{CALLER_HOUR, ROLLUP_TABLES, RollupTable, TRAFFIC_HOUR, TRAFFIC_MINUTE};
 

@@ -4,3 +4,4 @@ pub mod help;
 pub mod leaderboard;
 pub mod link;
 pub mod unlink;
+pub mod wrapped;

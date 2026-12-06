@@ -48,11 +48,13 @@ pub enum OverwriteOutcome {
 
 const COLS: &str = "id, uuid, kind, tag_type, reason, hide_username, expires_at, reviewed_by, author, displaced_author, ts";
 
-const COUNTS_AS_NEW_TAG: &str = "(e.displaced_author IS NOT NULL OR NOT EXISTS (
+pub(crate) const UNBOUNDED: &str = "'infinity'::timestamptz";
+
+pub(crate) const COUNTS_AS_NEW_TAG: &str = "(e.displaced_author IS NOT NULL OR NOT EXISTS (
     SELECT 1 FROM player_events c
     WHERE c.uuid = e.uuid AND c.kind = 'tag_clear' AND c.ts = e.ts AND c.id < e.id))";
 
-pub(crate) fn tag_ends_sql(authors: &str, since: &str) -> String {
+pub(crate) fn tag_ends_sql(authors: &str, since: &str, until: &str) -> String {
     format!(
         "WITH RECURSIVE sets AS (
              SELECT e.id, e.author, e.tag_type, e.ts, e.expires_at,
@@ -76,7 +78,7 @@ pub(crate) fn tag_ends_sql(authors: &str, since: &str) -> String {
              WHERE {authors} AND e.kind = 'tag_set' AND e.ts >= {since}
          ),
          chains AS (
-             SELECT ts AS start_ts, id AS cur_id FROM sets WHERE NOT reset
+             SELECT ts AS start_ts, id AS cur_id FROM sets WHERE NOT reset AND ts < {until}
              UNION ALL
              SELECT c.start_ts, s.next_id FROM chains c JOIN sets s ON s.id = c.cur_id
              WHERE s.next_id IS NOT NULL
@@ -445,7 +447,7 @@ impl<'a> BlacklistRepository<'a> {
                     COUNT(*) FILTER (WHERE state = 'removed') AS removed,
                     COUNT(*) FILTER (WHERE state = 'replaced') AS replaced
              FROM ends",
-            tag_ends_sql("e.author = $1", "$2"),
+            tag_ends_sql("e.author = $1", "$2", UNBOUNDED),
         ))
         .bind(author)
         .bind(since.unwrap_or(DateTime::UNIX_EPOCH))

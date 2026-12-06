@@ -277,7 +277,7 @@ pub(super) fn spawn_expiry_with_retain<T: Send + 'static>(
     });
 }
 
-pub(super) async fn fetch_skin(
+pub(crate) async fn fetch_skin(
     data: &Data,
     uuid: &str,
     skin_url: Option<&str>,
