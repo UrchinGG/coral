@@ -175,6 +175,8 @@ import Admin from "@/layouts/Admin.astro";
   const ONLINE = ["ready", "busy"];
   const SIGN_IN_POLL_MS = 3_000;
   const IDLE_POLL_MS = 15_000;
+  const REDRAW_MS = 60_000;
+  const REQUESTING_CODE = "Requesting a sign-in code…";
   const RANK_PREFIXES: Record<string, string> = {
     none: "§7",
     vip: "§a[VIP] ",
@@ -191,14 +193,25 @@ import Admin from "@/layouts/Admin.astro";
   let poll: ReturnType<typeof setTimeout>;
   let owner = false;
   let botNames = new Map<number, string>();
+  const drawn = new Map<string, string>();
 
-  const table = (name: string, header: Node, rows: Node[], empty: string) =>
+  function table(
+    name: string,
+    shown: unknown,
+    header: Node,
+    rows: Node[],
+    empty: string,
+  ) {
+    const key = `${Math.floor(Date.now() / REDRAW_MS)}${JSON.stringify(shown)}`;
+    if (drawn.get(name) === key) return;
+    drawn.set(name, key);
     part(name).replaceChildren(
       header,
       ...(rows.length
         ? rows
         : [el("p", { className: "empty", textContent: empty })]),
     );
+  }
 
   const head = (kind: string, labels: string[]) =>
     el(
@@ -226,6 +239,7 @@ import Admin from "@/layouts/Admin.astro";
         () => (part("status").textContent = ""),
         (error: Error) => (part("status").textContent = error.message),
       );
+      button.disabled = false;
       refresh();
     });
     return button;
@@ -258,8 +272,6 @@ import Admin from "@/layouts/Admin.astro";
       el("a", {
         className: "button small",
         href: prefilled.href,
-        target: "_blank",
-        rel: "noopener",
         textContent: "Sign In with Microsoft",
       }),
       el("span", {
@@ -413,6 +425,7 @@ import Admin from "@/layouts/Admin.astro";
     const recordings = await load<Recording[]>("/recorder/recordings");
     table(
       "recordings",
+      recordings,
       head("recording", ["Replay", "State", "Detail", "When", "Access"]),
       recordings.map(recordingRow),
       "Nothing has been recorded yet.",
@@ -423,6 +436,7 @@ import Admin from "@/layouts/Admin.astro";
     const proxies = await load<Proxy[]>("/recorder/proxies");
     table(
       "proxies",
+      [proxies, [...botNames]],
       head("exit", ["Address", "Note", "Held By", ""]),
       proxies.map(proxyRow),
       "No exits yet.",
@@ -441,6 +455,7 @@ import Admin from "@/layouts/Admin.astro";
     const columns = ["Level", "State", ""];
     table(
       "accounts",
+      list.accounts,
       head(`bot${owner ? " owned" : ""}`, [
         "Account",
         ...(owner ? ["Added By"] : []),
@@ -454,12 +469,18 @@ import Admin from "@/layouts/Admin.astro";
     const signingIn = list.accounts.some((account) =>
       SIGNING_IN.includes(account.state),
     );
+    const requesting = list.accounts.some(
+      (account) => account.state === "sign_in_requested",
+    );
+    if (requesting) part("status").textContent = REQUESTING_CODE;
+    else if (part("status").textContent === REQUESTING_CODE)
+      part("status").textContent = "";
     poll = setTimeout(refresh, signingIn ? SIGN_IN_POLL_MS : IDLE_POLL_MS);
   }
 
   part("add").addEventListener("click", async () => {
     await call("/recorder/accounts", "POST", {}).then(
-      () => (part("status").textContent = "Requesting a sign-in code…"),
+      () => (part("status").textContent = REQUESTING_CODE),
       (error: Error) => (part("status").textContent = error.message),
     );
     refresh();
