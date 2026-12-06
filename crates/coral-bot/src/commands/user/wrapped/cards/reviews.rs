@@ -1,60 +1,85 @@
 use image::RgbaImage;
 use render::canvas::NamedColor;
 
-use super::super::stats::Slide;
-use super::super::stats::WrappedStats;
-use super::{Tile, frame, headline, note, number, percent, since_note, tiles};
+use super::super::YEAR;
+use super::super::stats::{Slide, WrappedStats, share_of};
+use super::{
+    MONTHS, Motion, Tile, accent, bars, centered, frame, headline, highlight, line, note, number,
+    percent, since_note, tiles,
+};
 
-pub fn render(s: &WrappedStats) -> RgbaImage {
+pub fn render(s: &WrappedStats, m: Motion) -> RgbaImage {
     let r = &s.reviews;
     let canvas = frame(Slide::Reviews, "Reviews", &s.name);
     let canvas = if r.votes_cast > 0 {
-        headline(
+        let canvas = headline(
             canvas,
-            130,
-            &number(r.votes_cast),
+            118,
+            &number(m.count(r.votes_cast)),
             "reviews voted on",
             NamedColor::Aqua,
+        );
+        let share = share_of(r.votes_cast, s.community.votes_cast);
+        centered(
+            canvas,
+            282,
+            highlight(&[
+                (&share, true),
+                (&format!(" of all votes cast in {YEAR}"), false),
+            ]),
+            1.5,
         )
     } else {
         headline(
             canvas,
-            130,
-            &number(r.submitted),
+            118,
+            &number(m.count(r.submitted)),
             "reviews submitted",
             NamedColor::Aqua,
         )
     };
     let canvas = tiles(
         canvas,
-        320,
-        130,
+        326,
+        110,
         vec![
-            Tile::new(number(r.submitted), NamedColor::White, "submitted"),
+            Tile::new(number(m.count(r.submitted)), NamedColor::White, "submitted"),
             Tile::new(
-                percent(r.accepted, r.accepted + r.rejected),
+                percent(m.count(r.accepted), r.accepted + r.rejected),
                 NamedColor::Green,
                 "accepted",
             ),
-        ],
-    );
-    let canvas = tiles(
-        canvas,
-        466,
-        130,
-        vec![
             Tile::new(
-                percent(r.correct, r.correct + r.incorrect),
+                percent(m.count(r.correct), r.correct + r.incorrect),
                 NamedColor::Gold,
                 "vote accuracy",
             ),
             Tile::new(
-                number(r.evidence_added),
+                number(m.count(r.evidence_added)),
                 NamedColor::LightPurple,
-                "evidence added",
+                "evidence",
             ),
         ],
     );
+    let canvas = if r.votes_by_month.iter().any(|v| *v > 0) {
+        let canvas = bars(
+            canvas,
+            470,
+            190,
+            &r.votes_by_month,
+            &MONTHS,
+            accent(Slide::Reviews),
+            m,
+        );
+        centered(
+            canvas,
+            668,
+            line("Reviews voted on by month", NamedColor::DarkGray),
+            1.25,
+        )
+    } else {
+        canvas
+    };
     match since_note(s.coverage.reviews_since, s.window.start) {
         Some(text) => note(canvas, &text).build(),
         None => canvas.build(),

@@ -7,16 +7,17 @@ use database::to_eastern;
 use super::super::bedwars::{BedwarsTotals, BedwarsYear};
 use super::super::stats::Slide;
 use super::super::stats::WrappedStats;
-use super::{Tile, centered, frame, join, line, note, number, tile_grid};
+use super::{Motion, Tile, centered, frame, join, line, note, number, tile_grid};
 
 fn gained(
     year: &BedwarsYear,
+    m: Motion,
     label: &'static str,
     color: NamedColor,
     field: fn(&BedwarsTotals) -> u64,
 ) -> Tile<'static> {
     Tile::new(
-        format!("+{}", number(year.gained(field) as i64)),
+        format!("+{}", number(m.count(year.gained(field) as i64))),
         color,
         label,
     )
@@ -24,10 +25,12 @@ fn gained(
 
 fn ratio_tile(
     year: &BedwarsYear,
+    m: Motion,
     label: &'static str,
     field: fn(&BedwarsTotals) -> f64,
 ) -> Tile<'static> {
     let (old, new) = (field(&year.before), field(&year.after));
+    let shown = old + m.scale(new - old);
     let color = if new > old + 0.005 {
         NamedColor::Green
     } else if new + 0.005 < old {
@@ -39,13 +42,13 @@ fn ratio_tile(
         join(vec![
             line(format_ratio(old), NamedColor::Gray),
             line(" -> ", NamedColor::DarkGray),
-            line(format_ratio(new), color),
+            line(format_ratio(shown), color),
         ]),
         label,
     )
 }
 
-pub fn render(s: &WrappedStats, account: usize) -> RgbaImage {
+pub fn render(s: &WrappedStats, account: usize, m: Motion) -> RgbaImage {
     let selected = s
         .bedwars
         .get(account)
@@ -70,7 +73,7 @@ pub fn render(s: &WrappedStats, account: usize) -> RgbaImage {
         225,
         join(vec![
             line(
-                format!("+{}", number(year.stars_gained() as i64)),
+                format!("+{}", number(m.count(year.stars_gained() as i64))),
                 NamedColor::Gold,
             ),
             line(" stars this year", NamedColor::Gray),
@@ -83,15 +86,19 @@ pub fn render(s: &WrappedStats, account: usize) -> RgbaImage {
         112,
         3,
         vec![
-            gained(year, "games played", NamedColor::White, |t| t.games_played),
-            gained(year, "wins", NamedColor::Green, |t| t.wins),
-            gained(year, "final kills", NamedColor::Red, |t| t.final_kills),
-            gained(year, "beds broken", NamedColor::Yellow, |t| t.beds_broken),
-            gained(year, "kills", NamedColor::Gold, |t| t.kills),
-            ratio_tile(year, "WLR", BedwarsTotals::wlr),
-            ratio_tile(year, "FKDR", BedwarsTotals::fkdr),
-            ratio_tile(year, "BBLR", BedwarsTotals::bblr),
-            ratio_tile(year, "KDR", BedwarsTotals::kdr),
+            gained(year, m, "games played", NamedColor::White, |t| {
+                t.games_played
+            }),
+            gained(year, m, "wins", NamedColor::Green, |t| t.wins),
+            gained(year, m, "final kills", NamedColor::Red, |t| t.final_kills),
+            gained(year, m, "beds broken", NamedColor::Yellow, |t| {
+                t.beds_broken
+            }),
+            gained(year, m, "kills", NamedColor::Gold, |t| t.kills),
+            ratio_tile(year, m, "WLR", BedwarsTotals::wlr),
+            ratio_tile(year, m, "FKDR", BedwarsTotals::fkdr),
+            ratio_tile(year, m, "BBLR", BedwarsTotals::bblr),
+            ratio_tile(year, m, "KDR", BedwarsTotals::kdr),
         ],
     );
     if year.short_window {

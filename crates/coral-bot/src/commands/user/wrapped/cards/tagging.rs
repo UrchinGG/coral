@@ -1,61 +1,85 @@
+use chrono::Utc;
 use image::RgbaImage;
-use render::canvas::NamedColor;
+use render::canvas::{NamedColor, RoundedRect};
 
-use super::super::stats::Slide;
-use super::super::stats::{WrappedStats, tag_display_name};
+use super::super::YEAR;
+use super::super::stats::{
+    Slide, WrappedStats, best_day, best_month, days_elapsed, longest_streak, pace, share_of,
+};
 use super::{
-    MONTHS, Tile, WEEKDAYS, bars, busiest, centered, frame, headline, line, note, number,
-    tag_color, tiles,
+    CONTENT_WIDTH, MARGIN, MONTH_NAMES, Motion, accent, centered, day_label, frame, headline,
+    heatmap, highlight, line, note, number, tile_color, type_breakdown, window_year,
 };
 
-pub fn render(s: &WrappedStats) -> RgbaImage {
+pub fn render(s: &WrappedStats, m: Motion) -> RgbaImage {
     let t = &s.tags;
     let canvas = frame(Slide::Tagging, "Tagging", &s.name);
     let canvas = headline(
         canvas,
-        130,
-        &number(t.placed),
+        118,
+        &number(m.count(t.placed)),
         "tags placed",
         NamedColor::Red,
     );
-    let favourite = t.by_type.first();
-    let mut row = vec![Tile::new(
-        number(t.active),
-        NamedColor::Green,
-        "still active",
-    )];
-    if let Some((tag_type, count)) = favourite {
-        row.push(Tile::new(
-            tag_display_name(tag_type),
-            tag_color(tag_type),
-            if *count == 1 {
-                "favourite type"
-            } else {
-                "most used type"
-            },
-        ));
-    }
-    if let Some((name, star)) = &s.biggest_catch {
-        row.push(Tile::new(
-            format!("{name} [{star}]"),
-            NamedColor::Gold,
-            "biggest catch",
-        ));
-    }
-    let canvas = tiles(canvas, 310, 120, row);
-    let mut pattern = Vec::new();
-    if let Some(month) = busiest(&t.by_month) {
-        pattern.push(format!("Busiest month: {}", MONTHS[month]));
-    }
-    if let Some(day) = busiest(&t.by_weekday) {
-        pattern.push(format!("Favourite day: {}", WEEKDAYS[day]));
-    }
-    let canvas = centered(
+    let share = share_of(t.placed, s.community.tags_placed);
+    let suffix = format!(" of all tags placed in {YEAR}");
+    let comparison = match pace(t.placed, days_elapsed(s.window, Utc::now())) {
+        Some(pace) => highlight(&[
+            ("That's ", false),
+            (&pace, true),
+            (" - ", false),
+            (&share, true),
+            (&suffix, false),
+        ]),
+        None => highlight(&[(&share, true), (&suffix, false)]),
+    };
+    let canvas = centered(canvas, 282, comparison, 1.5);
+    let canvas = type_breakdown(canvas, 322, &t.by_type, 3, m);
+    let canvas = heatmap(
         canvas,
-        460,
-        line(pattern.join("   "), NamedColor::Gray),
-        1.5,
+        404,
+        window_year(s),
+        &t.by_day,
+        accent(Slide::Tagging),
+        m,
     );
-    let canvas = bars(canvas, 510, 170, &t.by_month, &MONTHS, (255, 85, 85));
+    let mut facts = vec![format!("{} still active", number(t.active))];
+    let streak = longest_streak(&t.by_day);
+    if streak > 1 {
+        facts.push(format!("Longest streak: {streak} days"));
+    }
+    if let Some((day, count)) = best_day(&t.by_day) {
+        facts.push(format!(
+            "Most in a day: {count} ({})",
+            day_label(window_year(s), day)
+        ));
+    }
+    let canvas = centered(canvas, 530, line(facts.join("   "), NamedColor::Gray), 1.35);
+    let canvas = match best_month(s) {
+        Some((month, tags, votes)) if m.shown(1, 1) => {
+            let mut detail = vec![format!("{} tags", number(tags))];
+            if votes > 0 {
+                detail.push(format!("{} votes", number(votes)));
+            }
+            let canvas = canvas.draw(
+                MARGIN,
+                570,
+                &RoundedRect::new(CONTENT_WIDTH, 64)
+                    .corner_radius(18)
+                    .background(tile_color()),
+            );
+            centered(
+                canvas,
+                590,
+                highlight(&[
+                    (MONTH_NAMES[month], true),
+                    (" was your month: ", false),
+                    (&detail.join(", "), true),
+                ]),
+                1.75,
+            )
+        }
+        _ => canvas,
+    };
     note(canvas, "Includes tags carried over from the previous bot.").build()
 }

@@ -1,4 +1,7 @@
+use std::collections::HashMap;
+
 use chrono::{DateTime, Datelike, Duration, Timelike, Utc, Weekday};
+use image::DynamicImage;
 
 use database::{
     CommunityYear, Coverage, LookupYear, ReviewYear, StandingReached, TagYear, YearWindow,
@@ -26,6 +29,7 @@ const TAG_MILESTONES: [i64; 3] = [100, 500, 1000];
 pub enum Slide {
     Intro,
     Tagging,
+    Catches,
     Reviews,
     Lookups,
     Bedwars,
@@ -36,9 +40,10 @@ pub enum Slide {
 }
 
 impl Slide {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Intro,
         Self::Tagging,
+        Self::Catches,
         Self::Reviews,
         Self::Lookups,
         Self::Bedwars,
@@ -52,6 +57,7 @@ impl Slide {
         match self {
             Self::Intro => "intro",
             Self::Tagging => "tagging",
+            Self::Catches => "catches",
             Self::Reviews => "reviews",
             Self::Lookups => "lookups",
             Self::Bedwars => "bedwars",
@@ -99,6 +105,21 @@ pub struct BedwarsAccount {
     pub year: Option<super::bedwars::BedwarsYear>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Catch {
+    pub uuid: String,
+    pub name: String,
+    pub tag_type: String,
+    pub star: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Viewed {
+    pub uuid: String,
+    pub name: String,
+    pub count: i64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RankLine {
     pub text: String,
@@ -114,7 +135,10 @@ pub struct WrappedStats {
     pub lookups: LookupYear,
     pub standing: StandingReached,
     pub action_times: Vec<DateTime<Utc>>,
-    pub biggest_catch: Option<(String, u32)>,
+    pub catches: Vec<Catch>,
+    pub most_viewed: Vec<Viewed>,
+    pub views_exact: bool,
+    pub faces: HashMap<String, DynamicImage>,
     pub bedwars: Vec<BedwarsAccount>,
     pub ranks: Vec<RankLine>,
     pub milestones: Vec<String>,
@@ -128,6 +152,10 @@ pub struct WrappedStats {
 impl WrappedStats {
     pub fn best_rank(&self) -> Option<&RankLine> {
         self.ranks.iter().min_by_key(|rank| rank.top_percent)
+    }
+
+    pub fn biggest_catch(&self) -> Option<&Catch> {
+        self.catches.first()
     }
 
     pub fn has_bedwars(&self) -> bool {
@@ -169,6 +197,7 @@ pub fn slides(s: &WrappedStats) -> Vec<Slide> {
         .into_iter()
         .filter(|slide| match slide {
             Slide::Tagging => s.tags.placed > 0,
+            Slide::Catches => !s.catches.is_empty() || !s.most_viewed.is_empty(),
             Slide::Reviews => !s.reviews.is_empty(),
             Slide::Lookups => s.lookups.total > 0,
             Slide::Bedwars => s.has_bedwars(),
@@ -228,6 +257,121 @@ pub fn persona(s: &WrappedStats) -> Persona {
         return Persona::Scout;
     }
     Persona::Observer
+}
+
+fn rounded_percent(part: f64) -> i64 {
+    (part * 100.0).round() as i64
+}
+
+pub fn persona_reason(s: &WrappedStats) -> String {
+    let times = &s.action_times;
+    match persona(s) {
+        Persona::NightShift => format!(
+            "{}% of your actions came between midnight and 6am",
+            rounded_percent(share(times, |at| at.hour() < NIGHT_END_HOUR))
+        ),
+        Persona::WeekendWarrior => format!(
+            "{}% of your actions came on weekends",
+            rounded_percent(share(times, |at| matches!(
+                at.weekday(),
+                Weekday::Sat | Weekday::Sun
+            )))
+        ),
+        Persona::Specialist(name) => {
+            let top = s.tags.by_type.iter().map(|(_, c)| *c).max().unwrap_or(0);
+            format!(
+                "{}% of your tags were {name}",
+                rounded_percent(top as f64 / s.tags.placed.max(1) as f64)
+            )
+        }
+        Persona::AllRounder => {
+            let areas: Vec<&str> = [
+                (s.tags.placed >= MEANINGFUL_TAGS, "tagging"),
+                (s.reviews.votes_cast >= MEANINGFUL_VOTES, "voting"),
+                (s.reviews.evidence_added >= MEANINGFUL_EVIDENCE, "evidence"),
+                (s.lookups.total >= MEANINGFUL_LOOKUPS, "lookups"),
+            ]
+            .into_iter()
+            .filter(|(met, _)| *met)
+            .map(|(_, area)| area)
+            .collect();
+            match areas.split_last() {
+                Some((last, rest)) if !rest.is_empty() => {
+                    format!("Active in {} and {last}", rest.join(", "))
+                }
+                _ => "Active across Urchin".into(),
+            }
+        }
+        Persona::Reviewer => format!(
+            "{} reviews voted on, more than tags placed",
+            format_number(s.reviews.votes_cast.max(0) as u64)
+        ),
+        Persona::Investigator => format!(
+            "{} pieces of evidence added",
+            format_number(s.reviews.evidence_added.max(0) as u64)
+        ),
+        Persona::Tagger => format!("{} tags placed", format_number(s.tags.placed.max(0) as u64)),
+        Persona::Scout => format!(
+            "{} lookups made",
+            format_number(s.lookups.total.max(0) as u64)
+        ),
+        Persona::Observer => "A quieter year on Urchin".into(),
+    }
+}
+
+pub fn longest_streak(by_day: &[i64]) -> usize {
+    let mut best = 0;
+    let mut run = 0;
+    for count in by_day {
+        run = if *count > 0 { run + 1 } else { 0 };
+        best = best.max(run);
+    }
+    best
+}
+
+pub fn best_day(by_day: &[i64]) -> Option<(usize, i64)> {
+    by_day
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, count)| *count > 0)
+        .max_by_key(|(i, count)| (*count, std::cmp::Reverse(*i)))
+}
+
+pub fn best_month(s: &WrappedStats) -> Option<(usize, i64, i64)> {
+    (0..12)
+        .map(|m| (m, s.tags.by_month[m], s.reviews.votes_by_month[m]))
+        .filter(|(_, tags, votes)| tags + votes > 0)
+        .max_by_key(|(m, tags, votes)| (tags + votes, std::cmp::Reverse(*m)))
+}
+
+pub fn pace(count: i64, days: i64) -> Option<String> {
+    if count <= 0 || days <= 0 {
+        return None;
+    }
+    if count >= days {
+        return Some(format!("{:.1} a day", count as f64 / days as f64));
+    }
+    Some(format!("1 every {:.1} days", days as f64 / count as f64))
+}
+
+pub fn share_of(part: i64, whole: i64) -> String {
+    if whole <= 0 || part <= 0 {
+        return "0%".into();
+    }
+    let pct = part as f64 * 100.0 / whole as f64;
+    if pct < 0.1 {
+        "<0.1%".into()
+    } else if pct < 10.0 {
+        let text = format!("{pct:.1}");
+        format!("{}%", text.trim_end_matches(".0"))
+    } else {
+        format!("{}%", pct.round() as i64)
+    }
+}
+
+pub fn days_elapsed(window: YearWindow, now: DateTime<Utc>) -> i64 {
+    (now.min(window.end) - window.start).num_days().max(1)
 }
 
 fn short_date(at: DateTime<Utc>) -> String {
@@ -291,6 +435,19 @@ fn fixture_player(
     }}})
 }
 
+fn fixture_days(by_month: &[i64; 12]) -> Vec<i64> {
+    const LENGTHS: [usize; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let mut days = vec![0; database::DAYS_IN_GRID];
+    let mut start = 0;
+    for (month, total) in by_month.iter().enumerate() {
+        for k in 0..*total as usize {
+            days[start + (k * 7 + month * 3 + k / 3) % LENGTHS[month]] += 1;
+        }
+        start += LENGTHS[month];
+    }
+    days
+}
+
 pub fn fixture() -> WrappedStats {
     let window = YearWindow::year(YEAR);
     let at = |days: i64| window.start + Duration::days(days);
@@ -308,6 +465,7 @@ pub fn fixture() -> WrappedStats {
             ],
             by_month: [4, 6, 9, 12, 10, 15, 18, 14, 11, 16, 13, 14],
             by_weekday: [25, 18, 17, 19, 20, 21, 22],
+            by_day: fixture_days(&[4, 6, 9, 12, 10, 15, 18, 14, 11, 16, 13, 14]),
             first_at: Some(at(8)),
             lifetime_before: 80,
             lifetime_after: 222,
@@ -322,6 +480,7 @@ pub fn fixture() -> WrappedStats {
             evidence_added: 23,
             first_review_at: Some(at(170)),
             first_vote_at: Some(at(172)),
+            votes_by_month: [0, 0, 0, 0, 0, 9, 41, 33, 27, 38, 36, 30],
         },
         lookups: LookupYear {
             total: 12_431,
@@ -339,7 +498,37 @@ pub fn fixture() -> WrappedStats {
         action_times: (0..400)
             .map(|i| at(i % 330) + Duration::hours(i % 24))
             .collect(),
-        biggest_catch: Some(("SomeCheater".into(), 1203)),
+        catches: [
+            ("SomeCheater", "blatant_cheater", 1203),
+            ("xX_Bhop_Xx", "sniper", 987),
+            ("QuietKiller", "closet_cheater", 744),
+            ("Reach4Days", "blatant_cheater", 612),
+            ("AimAssisted", "sniper", 455),
+        ]
+        .into_iter()
+        .map(|(name, tag_type, star)| Catch {
+            uuid: name.to_lowercase(),
+            name: name.into(),
+            tag_type: tag_type.into(),
+            star,
+        })
+        .collect(),
+        most_viewed: [
+            ("xX_Bhop_Xx", 412),
+            ("SomeCheater", 388),
+            ("LagSwitcher", 251),
+            ("QuietKiller", 197),
+            ("NotASniper", 164),
+        ]
+        .into_iter()
+        .map(|(name, count)| Viewed {
+            uuid: name.to_lowercase(),
+            name: name.into(),
+            count,
+        })
+        .collect(),
+        views_exact: false,
+        faces: HashMap::new(),
         bedwars: vec![
             BedwarsAccount {
                 uuid: "8142bd741f604dab9bd9fff68da88c6e".into(),
@@ -398,6 +587,7 @@ pub fn fixture() -> WrappedStats {
         coverage: Coverage {
             reviews_since: Some(at(165)),
             lookups_since: Some(at(160)),
+            player_views_since: Some(at(339)),
         },
     };
     s.milestones = milestones(&s);
@@ -412,6 +602,88 @@ mod tests {
 
     fn at(s: &str) -> DateTime<Utc> {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn longest_streak_counts_consecutive_active_days() {
+        assert_eq!(longest_streak(&[0, 1, 1, 0, 1, 1, 1, 0]), 3);
+        assert_eq!(longest_streak(&[0, 0]), 0);
+        assert_eq!(longest_streak(&[]), 0);
+    }
+
+    #[test]
+    fn best_day_prefers_the_earliest_of_equal_days() {
+        assert_eq!(best_day(&[0, 3, 5, 5]), Some((2, 5)));
+        assert_eq!(best_day(&[0, 0]), None);
+    }
+
+    #[test]
+    fn best_month_adds_tags_and_votes() {
+        let mut s = WrappedStats::default();
+        s.tags.by_month[3] = 10;
+        s.tags.by_month[6] = 4;
+        s.reviews.votes_by_month[6] = 9;
+        assert_eq!(best_month(&s), Some((6, 4, 9)));
+        assert_eq!(best_month(&WrappedStats::default()), None);
+    }
+
+    #[test]
+    fn pace_reads_as_one_every_n_days_or_n_a_day() {
+        assert_eq!(pace(142, 365).as_deref(), Some("1 every 2.6 days"));
+        assert_eq!(pace(730, 365).as_deref(), Some("2.0 a day"));
+        assert_eq!(pace(365, 365).as_deref(), Some("1.0 a day"));
+        assert_eq!(pace(0, 365), None);
+    }
+
+    #[test]
+    fn share_of_keeps_small_values_readable() {
+        assert_eq!(share_of(142, 18_204), "0.8%");
+        assert_eq!(share_of(1, 100_000), "<0.1%");
+        assert_eq!(share_of(50, 100), "50%");
+        assert_eq!(share_of(5, 0), "0%");
+    }
+
+    #[test]
+    fn persona_reason_explains_the_title() {
+        let night = WrappedStats {
+            action_times: (0..30)
+                .map(|i| at("2026-03-10T07:00:00Z") + Duration::days(i))
+                .collect(),
+            ..WrappedStats::default()
+        };
+        assert_eq!(persona(&night), Persona::NightShift);
+        assert_eq!(
+            persona_reason(&night),
+            "100% of your actions came between midnight and 6am"
+        );
+
+        let specialist = WrappedStats {
+            tags: TagYear {
+                placed: 20,
+                by_type: vec![("sniper".into(), 15), ("caution".into(), 5)],
+                ..TagYear::default()
+            },
+            ..WrappedStats::default()
+        };
+        assert_eq!(persona_reason(&specialist), "75% of your tags were Sniper");
+
+        assert_eq!(
+            persona_reason(&WrappedStats::default()),
+            "A quieter year on Urchin"
+        );
+    }
+
+    #[test]
+    fn catches_slide_needs_catches_or_views() {
+        let mut s = WrappedStats::default();
+        assert!(!slides(&s).contains(&Slide::Catches));
+        s.most_viewed.push(Viewed {
+            uuid: "u".into(),
+            name: "n".into(),
+            count: 3,
+        });
+        assert!(slides(&s).contains(&Slide::Catches));
+        assert_eq!(fixture().biggest_catch().map(|c| c.star), Some(1203));
     }
 
     #[test]

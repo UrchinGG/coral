@@ -1,10 +1,11 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use sqlx::PgPool;
+use uuid::Uuid;
 
 use crate::ReviewRules;
 use crate::blacklist::{COUNTS_AS_NEW_TAG, tag_ends_sql};
 use crate::leaderboards::{AUTH, CALLER_LIMIT, DEVELOPER_KEY, PERSONAL_KEY};
-use crate::periods::yearly_reset;
+use crate::periods::{to_eastern, yearly_reset};
 
 pub const CHEATER_TAG_TYPES: [&str; 4] = [
     "sniper",
@@ -14,6 +15,7 @@ pub const CHEATER_TAG_TYPES: [&str; 4] = [
 ];
 
 const EASTERN: &str = "'America/New_York'";
+pub const DAYS_IN_GRID: usize = 366;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct YearWindow {
@@ -41,6 +43,7 @@ pub struct TagYear {
     pub by_type: Vec<(String, i64)>,
     pub by_month: [i64; 12],
     pub by_weekday: [i64; 7],
+    pub by_day: Vec<i64>,
     pub first_at: Option<DateTime<Utc>>,
     pub lifetime_before: i64,
     pub lifetime_after: i64,
@@ -57,6 +60,7 @@ pub struct ReviewYear {
     pub evidence_added: i64,
     pub first_review_at: Option<DateTime<Utc>>,
     pub first_vote_at: Option<DateTime<Utc>>,
+    pub votes_by_month: [i64; 12],
 }
 
 impl ReviewYear {
@@ -92,6 +96,7 @@ pub struct CommunityYear {
 pub struct Coverage {
     pub reviews_since: Option<DateTime<Utc>>,
     pub lookups_since: Option<DateTime<Utc>>,
+    pub player_views_since: Option<DateTime<Utc>>,
 }
 
 fn scored_votes_sql(bonus_weight: i64) -> String {
@@ -171,15 +176,25 @@ impl<'a> WrappedRepository<'a> {
         .fetch_one(self.pool)
         .await?;
 
+        let jan_first =
+            NaiveDate::from_ymd_opt(to_eastern(w.start).year(), 1, 1).unwrap_or_default();
         let mut year = TagYear {
             placed: rows.len() as i64,
             active,
+            by_day: vec![0; DAYS_IN_GRID],
             first_at: rows.first().map(|row| row.3),
             lifetime_before,
             lifetime_after,
             ..TagYear::default()
         };
-        for (tag_type, month, weekday, _) in rows {
+        for (tag_type, month, weekday, ts) in rows {
+            let day = (to_eastern(ts).date() - jan_first).num_days();
+            if let Some(slot) = usize::try_from(day)
+                .ok()
+                .and_then(|d| year.by_day.get_mut(d))
+            {
+                *slot += 1;
+            }
             year.by_month[(month - 1) as usize] += 1;
             year.by_weekday[weekday as usize] += 1;
             let tag_type = tag_type.unwrap_or_default();
@@ -197,9 +212,9 @@ impl<'a> WrappedRepository<'a> {
         &self,
         author: i64,
         w: YearWindow,
-    ) -> Result<Vec<String>, sqlx::Error> {
-        sqlx::query_scalar(
-            "SELECT DISTINCT e.uuid FROM player_events e
+    ) -> Result<Vec<(String, String)>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT DISTINCT ON (e.uuid) e.uuid, e.tag_type FROM player_events e
              WHERE e.author = $1 AND e.kind = 'tag_set' AND e.ts >= $2 AND e.ts < $3
                AND e.tag_type = ANY($4) AND NOT COALESCE(e.hide_username, FALSE)
                AND (e.expires_at IS NULL OR e.expires_at > NOW())
@@ -207,7 +222,7 @@ impl<'a> WrappedRepository<'a> {
                    SELECT 1 FROM player_events l
                    WHERE l.uuid = e.uuid AND l.tag_type = e.tag_type
                      AND l.kind IN ('tag_set', 'tag_clear') AND (l.ts, l.id) > (e.ts, e.id))
-             ORDER BY e.uuid",
+             ORDER BY e.uuid, e.ts DESC",
         )
         .bind(author)
         .bind(w.start)
@@ -215,6 +230,76 @@ impl<'a> WrappedRepository<'a> {
         .bind(CHEATER_TAG_TYPES.as_slice())
         .fetch_all(self.pool)
         .await
+    }
+
+    pub async fn tagged_players(
+        &self,
+        author: i64,
+        w: YearWindow,
+    ) -> Result<Vec<String>, sqlx::Error> {
+        sqlx::query_scalar(&format!(
+            "SELECT DISTINCT e.uuid FROM player_events e
+             WHERE {} AND e.ts >= $2 AND e.ts < $3 AND NOT COALESCE(e.hide_username, FALSE)
+             ORDER BY e.uuid",
+            placed_filter("e.author = $1"),
+        ))
+        .bind(author)
+        .bind(w.start)
+        .bind(w.end)
+        .fetch_all(self.pool)
+        .await
+    }
+
+    pub async fn snapshot_checks(
+        &self,
+        uuids: &[String],
+        w: YearWindow,
+        limit: i64,
+    ) -> Result<Vec<(String, i64)>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT s.uuid, COUNT(*) FROM unnest($1::text[]) AS t(uuid)
+             JOIN player_snapshots s ON s.uuid = t.uuid
+             WHERE s.timestamp >= $2 AND s.timestamp < $3
+               AND s.source IS DISTINCT FROM 'migration'
+             GROUP BY s.uuid
+             ORDER BY COUNT(*) DESC, s.uuid
+             LIMIT $4",
+        )
+        .bind(uuids)
+        .bind(w.start)
+        .bind(w.end)
+        .bind(limit)
+        .fetch_all(self.pool)
+        .await
+    }
+
+    pub async fn player_views(
+        &self,
+        uuids: &[String],
+        w: YearWindow,
+        limit: i64,
+    ) -> Result<Vec<(String, i64)>, sqlx::Error> {
+        let players: Vec<Uuid> = uuids
+            .iter()
+            .filter_map(|uuid| Uuid::parse_str(uuid).ok())
+            .collect();
+        let rows: Vec<(Uuid, i64)> = sqlx::query_as(
+            "SELECT player, SUM(requests)::bigint FROM api_player_day
+             WHERE player = ANY($1) AND day >= $2 AND day < $3
+             GROUP BY player
+             ORDER BY SUM(requests) DESC, player
+             LIMIT $4",
+        )
+        .bind(&players)
+        .bind(w.start.date_naive())
+        .bind(w.end.date_naive())
+        .bind(limit)
+        .fetch_all(self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(player, views)| (player.simple().to_string(), views))
+            .collect())
     }
 
     pub async fn catch_experience(
@@ -281,6 +366,22 @@ impl<'a> WrappedRepository<'a> {
         .fetch_one(self.pool)
         .await?;
 
+        let monthly: Vec<(i32, i64)> = sqlx::query_as(&format!(
+            "SELECT {}, COUNT(DISTINCT review_id) FROM review_vote
+             WHERE voter_id = $1 AND disposition <> 'voided' AND cast_at >= $2 AND cast_at < $3
+             GROUP BY 1",
+            eastern_part("MONTH", "cast_at"),
+        ))
+        .bind(discord_id)
+        .bind(w.start)
+        .bind(w.end)
+        .fetch_all(self.pool)
+        .await?;
+        let mut votes_by_month = [0; 12];
+        for (month, votes) in monthly {
+            votes_by_month[(month - 1) as usize] += votes;
+        }
+
         let (evidence_added,): (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM review_evidence
              WHERE added_by = $1 AND added_at >= $2 AND added_at < $3",
@@ -301,6 +402,7 @@ impl<'a> WrappedRepository<'a> {
             evidence_added,
             first_review_at,
             first_vote_at,
+            votes_by_month,
         })
     }
 
@@ -444,16 +546,19 @@ impl<'a> WrappedRepository<'a> {
     }
 
     pub async fn coverage(&self) -> Result<Coverage, sqlx::Error> {
-        let (reviews_since, lookups_since): (Option<DateTime<Utc>>, Option<DateTime<Utc>>) =
+        type Since = Option<DateTime<Utc>>;
+        let (reviews_since, lookups_since, player_views_since): (Since, Since, Since) =
             sqlx::query_as(
                 "SELECT (SELECT MIN(created_at) FROM review WHERE status <> 'draft'),
-                        (SELECT MIN(hour) FROM api_caller_hour)",
+                    (SELECT MIN(hour) FROM api_caller_hour),
+                    (SELECT since FROM api_coverage WHERE feature = 'player_views')",
             )
             .fetch_one(self.pool)
             .await?;
         Ok(Coverage {
             reviews_since,
             lookups_since,
+            player_views_since,
         })
     }
 }
@@ -475,6 +580,13 @@ mod tests {
 
     fn at(s: &str) -> DateTime<Utc> {
         s.parse().unwrap()
+    }
+
+    fn player(seed: i64, name: &str) -> String {
+        let hash = name
+            .bytes()
+            .fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64));
+        format!("{:016x}{hash:016x}", seed as u64)
     }
 
     fn unique(base: i64) -> i64 {
@@ -568,7 +680,7 @@ mod tests {
         let author = unique(960_000_000_000_000_000);
         place(
             &pool,
-            &format!("w{author:x}a"),
+            &player(author, "a"),
             author,
             "sniper",
             "2026-06-01T12:00:00Z",
@@ -577,7 +689,7 @@ mod tests {
         .await;
         place(
             &pool,
-            &format!("w{author:x}b"),
+            &player(author, "b"),
             author,
             "sniper",
             "2027-01-02T12:00:00Z",
@@ -601,7 +713,7 @@ mod tests {
         let author = unique(961_000_000_000_000_000);
         place(
             &pool,
-            &format!("w{author:x}a"),
+            &player(author, "a"),
             author,
             "sniper",
             "2026-03-05T12:00:00Z",
@@ -610,7 +722,7 @@ mod tests {
         .await;
         place(
             &pool,
-            &format!("w{author:x}b"),
+            &player(author, "b"),
             author,
             "sniper",
             "2026-03-06T12:00:00Z",
@@ -619,7 +731,7 @@ mod tests {
         .await;
         place(
             &pool,
-            &format!("w{author:x}c"),
+            &player(author, "c"),
             author,
             "caution",
             "2026-07-01T12:00:00Z",
@@ -628,7 +740,7 @@ mod tests {
         .await;
         clear(
             &pool,
-            &format!("w{author:x}c"),
+            &player(author, "c"),
             author,
             "caution",
             "2026-07-02T12:00:00Z",
@@ -644,6 +756,12 @@ mod tests {
         assert_eq!(tags.by_month[2], 2);
         assert_eq!(tags.by_month[6], 1);
         assert_eq!(tags.first_at, Some(at("2026-03-05T12:00:00Z")));
+        assert_eq!(tags.by_day.len(), 366);
+        assert_eq!(
+            (tags.by_day[63], tags.by_day[64], tags.by_day[181]),
+            (1, 1, 1)
+        );
+        assert_eq!(tags.by_day.iter().sum::<i64>(), 3);
     }
 
     #[tokio::test]
@@ -652,7 +770,7 @@ mod tests {
             return;
         };
         let author = unique(962_000_000_000_000_000);
-        let id = |s: &str| format!("w{author:x}{s}");
+        let id = |s: &str| player(author, s);
         place(
             &pool,
             &id("good"),
@@ -701,7 +819,7 @@ mod tests {
             .catch_candidates(author, YearWindow::year(2026))
             .await
             .unwrap();
-        assert_eq!(uuids, vec![id("good")]);
+        assert_eq!(uuids, vec![(id("good"), "blatant_cheater".to_string())]);
     }
 
     #[tokio::test]
@@ -779,6 +897,8 @@ mod tests {
         assert_eq!(year.incorrect, 1);
         assert_eq!(year.votes_cast, 3);
         assert_eq!(year.first_vote_at, Some(at("2026-08-01T09:00:00Z")));
+        assert_eq!(year.votes_by_month[7], 3);
+        assert_eq!(year.votes_by_month.iter().sum::<i64>(), 3);
         let sub = WrappedRepository::new(&pool)
             .reviews(submitter, YearWindow::year(2026), &ReviewRules::DEFAULT)
             .await
@@ -893,7 +1013,7 @@ mod tests {
             return;
         };
         let seed = unique(968_000_000_000_000_000);
-        let (a, b) = (format!("wa{seed:x}"), format!("wb{seed:x}"));
+        let (a, b) = (player(seed, "a"), player(seed, "b"));
         for (uuid, exp, ts) in [
             (&a, 1000, "2026-02-01T00:00:00Z"),
             (&a, 5000, "2026-09-01T00:00:00Z"),
@@ -920,6 +1040,135 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tagged_players_skip_hidden_and_other_years() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let author = unique(969_000_000_000_000_000);
+        let id = |s: &str| player(author, s);
+        place(
+            &pool,
+            &id("a"),
+            author,
+            "sniper",
+            "2026-05-01T12:00:00Z",
+            false,
+        )
+        .await;
+        place(
+            &pool,
+            &id("a"),
+            author,
+            "sniper",
+            "2026-05-02T12:00:00Z",
+            false,
+        )
+        .await;
+        place(
+            &pool,
+            &id("b"),
+            author,
+            "sniper",
+            "2026-05-01T12:00:00Z",
+            true,
+        )
+        .await;
+        place(
+            &pool,
+            &id("c"),
+            author,
+            "caution",
+            "2026-05-01T12:00:00Z",
+            false,
+        )
+        .await;
+        place(
+            &pool,
+            &id("d"),
+            author,
+            "sniper",
+            "2025-05-01T12:00:00Z",
+            false,
+        )
+        .await;
+        let players = WrappedRepository::new(&pool)
+            .tagged_players(author, YearWindow::year(2026))
+            .await
+            .unwrap();
+        assert_eq!(players, vec![id("a"), id("c")]);
+    }
+
+    #[tokio::test]
+    async fn snapshot_checks_count_non_migration_rows_in_the_window() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let seed = unique(970_000_000_000_000_000);
+        let (a, b) = (player(seed, "a"), player(seed, "b"));
+        for (uuid, ts, source) in [
+            (&a, "2026-03-01T00:00:00Z", Some("api")),
+            (&a, "2026-04-01T00:00:00Z", None),
+            (&a, "2026-05-01T00:00:00Z", Some("migration")),
+            (&a, "2025-05-01T00:00:00Z", None),
+            (&b, "2026-06-01T00:00:00Z", None),
+        ] {
+            sqlx::query(
+                "INSERT INTO player_snapshots (uuid, timestamp, source, is_baseline, data)
+                 VALUES ($1, $2, $3, FALSE, '{}')",
+            )
+            .bind(uuid)
+            .bind(at(ts))
+            .bind(source)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let rows = WrappedRepository::new(&pool)
+            .snapshot_checks(
+                &[a.clone(), b.clone(), "nobody".into()],
+                YearWindow::year(2026),
+                5,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows, vec![(a, 2), (b, 1)]);
+    }
+
+    #[tokio::test]
+    async fn player_views_sum_counted_days_in_the_window() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        for (player, day, requests) in [
+            (a, "2026-02-01", 4),
+            (a, "2026-11-30", 6),
+            (a, "2025-12-30", 100),
+            (b, "2026-07-04", 3),
+        ] {
+            sqlx::query(
+                "INSERT INTO api_player_day (day, player, requests) VALUES ($1::date, $2, $3)",
+            )
+            .bind(day)
+            .bind(player)
+            .bind(requests)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let (a, b) = (a.simple().to_string(), b.simple().to_string());
+        let rows = WrappedRepository::new(&pool)
+            .player_views(
+                &[a.clone(), b.clone(), "not-a-uuid".into()],
+                YearWindow::year(2026),
+                5,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows, vec![(a, 10), (b, 3)]);
+    }
+
+    #[tokio::test]
     async fn every_wrapped_query_runs() {
         let Some(pool) = test_pool().await else {
             return;
@@ -932,5 +1181,8 @@ mod tests {
         repo.correct_vote_ranking(w, &rules).await.unwrap();
         repo.community(w).await.unwrap();
         repo.coverage().await.unwrap();
+        repo.tagged_players(1, w).await.unwrap();
+        repo.snapshot_checks(&["x".into()], w, 5).await.unwrap();
+        repo.player_views(&["x".into()], w, 5).await.unwrap();
     }
 }

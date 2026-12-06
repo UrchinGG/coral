@@ -1,21 +1,32 @@
 use image::RgbaImage;
 use render::canvas::NamedColor;
 
-use super::super::stats::Slide;
-use super::super::stats::WrappedStats;
+use super::super::YEAR;
+use super::super::stats::{Slide, WrappedStats, share_of};
 use super::{
-    MONTHS, WEEKDAYS, bars, busiest, centered, frame, headline, line, note, number, since_note,
+    MONTHS, Motion, WEEKDAYS, accent, bars, busiest, centered, frame, headline, highlight, line,
+    note, number, since_note,
 };
 
-pub fn render(s: &WrappedStats) -> RgbaImage {
+pub fn render(s: &WrappedStats, m: Motion) -> RgbaImage {
     let l = &s.lookups;
     let canvas = frame(Slide::Lookups, "Lookups", &s.name);
     let canvas = headline(
         canvas,
-        130,
-        &number(l.total),
+        118,
+        &number(m.count(l.total)),
         "lookups made",
         NamedColor::Yellow,
+    );
+    let share = share_of(l.total, s.community.requests);
+    let canvas = centered(
+        canvas,
+        282,
+        highlight(&[
+            (&share, true),
+            (&format!(" of all requests served in {YEAR}"), false),
+        ]),
+        1.5,
     );
     let mut pattern = Vec::new();
     if let Some(month) = busiest(&l.by_month) {
@@ -29,16 +40,24 @@ pub fn render(s: &WrappedStats) -> RgbaImage {
     }
     let canvas = centered(
         canvas,
-        320,
+        326,
         line(pattern.join("   "), NamedColor::Gray),
-        1.5,
+        1.4,
     );
     let hours: Vec<String> = (0..24).map(|h| format!("{h:02}")).collect();
     let labels: Vec<&str> = hours.iter().map(String::as_str).collect();
-    let canvas = bars(canvas, 380, 260, &l.by_hour, &labels, (255, 255, 85));
+    let canvas = bars(
+        canvas,
+        380,
+        270,
+        &l.by_hour,
+        &labels,
+        accent(Slide::Lookups),
+        m,
+    );
     let canvas = centered(
         canvas,
-        650,
+        660,
         line("Lookups by hour (Eastern)", NamedColor::DarkGray),
         1.25,
     );

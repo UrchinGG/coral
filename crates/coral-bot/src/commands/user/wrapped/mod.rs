@@ -29,7 +29,6 @@ pub const MODERATORS_ONLY: &str = "Only moderators can view someone else's Wrapp
 pub const COPY_HINT: &str =
     "Right-click (desktop) or long-press (mobile) the image, then Copy Image.";
 
-const FILE_NAME: &str = "wrapped.png";
 const PAGE_LABEL_ID: &str = "wr_page";
 
 pub fn gate(now: DateTime<Utc>, rank: AccessRank, in_home_guild: bool) -> Result<(), &'static str> {
@@ -246,7 +245,7 @@ fn notice(message: &str) -> EditInteractionResponse<'static> {
         ))])
 }
 
-async fn slide_png(
+async fn slide_file(
     data: &Data,
     stats: &Arc<WrappedStats>,
     target: u64,
@@ -254,8 +253,8 @@ async fn slide_png(
     account: usize,
 ) -> Result<Arc<Vec<u8>>> {
     let key = (target, slide, account);
-    if let Some(png) = data.wrapped.image(key) {
-        return Ok(png);
+    if let Some(bytes) = data.wrapped.image(key) {
+        return Ok(bytes);
     }
     let skin = match slide {
         Slide::Intro | Slide::Summary => {
@@ -274,12 +273,11 @@ async fn slide_png(
         _ => None,
     };
     let stats = stats.clone();
-    let png = tokio::task::spawn_blocking(move || {
-        let image = cards::render_slide(slide, &stats, account, skin.as_ref());
-        crate::commands::stats::encode_png(&image)
+    let file = tokio::task::spawn_blocking(move || {
+        cards::render_file(slide, &stats, account, skin.as_ref())
     })
     .await??;
-    Ok(data.wrapped.put_image(key, png))
+    Ok(data.wrapped.put_image(key, file.bytes))
 }
 
 async fn slide_response(
@@ -295,7 +293,8 @@ async fn slide_response(
     } else {
         0
     };
-    let png = slide_png(data, &stats, view.target, slide, account).await?;
+    let bytes = slide_file(data, &stats, view.target, slide, account).await?;
+    let file_name = cards::file_name(slide);
 
     let at = |slide: usize| ViewId {
         action: Action::Nav,
@@ -305,7 +304,7 @@ async fn slide_response(
     };
     let mut parts = vec![CreateContainerComponent::MediaGallery(
         CreateMediaGallery::new(vec![CreateMediaGalleryItem::new(
-            CreateUnfurledMediaItem::new(format!("attachment://{FILE_NAME}")),
+            CreateUnfurledMediaItem::new(format!("attachment://{file_name}")),
         )]),
     )];
     if slide == Slide::Summary {
@@ -370,7 +369,7 @@ async fn slide_response(
 
     Ok(EditInteractionResponse::new()
         .flags(MessageFlags::IS_COMPONENTS_V2)
-        .new_attachment(CreateAttachment::bytes(png.as_ref().clone(), FILE_NAME))
+        .new_attachment(CreateAttachment::bytes(bytes.as_ref().clone(), file_name))
         .components(vec![CreateComponent::Container(CreateContainer::new(
             parts,
         ))]))

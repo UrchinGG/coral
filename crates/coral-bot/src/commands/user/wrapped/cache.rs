@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use chrono::Utc;
+use image::DynamicImage;
 use serde_json::Value;
 
 use database::{
@@ -15,7 +16,8 @@ use database::{
 use super::YEAR;
 use super::bedwars::bedwars_year;
 use super::stats::{
-    BedwarsAccount, RankLine, Slide, WrappedStats, milestones, rank_line, rank_of, top_percent,
+    BedwarsAccount, Catch, RankLine, Slide, Viewed, WrappedStats, milestones, rank_line, rank_of,
+    top_percent,
 };
 use crate::framework::Data;
 use crate::utils::resolve_username_or_fetch;
@@ -23,6 +25,9 @@ use crate::utils::resolve_username_or_fetch;
 const TTL: Duration = Duration::from_secs(3600);
 const TOP_COUNT: usize = 3;
 const UNKNOWN_USER: &str = "Unknown user";
+const LIST_COUNT: usize = 5;
+const FACE_SIZE: u32 = 64;
+const FACE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const BOARDS: [(Leaderboard, &str); 5] = [
     (Leaderboard::Taggers, "taggers"),
@@ -80,10 +85,10 @@ impl WrappedCache {
         self.images.lock().unwrap().get(&key).cloned()
     }
 
-    pub fn put_image(&self, key: ImageKey, png: Vec<u8>) -> Arc<Vec<u8>> {
-        let png = Arc::new(png);
-        self.images.lock().unwrap().insert(key, png.clone());
-        png
+    pub fn put_image(&self, key: ImageKey, bytes: Vec<u8>) -> Arc<Vec<u8>> {
+        let bytes = Arc::new(bytes);
+        self.images.lock().unwrap().insert(key, bytes.clone());
+        bytes
     }
 
     fn evict_expired(&self) {
@@ -184,6 +189,7 @@ async fn collect(data: &Data, target: u64, name: String, shared: &Shared) -> Res
         })
         .collect();
 
+    let (most_viewed, views_exact) = most_viewed(data, id, window, &shared.coverage).await?;
     let mut s = WrappedStats {
         name,
         window,
@@ -192,7 +198,10 @@ async fn collect(data: &Data, target: u64, name: String, shared: &Shared) -> Res
         lookups: wrapped.lookups(id, window).await?,
         standing: wrapped.standing_reached(id, window, &rules).await?,
         action_times: wrapped.action_times(id, window).await?,
-        biggest_catch: biggest_catch(data, id, window).await?,
+        catches: catches(data, id, window).await?,
+        most_viewed,
+        views_exact,
+        faces: HashMap::new(),
         bedwars: bedwars_accounts(
             data,
             id,
@@ -212,26 +221,98 @@ async fn collect(data: &Data, target: u64, name: String, shared: &Shared) -> Res
         coverage: shared.coverage.clone(),
     };
     s.milestones = milestones(&s);
+    let mut wanted: Vec<String> = s.catches.iter().map(|c| c.uuid.clone()).collect();
+    for viewed in &s.most_viewed {
+        if !wanted.contains(&viewed.uuid) {
+            wanted.push(viewed.uuid.clone());
+        }
+    }
+    s.faces = faces(data, wanted).await;
     Ok(s)
 }
 
-async fn biggest_catch(data: &Data, id: i64, window: YearWindow) -> Result<Option<(String, u32)>> {
+async fn catches(data: &Data, id: i64, window: YearWindow) -> Result<Vec<Catch>> {
     let wrapped = WrappedRepository::new(data.db.pool());
     let candidates = wrapped.catch_candidates(id, window).await?;
     if candidates.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
-    let best = wrapped
-        .catch_experience(&candidates)
-        .await?
-        .into_iter()
-        .max_by_key(|(_, exp)| *exp);
-    let Some((uuid, exp)) = best else {
-        return Ok(None);
+    let uuids: Vec<String> = candidates.iter().map(|(uuid, _)| uuid.clone()).collect();
+    let mut ranked = wrapped.catch_experience(&uuids).await?;
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut catches = Vec::new();
+    for (uuid, exp) in ranked.into_iter().take(LIST_COUNT) {
+        let tag_type = candidates
+            .iter()
+            .find(|(candidate, _)| *candidate == uuid)
+            .map(|(_, tag_type)| tag_type.clone())
+            .unwrap_or_default();
+        let name = resolve_username_or_fetch(&uuid, data)
+            .await
+            .unwrap_or_else(|| uuid.clone());
+        catches.push(Catch {
+            star: hypixel::calculate_level(exp.max(0) as u64) as u32,
+            uuid,
+            name,
+            tag_type,
+        });
+    }
+    Ok(catches)
+}
+
+async fn most_viewed(
+    data: &Data,
+    id: i64,
+    window: YearWindow,
+    coverage: &Coverage,
+) -> Result<(Vec<Viewed>, bool)> {
+    let wrapped = WrappedRepository::new(data.db.pool());
+    let tagged = wrapped.tagged_players(id, window).await?;
+    if tagged.is_empty() {
+        return Ok((Vec::new(), false));
+    }
+    let exact = coverage
+        .player_views_since
+        .is_some_and(|since| since <= window.start);
+    let rows = match exact {
+        true => {
+            wrapped
+                .player_views(&tagged, window, LIST_COUNT as i64)
+                .await?
+        }
+        false => {
+            wrapped
+                .snapshot_checks(&tagged, window, LIST_COUNT as i64)
+                .await?
+        }
     };
-    let star = hypixel::calculate_level(exp.max(0) as u64) as u32;
-    let name = resolve_username_or_fetch(&uuid, data).await.unwrap_or(uuid);
-    Ok(Some((name, star)))
+    let mut viewed = Vec::new();
+    for (uuid, count) in rows {
+        let name = resolve_username_or_fetch(&uuid, data)
+            .await
+            .unwrap_or_else(|| uuid.clone());
+        viewed.push(Viewed { uuid, name, count });
+    }
+    Ok((viewed, exact))
+}
+
+async fn faces(data: &Data, uuids: Vec<String>) -> HashMap<String, DynamicImage> {
+    let fetches = uuids.into_iter().map(|uuid| async move {
+        let png = tokio::time::timeout(
+            FACE_TIMEOUT,
+            data.skin_provider.fetch_face(&uuid, FACE_SIZE),
+        )
+        .await
+        .ok()
+        .flatten()?;
+        let face = image::load_from_memory(&png).ok()?;
+        Some((uuid, face))
+    });
+    futures_util::future::join_all(fetches)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 async fn bedwars_accounts(

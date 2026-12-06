@@ -229,3 +229,33 @@ Each user gets exactly one: the first match in the table order below.
 
 - No code comments in this feature.
 - No emojis in code. Discord custom emotes from the tag definitions are fine.
+
+## Revisions after the first previews (2026-12-06)
+
+The owner reviewed the rendered slides and asked for more on each one. These override the
+sections above where they differ.
+
+- **Backgrounds and accents.** Each slide has its own blurred Minecraft screenshot, shaded dark,
+  a coloured accent bar along the top in the slide's colour, and a faint Urchin logo.
+- **Animation.** Slides that show numbers are GIFs that play once in about one second: numbers
+  count up, bars and the heatmap grow in, and the last frame holds. Intro and Summary stay PNGs
+  so Copy Image works everywhere.
+- **Bedwars.** Uses the real prestige star from `/bedwars` and nine stats: games, wins, final
+  kills, beds broken and kills gained, plus WLR, FKDR, BBLR and KDR from before to after.
+- **Tagging.** Adds a line comparing the user's pace and share with everyone's tags, a tag-type
+  breakdown with icons, a year heatmap, longest streak, busiest day and a "best month" callout
+  (tags plus votes).
+- **New Catches slide.** The top 5 catches with heads and prestige stars, and the user's 3 most
+  checked tags.
+- **Most checked tags.** Per-player lookups are only kept 14 days. For 2026 the count is
+  estimated from how many stat snapshots each tagged player got in the year, labelled as
+  "checks". This is a new table and background pass, which overrides the "no new tables or jobs"
+  non-goal at the owner's request:
+  - `api_player_day` stores lookups per player per day;
+  - the admin rollup job fills it one complete day at a time, starting from the oldest kept log;
+  - it is kept 400 days.
+  Once its coverage starts before a year's window, Wrapped uses the exact counts instead.
+- **Rankings.** Each row gets a bar that fills to the user's percentile.
+- **Reviews and Lookups.** Each gets a line comparing the user with all of 2026. Reviews also
+  gets a votes-by-month chart.
+- **Intro and Summary.** Larger skin, a persona badge and a one-line reason for the persona.

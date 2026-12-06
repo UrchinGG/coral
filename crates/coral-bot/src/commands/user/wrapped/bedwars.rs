@@ -180,7 +180,7 @@ mod tests {
         let after = year.prestige_after.plain_text();
         assert!(after.starts_with('['));
         assert!(after.contains(&hypixel::calculate_level(2_500_000).to_string()));
-        assert!(after.chars().any(|c| !c.is_ascii()));
+        assert!(!after.is_ascii());
         assert_ne!(year.prestige_before, year.prestige_after);
     }
 
