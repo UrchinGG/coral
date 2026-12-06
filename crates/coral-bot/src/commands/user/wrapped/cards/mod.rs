@@ -531,12 +531,14 @@ fn type_breakdown(
             next_free = lx + width + LEGEND_GAP;
             (lx, y + 36, (right - lx - icon_width) as u32)
         } else {
-            let lx = MARGIN + (i as i32 % 3) * column;
-            (
-                lx,
-                y + 36 + (i as i32 / 3) * 30,
-                (column - icon_width - 8) as u32,
-            )
+            let max_width = (column - icon_width - 8) as u32;
+            let width = icon_width + text_width(&label, LEGEND_SCALE).min(max_width) as i32;
+            let lx = match i % 3 {
+                0 => MARGIN,
+                1 => MARGIN + (CONTENT_WIDTH as i32 - width) / 2,
+                _ => right - width,
+            };
+            (lx, y + 36 + (i as i32 / 3) * 30, max_width)
         };
         if let Some(icon) = icon {
             canvas = canvas.draw(lx, ly - 2, &Image::new(&icon));
