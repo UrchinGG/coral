@@ -23,6 +23,10 @@ const RECORDING_PACE: f64 = 1.5;
 const MAX_START_CLICKS: u8 = 3;
 const MAX_RESUMES: u8 = 5;
 const MAX_JUMPS: u8 = 2;
+const CORRECTION_QUIET: Duration = Duration::from_secs(1);
+const CORRECTION_WINDOW: Duration = Duration::from_millis(500);
+const CORRECTION_TELEPORTS: u32 = 30;
+const CORRECTION_TIMEOUT: Duration = Duration::from_secs(8);
 const JUMP_EARLY_MS: u32 = 1000;
 const JUMP_LATE_MS: u32 = 3000;
 const END_MARGIN_MS: u32 = 2000;
@@ -45,6 +49,7 @@ pub struct Coverage {
     pub start_clock_ms: u32,
     pub end_clock_ms: u32,
     pub duration_ms: u32,
+    pub corrected_clock_ms: Option<u32>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -75,6 +80,9 @@ pub(crate) struct Flow {
 struct Playback {
     start_clock_ms: u32,
     duration_ms: u32,
+    began_at: Instant,
+    corrected_clock_ms: Option<u32>,
+    teleports: (Instant, u32),
 }
 
 struct Jump {
@@ -94,6 +102,7 @@ struct Timers {
     watchdog: Option<Instant>,
     end_grace: Option<Instant>,
     recording_deadline: Option<Instant>,
+    correction_deadline: Option<Instant>,
     finish: Option<Instant>,
 }
 
@@ -139,6 +148,7 @@ impl Flow {
                 position: ACTION_BAR,
             }) => self.on_action_bar(now, &json, &mut actions),
             Some(Clientbound::Chat { json, .. }) => self.on_chat(&plain_text(&json), &mut actions),
+            Some(Clientbound::EntityTeleport { .. }) => self.on_teleport(now),
             _ => {}
         }
         actions
@@ -184,6 +194,9 @@ impl Flow {
                 "Replay recording took far longer than the replay itself.",
             ));
         }
+        if due(&mut self.timers.correction_deadline, now) {
+            self.corrected();
+        }
         if due(&mut self.timers.watchdog, now) {
             self.timers.watchdog = Some(now + WATCHDOG_INTERVAL);
             self.check_playback(now, &mut actions);
@@ -204,6 +217,7 @@ impl Flow {
             start_clock_ms: playback.start_clock_ms,
             end_clock_ms: self.clock_ms,
             duration_ms: playback.duration_ms,
+            corrected_clock_ms: playback.corrected_clock_ms,
         })
     }
 
@@ -314,15 +328,44 @@ impl Flow {
     fn begin(&mut self, now: Instant, bar: &ActionBar) {
         let end_ms = self.segment.end_ms.unwrap_or(bar.duration);
         let span = Duration::from_millis(u64::from(end_ms.saturating_sub(bar.current)));
+        let jumped = self.segment.start_ms > 0;
         self.playback = Some(Playback {
             start_clock_ms: bar.current,
             duration_ms: bar.duration,
+            began_at: now,
+            corrected_clock_ms: (!jumped).then_some(bar.current),
+            teleports: (now, 0),
         });
+        self.timers.correction_deadline = jumped.then_some(now + CORRECTION_TIMEOUT);
         self.clock_seen_at = now;
         self.timers.start_deadline = None;
         self.timers.click_check = None;
         self.timers.watchdog = Some(now + WATCHDOG_INTERVAL);
         self.timers.recording_deadline = Some(now + span.mul_f64(RECORDING_PACE) + RECORDING_SLACK);
+    }
+
+    fn on_teleport(&mut self, now: Instant) {
+        let Some(playback) = &mut self.playback else {
+            return;
+        };
+        if playback.corrected_clock_ms.is_some() || now < playback.began_at + CORRECTION_QUIET {
+            return;
+        }
+        let (window_began, teleports) = &mut playback.teleports;
+        if now > *window_began + CORRECTION_WINDOW {
+            (*window_began, *teleports) = (now, 0);
+        }
+        *teleports += 1;
+        if *teleports >= CORRECTION_TELEPORTS {
+            self.corrected();
+        }
+    }
+
+    fn corrected(&mut self) {
+        self.timers.correction_deadline = None;
+        if let Some(playback) = &mut self.playback {
+            playback.corrected_clock_ms.get_or_insert(self.clock_ms);
+        }
     }
 
     fn check_end(&mut self, now: Instant, bar: &ActionBar, duration_ms: u32) {
@@ -403,6 +446,7 @@ impl Timers {
             self.watchdog,
             self.end_grace,
             self.recording_deadline,
+            self.correction_deadline,
             self.finish,
         ]
         .into_iter()
@@ -442,6 +486,7 @@ mod tests {
 
     const CHAT: i32 = 0x02;
     const RESPAWN: i32 = 0x07;
+    const ENTITY_TELEPORT: i32 = 0x18;
     const SYSTEM_MESSAGE: i8 = 1;
 
     struct Script {
@@ -472,6 +517,23 @@ mod tests {
             let json = serde_json::json!({ "text": text }).to_string();
             let packet = Writer::packet(CHAT).string(&json).i8(position).finish();
             self.flow.on_packet(self.now, &packet)
+        }
+
+        fn teleports(&mut self, count: u32) {
+            let teleport = Writer::packet(ENTITY_TELEPORT)
+                .varint(7)
+                .bytes(&[0; 12])
+                .i8(0)
+                .i8(0)
+                .bool(true)
+                .finish();
+            for _ in 0..count {
+                self.flow.on_packet(self.now, &teleport);
+            }
+        }
+
+        fn corrected(&self) -> Option<u32> {
+            self.flow.coverage()?.corrected_clock_ms
         }
 
         fn bar(&mut self, text: &str) -> Vec<Action> {
@@ -524,7 +586,8 @@ mod tests {
             Some(Coverage {
                 start_clock_ms: 0,
                 end_clock_ms: 10_000,
-                duration_ms: 10_000
+                duration_ms: 10_000,
+                corrected_clock_ms: Some(0),
             })
         );
     }
@@ -555,9 +618,35 @@ mod tests {
             script.flow.coverage().map(|c| c.start_clock_ms),
             Some(180_000)
         );
-        script.wait(Duration::from_secs(10));
+        script.teleports(CORRECTION_TELEPORTS);
+        assert_eq!(script.corrected(), None);
+        script.wait(Duration::from_secs(3));
+        assert_eq!(script.bar("Playing 03:03 / 07:43 1.0x"), []);
+        script.teleports(CORRECTION_TELEPORTS - 1);
+        script.wait(CORRECTION_WINDOW * 2);
+        script.teleports(CORRECTION_TELEPORTS - 1);
+        assert_eq!(script.corrected(), None);
+        script.teleports(1);
+        assert_eq!(script.corrected(), Some(183_000));
+        script.wait(Duration::from_secs(6));
         assert_eq!(script.bar("Playing 03:10 / 07:43 1.0x"), []);
         assert_eq!(script.wait(FINISH_TAIL), [Action::Finish]);
+    }
+
+    #[test]
+    fn a_jump_without_a_correction_burst_counts_as_corrected_after_a_wait() {
+        let mut script = Script::new(180_000, None);
+        script.enter_viewer();
+        script.bar("Paused 00:00 / 07:43 1.0x");
+        script.wait(USE_ITEM_DELAY);
+        script.bar("Playing 00:00 / 07:43 1.0x");
+        script.wait(Duration::from_millis(700));
+        script.bar("Playing 03:00 / 07:43 1.0x");
+        script.wait(CORRECTION_TIMEOUT - Duration::from_secs(1));
+        script.bar("Playing 03:07 / 07:43 1.0x");
+        assert_eq!(script.corrected(), None);
+        script.wait(Duration::from_secs(1));
+        assert_eq!(script.corrected(), Some(187_000));
     }
 
     #[test]

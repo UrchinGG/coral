@@ -258,6 +258,7 @@ async fn a_parked_bot_reconnects_after_a_kick_and_records_a_replay() {
             start_clock_ms: 0,
             end_clock_ms: 3000,
             duration_ms: 3000,
+            corrected_clock_ms: Some(0),
         })
     );
     let action_bars = |ids: Vec<i32>| ids.into_iter().filter(|id| *id == 0x02).count();

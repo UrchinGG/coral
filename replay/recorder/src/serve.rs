@@ -454,6 +454,7 @@ impl Service {
                 start_clock_ms: 0,
                 end_clock_ms: duration_ms,
                 duration_ms,
+                corrected_clock_ms: Some(0),
             }),
             failure: None,
         }))

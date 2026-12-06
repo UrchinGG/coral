@@ -118,13 +118,13 @@ impl Splitting {
                 .iter()
                 .enumerate()
                 .filter_map(|(index, helper)| {
-                    let started = (*helper.remote.coverage.borrow())?.start_clock_ms;
-                    Some((index, helper.relieves?, started))
+                    let corrected = (*helper.remote.coverage.borrow())?.corrected_clock_ms?;
+                    Some((index, helper.relieves?, corrected))
                 })
                 .collect();
-            for (index, relieved, started_ms) in playing {
+            for (index, relieved, corrected_ms) in playing {
                 shared.stretches[index].relieves = None;
-                shared.end_stretch(relieved, Some(started_ms + HANDOVER_MS));
+                shared.end_stretch(relieved, Some(corrected_ms + HANDOVER_MS));
             }
         }
     }
@@ -337,6 +337,7 @@ mod tests {
                 start_clock_ms,
                 end_clock_ms,
                 duration_ms: TEN_MINUTES,
+                corrected_clock_ms: Some(start_clock_ms),
             }),
             failure: None,
         })
@@ -353,6 +354,7 @@ mod tests {
             start_clock_ms: 0,
             end_clock_ms: 100_000,
             duration_ms: TEN_MINUTES,
+            corrected_clock_ms: Some(0),
         };
         splitting
             .replays()
@@ -380,20 +382,28 @@ mod tests {
         assert_eq!(shown.duration_ms, TEN_MINUTES);
         assert_eq!(shown.spans_ms, [0, 100_000]);
 
-        let landed = Coverage {
+        let mut landed = Coverage {
             start_clock_ms: 355_000,
-            end_clock_ms: 355_000,
+            end_clock_ms: 356_000,
             duration_ms: TEN_MINUTES,
+            corrected_clock_ms: None,
         };
-        splitting
-            .replays()
-            .get_mut(&replay.replay_id)
-            .unwrap()
-            .stretches[1]
-            .remote
-            .coverage = tokio::sync::watch::channel(Some(landed)).1;
+        let show = |coverage: Coverage| {
+            splitting
+                .replays()
+                .get_mut(&replay.replay_id)
+                .unwrap()
+                .stretches[1]
+                .remote
+                .coverage = tokio::sync::watch::channel(Some(coverage)).1;
+        };
+        show(landed);
         splitting.hand_over();
-        assert_eq!(told_to_end(0), Some(360_000));
+        assert_eq!(told_to_end(0), None);
+        landed.corrected_clock_ms = Some(358_000);
+        show(landed);
+        splitting.hand_over();
+        assert_eq!(told_to_end(0), Some(363_000));
 
         splitting.finish(
             replay.replay_id,
@@ -404,7 +414,7 @@ mod tests {
             splitting.progress(replay.replay_id),
             Progress::Recording
         ));
-        splitting.finish(replay.replay_id, whole.stretch, recorded(0, 360_000));
+        splitting.finish(replay.replay_id, whole.stretch, recorded(0, 363_000));
         assert!(matches!(
             splitting.progress(replay.replay_id),
             Progress::Complete
