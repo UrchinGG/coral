@@ -1,4 +1,5 @@
 pub mod bedwars;
+pub mod cards;
 pub mod stats;
 
 use chrono::{DateTime, Utc};

@@ -8,6 +8,7 @@ use reqwest::blocking::Client;
 use serde::Deserialize;
 use serde_json::Value;
 
+use coral_bot::commands::user::wrapped;
 use coral_bot::preview::PlayerData;
 
 type RenderFn = fn(&PlayerData, &[String]) -> RgbaImage;
@@ -52,6 +53,60 @@ fn cards() -> Vec<Card> {
             render: |_, _| {
                 coral_bot::commands::stats::bedwars::cards::prestiges::render_prestiges()
             },
+        },
+        Card {
+            name: "wrapped_intro",
+            description: "Wrapped intro slide (fixture data)",
+            needs_player: false,
+            render: |p, _| wrapped::cards::preview(wrapped::stats::Slide::Intro, p),
+        },
+        Card {
+            name: "wrapped_tagging",
+            description: "Wrapped tagging slide (fixture data)",
+            needs_player: false,
+            render: |p, _| wrapped::cards::preview(wrapped::stats::Slide::Tagging, p),
+        },
+        Card {
+            name: "wrapped_reviews",
+            description: "Wrapped reviews slide (fixture data)",
+            needs_player: false,
+            render: |p, _| wrapped::cards::preview(wrapped::stats::Slide::Reviews, p),
+        },
+        Card {
+            name: "wrapped_lookups",
+            description: "Wrapped lookups slide (fixture data)",
+            needs_player: false,
+            render: |p, _| wrapped::cards::preview(wrapped::stats::Slide::Lookups, p),
+        },
+        Card {
+            name: "wrapped_bedwars",
+            description: "Wrapped bedwars slide (fixture data)",
+            needs_player: false,
+            render: |p, _| wrapped::cards::preview(wrapped::stats::Slide::Bedwars, p),
+        },
+        Card {
+            name: "wrapped_rankings",
+            description: "Wrapped rankings slide (fixture data)",
+            needs_player: false,
+            render: |p, _| wrapped::cards::preview(wrapped::stats::Slide::Rankings, p),
+        },
+        Card {
+            name: "wrapped_milestones",
+            description: "Wrapped milestones slide (fixture data)",
+            needs_player: false,
+            render: |p, _| wrapped::cards::preview(wrapped::stats::Slide::Milestones, p),
+        },
+        Card {
+            name: "wrapped_community",
+            description: "Wrapped community slide (fixture data)",
+            needs_player: false,
+            render: |p, _| wrapped::cards::preview(wrapped::stats::Slide::Community, p),
+        },
+        Card {
+            name: "wrapped_summary",
+            description: "Wrapped summary slide (fixture data)",
+            needs_player: false,
+            render: |p, _| wrapped::cards::preview(wrapped::stats::Slide::Summary, p),
         },
     ]
 }
