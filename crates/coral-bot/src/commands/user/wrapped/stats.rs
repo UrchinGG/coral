@@ -8,7 +8,6 @@ use database::{
 use render::cards::format_number;
 
 use super::YEAR;
-use super::bedwars::BedwarsYear;
 
 const TIME_MIN_ACTIONS: usize = 20;
 const TIME_SHARE: f64 = 0.5;
@@ -97,7 +96,7 @@ impl Persona {
 pub struct BedwarsAccount {
     pub uuid: String,
     pub name: String,
-    pub year: Option<BedwarsYear>,
+    pub year: Option<super::bedwars::BedwarsYear>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -265,6 +264,33 @@ pub fn milestones(s: &WrappedStats) -> Vec<String> {
     lines
 }
 
+#[allow(clippy::too_many_arguments)]
+fn fixture_player(
+    exp: u64,
+    games: u64,
+    wins: u64,
+    losses: u64,
+    kills: u64,
+    deaths: u64,
+    finals: u64,
+    final_deaths: u64,
+    beds: u64,
+    beds_lost: u64,
+) -> serde_json::Value {
+    serde_json::json!({"stats": {"Bedwars": {
+        "Experience": exp,
+        "games_played_bedwars": games,
+        "wins_bedwars": wins,
+        "losses_bedwars": losses,
+        "kills_bedwars": kills,
+        "deaths_bedwars": deaths,
+        "final_kills_bedwars": finals,
+        "final_deaths_bedwars": final_deaths,
+        "beds_broken_bedwars": beds,
+        "beds_lost_bedwars": beds_lost,
+    }}})
+}
+
 pub fn fixture() -> WrappedStats {
     let window = YearWindow::year(YEAR);
     let at = |days: i64| window.start + Duration::days(days);
@@ -318,16 +344,18 @@ pub fn fixture() -> WrappedStats {
             BedwarsAccount {
                 uuid: "8142bd741f604dab9bd9fff68da88c6e".into(),
                 name: "racon".into(),
-                year: Some(BedwarsYear {
-                    since: window.start - Duration::days(3),
-                    star_before: 412,
-                    star_after: 496,
-                    wins: 1_204,
-                    final_kills: 4_310,
-                    fkdr_before: 2.1,
-                    fkdr_after: 2.6,
-                    short_window: false,
-                }),
+                year: super::bedwars::bedwars_year(
+                    &fixture_player(
+                        1_998_000, 9_100, 5_480, 3_620, 61_200, 48_900, 21_040, 10_020, 14_300,
+                        6_100,
+                    ),
+                    window.start - Duration::days(3),
+                    &fixture_player(
+                        2_405_000, 11_420, 6_684, 4_130, 70_400, 54_800, 25_350, 10_830, 17_260,
+                        6_600,
+                    ),
+                    window.end,
+                ),
             },
             BedwarsAccount {
                 uuid: "8a3224705e894270a2b7cbc197c242ba".into(),

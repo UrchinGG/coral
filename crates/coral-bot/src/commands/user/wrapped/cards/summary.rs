@@ -39,8 +39,8 @@ pub fn render(s: &WrappedStats, account: usize, skin: Option<&DynamicImage>) -> 
             format!(
                 "Bedwars: +{} stars, {} -> {} FKDR",
                 year.stars_gained(),
-                format_ratio(year.fkdr_before),
-                format_ratio(year.fkdr_after)
+                format_ratio(year.before.fkdr()),
+                format_ratio(year.after.fkdr())
             ),
             NamedColor::Yellow,
         ));

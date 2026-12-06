@@ -109,6 +109,10 @@ fn line(text: impl Into<String>, color: impl Into<mctext::TextColor>) -> MCText 
     MCText::new().span(text).color(color).build()
 }
 
+fn join(parts: Vec<MCText>) -> MCText {
+    parts.into_iter().flat_map(MCText::into_spans).collect()
+}
+
 fn tag_color(tag_type: &str) -> (u8, u8, u8) {
     let hex = blacklist::lookup(tag_type)
         .map(|tag| tag.color)
@@ -179,12 +183,28 @@ struct Tile<'a> {
 }
 
 impl<'a> Tile<'a> {
+    fn text(value: MCText, label: &'a str) -> Self {
+        Self { value, label }
+    }
+
     fn new(value: impl Into<String>, color: impl Into<mctext::TextColor>, label: &'a str) -> Self {
         Self {
             value: line(value, color),
             label,
         }
     }
+}
+
+fn tile_grid(mut canvas: Canvas, y: i32, height: u32, columns: usize, all: Vec<Tile>) -> Canvas {
+    let mut rest = all;
+    let mut row = 0;
+    while !rest.is_empty() {
+        let tail = rest.split_off(columns.min(rest.len()));
+        canvas = tiles(canvas, y + row * (height as i32 + 12), height, rest);
+        rest = tail;
+        row += 1;
+    }
+    canvas
 }
 
 fn tiles(mut canvas: Canvas, y: i32, height: u32, tiles: Vec<Tile>) -> Canvas {

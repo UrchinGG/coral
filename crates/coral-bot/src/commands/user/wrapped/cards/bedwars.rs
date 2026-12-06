@@ -4,9 +4,46 @@ use render::cards::format_ratio;
 
 use database::to_eastern;
 
+use super::super::bedwars::{BedwarsTotals, BedwarsYear};
 use super::super::stats::Slide;
 use super::super::stats::WrappedStats;
-use super::{Tile, centered, frame, headline, line, note, number, tiles};
+use super::{Tile, centered, frame, join, line, note, number, tile_grid};
+
+fn gained(
+    year: &BedwarsYear,
+    label: &'static str,
+    color: NamedColor,
+    field: fn(&BedwarsTotals) -> u64,
+) -> Tile<'static> {
+    Tile::new(
+        format!("+{}", number(year.gained(field) as i64)),
+        color,
+        label,
+    )
+}
+
+fn ratio_tile(
+    year: &BedwarsYear,
+    label: &'static str,
+    field: fn(&BedwarsTotals) -> f64,
+) -> Tile<'static> {
+    let (old, new) = (field(&year.before), field(&year.after));
+    let color = if new > old + 0.005 {
+        NamedColor::Green
+    } else if new + 0.005 < old {
+        NamedColor::Red
+    } else {
+        NamedColor::White
+    };
+    Tile::text(
+        join(vec![
+            line(format_ratio(old), NamedColor::Gray),
+            line(" -> ", NamedColor::DarkGray),
+            line(format_ratio(new), color),
+        ]),
+        label,
+    )
+}
 
 pub fn render(s: &WrappedStats, account: usize) -> RgbaImage {
     let selected = s
@@ -18,48 +55,44 @@ pub fn render(s: &WrappedStats, account: usize) -> RgbaImage {
         return frame(Slide::Bedwars, "Bedwars", &s.name).build();
     };
     let canvas = frame(Slide::Bedwars, "Bedwars", name);
-    let canvas = headline(
+    let canvas = centered(
         canvas,
-        130,
-        &format!("+{}", number(year.stars_gained() as i64)),
-        "stars gained",
-        NamedColor::Gold,
+        140,
+        join(vec![
+            year.prestige_before.clone(),
+            line("  ->  ", NamedColor::DarkGray),
+            year.prestige_after.clone(),
+        ]),
+        4.5,
     );
     let canvas = centered(
         canvas,
-        300,
-        line(
-            format!("[{}*] -> [{}*]", year.star_before, year.star_after),
-            NamedColor::Gray,
-        ),
-        2.0,
+        225,
+        join(vec![
+            line(
+                format!("+{}", number(year.stars_gained() as i64)),
+                NamedColor::Gold,
+            ),
+            line(" stars this year", NamedColor::Gray),
+        ]),
+        2.25,
     );
-    let canvas = tiles(
+    let canvas = tile_grid(
         canvas,
-        370,
-        130,
+        290,
+        112,
+        3,
         vec![
-            Tile::new(number(year.wins as i64), NamedColor::Green, "wins"),
-            Tile::new(
-                number(year.final_kills as i64),
-                NamedColor::Red,
-                "final kills",
-            ),
+            gained(year, "games played", NamedColor::White, |t| t.games_played),
+            gained(year, "wins", NamedColor::Green, |t| t.wins),
+            gained(year, "final kills", NamedColor::Red, |t| t.final_kills),
+            gained(year, "beds broken", NamedColor::Yellow, |t| t.beds_broken),
+            gained(year, "kills", NamedColor::Gold, |t| t.kills),
+            ratio_tile(year, "WLR", BedwarsTotals::wlr),
+            ratio_tile(year, "FKDR", BedwarsTotals::fkdr),
+            ratio_tile(year, "BBLR", BedwarsTotals::bblr),
+            ratio_tile(year, "KDR", BedwarsTotals::kdr),
         ],
-    );
-    let canvas = tiles(
-        canvas,
-        516,
-        130,
-        vec![Tile::new(
-            format!(
-                "{} -> {}",
-                format_ratio(year.fkdr_before),
-                format_ratio(year.fkdr_after)
-            ),
-            NamedColor::Aqua,
-            "FKDR",
-        )],
     );
     if year.short_window {
         let since = to_eastern(year.since).format("%b %-d");
