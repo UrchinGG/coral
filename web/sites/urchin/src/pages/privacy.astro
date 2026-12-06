@@ -13,11 +13,10 @@ const PRIVACY_EMAIL = "privacy@urchin.gg";
   <LegalPage title="Privacy Policy" updated="6 December 2026">
     <p>
       This Privacy Policy explains how{" "}
-      <strong>Urchin</strong> ("we",
-      "us" or "our"), acting as data controller, collects and uses personal data
-      when you use Urchin—including the Urchin Discord bot, the Urchin
-      blacklist, the Coral API, the urchin.gg website, and the Starfish client
-      software (together, the "Service").
+      <strong>Urchin</strong> ("we", "us" or "our"), acting as data controller,
+      collects and uses personal data when you use Urchin, including the Urchin
+      Discord bot, the Urchin blacklist, the Coral API, the urchin.gg website,
+      and the Starfish client software (together, the "Service").
     </p>
     <p>
       Starfish purchases are processed by PayNow acting as merchant of record;
@@ -78,12 +77,15 @@ const PRIVACY_EMAIL = "privacy@urchin.gg";
         shared or stolen keys.
       </p>
 
-      <h3>Starfish client software</h3>
+      <h3>Starfish client software and licensing</h3>
       <p>
         Starfish runs locally on your device and queries our API using the same
         request framework described above. It does not transmit local game
-        memory, chat logs, or Microsoft session tokens to our servers. Starfish
-        may collect Hardware IDs (HWIDs) and licencing information to prevent piracy.{" "}
+        memory, chat logs, or Microsoft session tokens to our servers. When you
+        purchase or activate Starfish, we receive order and entitlement records
+        from PayNow (such as your Discord ID, transaction reference, product
+        tier, and refund or chargeback status), and Starfish collects a Hardware
+        ID (HWID) and licensing data to verify your licence and prevent piracy.
       </p>
     </section>
 
@@ -93,9 +95,10 @@ const PRIVACY_EMAIL = "privacy@urchin.gg";
         Signing in on urchin.gg sets a strictly necessary session cookie that
         keeps you signed in, and a short-lived cookie that protects the sign-in
         flow against cross-site request forgery. The replay viewer stores your
-        display preferences in your browser's local storage. Because we only
-        use strictly necessary cookies and local preferences, and do not use
-        advertising or analytics trackers, no marketing cookie consent is required.
+        display preferences in your browser's local storage. Because we only use
+        strictly necessary cookies and local preferences, and do not use
+        advertising or analytics trackers, no marketing cookie consent is
+        required.
       </p>
       <p>
         Replay files you open in the replay viewer are read locally in your
@@ -109,8 +112,8 @@ const PRIVACY_EMAIL = "privacy@urchin.gg";
       <h2>3. How We Use Information</h2>
       <ul>
         <li>
-          to run the Service: link accounts, show stats and tags, and answer API
-          requests;
+          to run the Service: link accounts, show stats and tags, provision
+          Starfish licences, and answer API requests;
         </li>
         <li>
           to maintain the blacklist: review tags, handle appeals and keep a
@@ -118,7 +121,8 @@ const PRIVACY_EMAIL = "privacy@urchin.gg";
         </li>
         <li>
           to enforce rate limits and our <a href="/terms">Terms of Service</a>,
-          including detecting shared keys, abusive reports and attacks;
+          including detecting shared API keys, software piracy, abusive reports
+          and attacks;
         </li>
         <li>to debug problems and understand how the Service is used; and</li>
         <li>
@@ -139,7 +143,8 @@ const PRIVACY_EMAIL = "privacy@urchin.gg";
         <li>
           <strong>Performance of a contract (Article 6(1)(b))</strong> -
           providing the Service you asked for: your Discord account, linked
-          Minecraft accounts, API keys and server settings.
+          Minecraft accounts, API keys, server settings, and Starfish licence
+          entitlements.
         </li>
         <li>
           <strong>Legitimate interests (Article 6(1)(f))</strong> - keeping an
@@ -149,9 +154,9 @@ const PRIVACY_EMAIL = "privacy@urchin.gg";
         </li>
         <li>
           <strong>Legitimate interests (Article 6(1)(f))</strong> - securing the
-          Service, enforcing rate limits and preventing credential sharing or
-          attacks: request logs and the IP addresses and user agents seen on API
-          keys.
+          Service, enforcing rate limits and preventing credential sharing,
+          piracy or attacks: request logs, IP addresses and user agents seen on
+          API keys, and Starfish HWIDs and chargeback records.
         </li>
         <li>
           <strong>Legal obligation (Article 6(1)(c))</strong> - responding to
@@ -178,11 +183,12 @@ const PRIVACY_EMAIL = "privacy@urchin.gg";
       <p>
         We rely on a small number of providers to run the Service: Discord (the
         bot, sign-in and evidence threads), Cloudflare (network delivery and
-        protection, which sees request metadata such as your IP address),{" "}
-        the Hypixel API (public player data), and Mojang (account verification).
-        We share only what each needs to do its job. We may also disclose
-        information if required by law or where necessary to protect the
-        Service and its users.
+        protection, which sees request metadata such as your IP address), our US
+        server hosting provider (application and database hosting), PayNow
+        (Starfish purchase and entitlement notifications), the Hypixel API
+        (public player data), and Mojang (account verification). We share only
+        what each needs to do its job. We may also disclose information if
+        required by law or where necessary to protect the Service and its users.
       </p>
       <p>
         Our servers and several of our providers are located in the United
@@ -223,19 +229,37 @@ const PRIVACY_EMAIL = "privacy@urchin.gg";
           headers and bodies): <strong>14 days</strong>.
         </li>
         <li>
-          <strong>Aggregated API usage statistics</strong>: up
-          to <strong>400 days</strong>.
+          <strong>Aggregated API usage statistics</strong>: up to{" "}
+          <strong>400 days</strong>.
         </li>
         <li>
-          <strong>Account data and linked Minecraft accounts</strong>: kept
-          while your account exists and erased within <strong>30 days</strong>{" "}
-          of an account deletion request.
+          <strong>
+            Account data, linked Minecraft accounts, and API key IP/user-agent
+            history
+          </strong>
+          : kept while your account or API key remains active and erased within{" "}
+          <strong>30 days</strong> of account deletion (or key revocation, for
+          key-specific history).
+        </li>
+        <li>
+          <strong>Starfish licensing records and HWIDs</strong>: retained for
+          the duration of your licence and erased within{" "}
+          <strong>30 days</strong> of account deletion, unless retained to
+          enforce an active piracy or chargeback ban.
+        </li>
+        <li>
+          <strong>Player statistics snapshots</strong>: retained for as long as
+          needed to track historical stat changes for blacklist verification and
+          lookup features, and subject to erasure or restriction following a
+          valid request.
         </li>
         <li>
           <strong>Tags, reviews, strikes and appeals</strong>: retained while
-          the tag or record remains active on the Service. Active tags are
-          subject to periodic review and removal upon successful appeal or
-          verified account transfer.
+          the tag or moderation record remains active on the Service and, where
+          necessary to maintain an audit trail or prevent repeat abuse and
+          evasion, after removal or appeal. Active tags are subject to periodic
+          review and removal upon successful appeal or verified account
+          transfer.
         </li>
       </ul>
     </section>
@@ -280,7 +304,7 @@ const PRIVACY_EMAIL = "privacy@urchin.gg";
       </p>
       <p>
         Some records may be retained after an erasure or objection request where
-        we have a compelling legitimate interest in doing so—in particular,
+        we have a compelling legitimate interest in doing so, in particular,
         verified tags on Minecraft players and the moderation history behind
         them, since automatic deletion would allow the blacklist to be evaded.
         We assess every request individually, including from Minecraft players
