@@ -69,11 +69,6 @@ impl Period {
     pub fn last_reset(&self, now: DateTime<Utc>) -> DateTime<Utc> {
         let eastern_date = (now - Duration::hours(5)).date_naive();
 
-        let reset_utc = |date: NaiveDate| -> DateTime<Utc> {
-            let utc_hour = if is_eastern_dst(date) { 13 } else { 14 };
-            DateTime::from_naive_utc_and_offset(date.and_hms_opt(utc_hour, 30, 0).unwrap(), Utc)
-        };
-
         let candidate = match self {
             Self::Daily => eastern_date,
             Self::Weekly => {
@@ -107,6 +102,15 @@ impl Period {
     }
 }
 
+pub fn yearly_reset(year: i32) -> DateTime<Utc> {
+    reset_utc(NaiveDate::from_ymd_opt(year, 1, 1).unwrap())
+}
+
+fn reset_utc(date: NaiveDate) -> DateTime<Utc> {
+    let utc_hour = if is_eastern_dst(date) { 13 } else { 14 };
+    DateTime::from_naive_utc_and_offset(date.and_hms_opt(utc_hour, 30, 0).unwrap(), Utc)
+}
+
 fn is_eastern_dst(date: NaiveDate) -> bool {
     let year = date.year();
     let march_1 = NaiveDate::from_ymd_opt(year, 3, 1).unwrap();
@@ -118,4 +122,21 @@ fn is_eastern_dst(date: NaiveDate) -> bool {
     let fall = NaiveDate::from_ymd_opt(year, 11, 1 + (7 - dow) % 7).unwrap();
 
     date >= spring && date < fall
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn yearly_reset_is_jan_first_0930_eastern() {
+        assert_eq!(
+            yearly_reset(2026),
+            "2026-01-01T14:30:00Z".parse::<DateTime<Utc>>().unwrap()
+        );
+        assert_eq!(
+            yearly_reset(2027),
+            "2027-01-01T14:30:00Z".parse::<DateTime<Utc>>().unwrap()
+        );
+    }
 }

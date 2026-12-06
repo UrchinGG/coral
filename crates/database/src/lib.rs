@@ -31,6 +31,7 @@ mod sync_sources;
 mod tag_notices;
 mod tag_ops;
 mod transfer;
+mod wrapped;
 
 pub use access::AccessRank;
 pub use accounts::{AccountRepository, LinkRole, MinecraftAccount};
@@ -54,7 +55,7 @@ pub use guild_subscriptions::{GuildSubscription, GuildSubscriptionRepository};
 pub use leaderboards::{Leaderboard, LeaderboardRepository, LeaderboardRow};
 pub use members::{Member, MemberRepository, ReviewCounterDelta};
 pub use minecraft_blocks::{MinecraftBlock, MinecraftBlockRepository};
-pub use periods::Period;
+pub use periods::{Period, yearly_reset};
 pub use plugin_registry::{
     DisabledEntry, InstalledWithLatest, NewPlugin, NewRelease, OwnedPluginSummary, Plugin,
     PluginInstall, PluginRating, PluginRegistryRepository, PluginRelease, PluginSortConfig,
@@ -78,3 +79,4 @@ pub use sync_sources::{CachedSourceValue, NewSyncSource, SyncSource, SyncSourceR
 pub use tag_notices::{PendingTagNotice, TagNoticeRepository};
 pub use tag_ops::{TagOp, TagOpError};
 pub use transfer::{TransferError, TransferOutcome, TransferPreview, TransferRepository};
+pub use wrapped::*;

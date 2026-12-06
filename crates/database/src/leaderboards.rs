@@ -1,12 +1,12 @@
 use chrono::{DateTime, Utc};
 use sqlx::{FromRow, PgPool};
 
-use crate::blacklist::tag_ends_sql;
+use crate::blacklist::{UNBOUNDED, tag_ends_sql};
 
-const PERSONAL_KEY: i16 = 1;
-const DEVELOPER_KEY: i16 = 2;
-const CALLER_LIMIT: i16 = 1;
-const AUTH: i16 = 4;
+pub(crate) const PERSONAL_KEY: i16 = 1;
+pub(crate) const DEVELOPER_KEY: i16 = 2;
+pub(crate) const CALLER_LIMIT: i16 = 1;
+pub(crate) const AUTH: i16 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Leaderboard {
@@ -71,19 +71,19 @@ impl Leaderboard {
         self == Self::Taggers
     }
 
-    fn ranking_sql(self, windowed: bool) -> String {
+    fn ranking_sql(self, windowed: bool, until: &str) -> String {
         match self {
             Self::Taggers => format!(
                 "{}
                  SELECT author, COUNT(*) FROM ends
                  WHERE state = 'active' AND ($3::text IS NULL OR tag_type = $3)
                  GROUP BY author",
-                tag_ends_sql("e.author IS NOT NULL AND e.author <> 0", "$1")
+                tag_ends_sql("e.author IS NOT NULL AND e.author <> 0", "$1", until)
             ),
             Self::Requesters if windowed => format!(
                 "SELECT m.discord_id, SUM(c.requests)::bigint FROM api_caller_hour c
                  JOIN members m ON m.id = c.member_id
-                 WHERE c.hour >= $1 AND c.key_kind IN ({PERSONAL_KEY}, {DEVELOPER_KEY})
+                 WHERE c.hour >= $1 AND c.hour < {until} AND c.key_kind IN ({PERSONAL_KEY}, {DEVELOPER_KEY})
                    AND c.cause NOT IN ({CALLER_LIMIT}, {AUTH})
                  GROUP BY m.discord_id"
             ),
@@ -94,22 +94,27 @@ impl Leaderboard {
                    AND $1::timestamptz IS NOT NULL"
                     .into()
             }
-            Self::Voters => "SELECT voter_id, COUNT(DISTINCT review_id) FROM review_vote
-                 WHERE disposition <> 'voided' AND cast_at >= $1
+            Self::Voters => format!(
+                "SELECT voter_id, COUNT(DISTINCT review_id) FROM review_vote
+                 WHERE disposition <> 'voided' AND cast_at >= $1 AND cast_at < {until}
                  GROUP BY voter_id"
-                .into(),
+            ),
             Self::CorrectVotes => "SELECT discord_id, accurate_verdicts FROM members
                  WHERE accurate_verdicts > 0 AND $1::timestamptz IS NOT NULL"
                 .into(),
-            Self::AcceptedReviews => "SELECT submitter_id, COUNT(*) FROM review
+            Self::AcceptedReviews => format!(
+                "SELECT submitter_id, COUNT(*) FROM review
                  WHERE status = 'accepted' AND COALESCE(resolved_at, created_at) >= $1
+                   AND COALESCE(resolved_at, created_at) < {until}
                  GROUP BY submitter_id"
-                .into(),
-            Self::StaffResolutions => "SELECT resolved_by, COUNT(*) FROM review
+            ),
+            Self::StaffResolutions => format!(
+                "SELECT resolved_by, COUNT(*) FROM review
                  WHERE staff_resolved AND resolved_by IS NOT NULL
                    AND status IN ('accepted', 'rejected') AND resolved_at >= $1
+                   AND resolved_at < {until}
                  GROUP BY resolved_by"
-                .into(),
+            ),
         }
     }
 }
@@ -142,13 +147,29 @@ impl<'a> LeaderboardRepository<'a> {
              SELECT r.discord_id, r.total, c.username
              FROM ranked r LEFT JOIN discord_username_cache c USING (discord_id)
              ORDER BY r.total DESC",
-            board.ranking_sql(since.is_some())
+            board.ranking_sql(since.is_some(), UNBOUNDED)
         );
         let query = sqlx::query_as(&sql)
             .bind(since.unwrap_or(DateTime::UNIX_EPOCH))
             .bind(limit);
         let query = if board.supports_tag_filter() {
             query.bind(tag_type)
+        } else {
+            query
+        };
+        query.fetch_all(self.pool).await
+    }
+
+    pub async fn ranking(
+        &self,
+        board: Leaderboard,
+        since: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+        let sql = format!("{} ORDER BY 2 DESC", board.ranking_sql(true, "$2"));
+        let query = sqlx::query_as(&sql).bind(since).bind(until);
+        let query = if board.supports_tag_filter() {
+            query.bind(None::<&str>)
         } else {
             query
         };
