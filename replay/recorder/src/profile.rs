@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-pub const MIN_NETWORK_LEVEL: f64 = 25.0;
+pub const MIN_NETWORK_LEVEL: f64 = 21.0;
 
 const LEVEL_EXP_OFFSET: f64 = 30625.0;
 const LEVEL_EXP_SCALE: f64 = 50.0;
@@ -74,15 +74,15 @@ mod tests {
 
     use super::*;
 
-    const EXP_FOR_LEVEL_25: f64 = 930_000.0;
+    const EXP_FOR_LEVEL_21: f64 = 675_000.0;
 
     #[test]
-    fn accounts_below_network_level_25_may_not_record() {
+    fn accounts_below_network_level_21_may_not_record() {
         let at = |experience: f64| Profile::from_player(&json!({ "networkExp": experience }));
         assert_eq!(at(0.0).network_level, 1.0);
         assert!(!at(0.0).may_record());
-        assert!(!at(EXP_FOR_LEVEL_25 - 1.0).may_record());
-        assert!(at(EXP_FOR_LEVEL_25).may_record());
+        assert!(!at(EXP_FOR_LEVEL_21 - 1.0).may_record());
+        assert!(at(EXP_FOR_LEVEL_21).may_record());
         assert!(!Profile::from_player(&json!({})).may_record());
     }
 
