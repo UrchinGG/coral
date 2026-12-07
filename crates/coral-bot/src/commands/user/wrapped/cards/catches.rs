@@ -1,5 +1,7 @@
-use image::RgbaImage;
-use render::canvas::{Align, NamedColor, RoundedRect, Text};
+use std::collections::HashMap;
+
+use image::{DynamicImage, RgbaImage};
+use render::canvas::{Align, Canvas, NamedColor, RoundedRect, Text};
 
 use crate::commands::stats::bedwars::cards::prestiges::render_prestige;
 
@@ -8,19 +10,39 @@ use super::{CONTENT_WIDTH, MARGIN, Motion, face, frame, line, number, tag_color,
 
 const CATCH_ROW: i32 = 62;
 const VIEWED_ROW: i32 = 46;
-const VIEWED_ROWS: usize = 3;
+pub(super) const VIEWED_ROWS: usize = 3;
 
-pub fn render(s: &WrappedStats, m: Motion) -> RgbaImage {
+pub fn static_frame(s: &WrappedStats) -> RgbaImage {
     let mut canvas = frame(Slide::Catches, "Catches", &s.name);
-    let total = s.catches.len() + s.most_viewed.len().min(VIEWED_ROWS);
     let mut y = 132;
-    let mut shown = 0;
     if !s.catches.is_empty() {
         canvas = canvas.draw(
             MARGIN,
             y,
             &Text::new(line("Top catches", NamedColor::Gray)).scale(1.5),
         );
+        y += 34 + s.catches.len() as i32 * CATCH_ROW + 14;
+    }
+    if !s.most_viewed.is_empty() {
+        canvas = canvas.draw(
+            MARGIN,
+            y,
+            &Text::new(line("Most checked tags", NamedColor::Gray)).scale(1.5),
+        );
+    }
+    canvas.build()
+}
+
+pub fn render(
+    mut canvas: Canvas,
+    s: &WrappedStats,
+    faces: &HashMap<String, DynamicImage>,
+    m: Motion,
+) -> RgbaImage {
+    let total = s.catches.len() + s.most_viewed.len().min(VIEWED_ROWS);
+    let mut y = 132;
+    let mut shown = 0;
+    if !s.catches.is_empty() {
         y += 34;
         for catch in &s.catches {
             if m.shown(shown, total) {
@@ -37,7 +59,7 @@ pub fn render(s: &WrappedStats, m: Motion) -> RgbaImage {
                         y + 15,
                         &Text::new(line(format!("{}.", shown + 1), NamedColor::Gold)).scale(1.5),
                     );
-                canvas = face(canvas, MARGIN + 44, y + 9, 36, s.faces.get(&catch.uuid));
+                canvas = face(canvas, MARGIN + 44, y + 9, 36, faces.get(&catch.uuid));
                 canvas = canvas
                     .draw(
                         MARGIN + 92,
@@ -72,11 +94,6 @@ pub fn render(s: &WrappedStats, m: Motion) -> RgbaImage {
     }
     if !s.most_viewed.is_empty() {
         let unit = if s.views_exact { "lookups" } else { "checks" };
-        canvas = canvas.draw(
-            MARGIN,
-            y,
-            &Text::new(line("Most checked tags", NamedColor::Gray)).scale(1.5),
-        );
         y += 34;
         for viewed in s.most_viewed.iter().take(VIEWED_ROWS) {
             if m.shown(shown, total) {
@@ -87,7 +104,7 @@ pub fn render(s: &WrappedStats, m: Motion) -> RgbaImage {
                         .corner_radius(12)
                         .background(tile_color()),
                 );
-                canvas = face(canvas, MARGIN + 12, y + 5, 28, s.faces.get(&viewed.uuid));
+                canvas = face(canvas, MARGIN + 12, y + 5, 28, faces.get(&viewed.uuid));
                 canvas = canvas
                     .draw(
                         MARGIN + 52,

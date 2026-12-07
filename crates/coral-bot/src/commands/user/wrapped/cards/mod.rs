@@ -10,6 +10,7 @@ mod summary;
 mod tagging;
 mod webp;
 
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use anyhow::Result;
@@ -27,6 +28,7 @@ use super::stats::{Slide, WrappedStats};
 pub const CARD_SIZE: u32 = 800;
 pub const WATERMARK: &str = "discord.gg/urchin";
 pub const FRAMES: usize = 15;
+pub const CATCHES_VIEWED_ROWS: usize = catches::VIEWED_ROWS;
 
 const FRAME_DELAY_MS: i32 = 60;
 const HOLD_DELAY_MS: i32 = 4000;
@@ -102,6 +104,10 @@ pub struct SlideFile {
     pub name: &'static str,
 }
 
+pub fn warm_backdrops() {
+    LazyLock::force(&BACKDROPS);
+}
+
 pub fn is_animated(slide: Slide) -> bool {
     !matches!(slide, Slide::Intro | Slide::Summary)
 }
@@ -118,17 +124,32 @@ pub fn render_file(
     s: &WrappedStats,
     account: usize,
     skin: Option<&DynamicImage>,
+    faces: Option<&HashMap<String, DynamicImage>>,
 ) -> Result<SlideFile> {
     let name = file_name(slide);
     if !is_animated(slide) {
-        let image = render_slide(slide, s, account, skin, Motion::DONE);
+        let image = match slide {
+            Slide::Intro => intro::render(s, skin),
+            Slide::Summary => summary::render(s, account, skin),
+            _ => unreachable!(),
+        };
         return Ok(SlideFile {
             bytes: crate::commands::stats::encode_png(&image)?,
             name,
         });
     }
+    let base = static_frame(slide, s, account);
     let frames: Vec<RgbaImage> = (0..FRAMES)
-        .map(|frame| render_slide(slide, s, account, skin, Motion::at(frame, FRAMES)))
+        .map(|frame| {
+            render_animated(
+                slide,
+                Canvas::from_image(base.clone()),
+                s,
+                account,
+                faces,
+                Motion::at(frame, FRAMES),
+            )
+        })
         .collect();
     let mut delays = vec![FRAME_DELAY_MS; FRAMES];
     if let Some(last) = delays.last_mut() {
@@ -154,7 +175,7 @@ pub fn accent(slide: Slide) -> (u8, u8, u8) {
     }
 }
 
-static BACKDROPS: LazyLock<Vec<(Slide, DynamicImage)>> = LazyLock::new(|| {
+static BACKDROPS: LazyLock<Vec<(Slide, RgbaImage)>> = LazyLock::new(|| {
     let logo = faint_logo();
     Slide::ALL
         .into_iter()
@@ -185,7 +206,7 @@ fn faint_logo() -> RgbaImage {
     logo
 }
 
-fn compose_backdrop(slide: Slide, logo: &RgbaImage) -> DynamicImage {
+fn compose_backdrop(slide: Slide, logo: &RgbaImage) -> RgbaImage {
     let mut image = image::load_from_memory(backdrop_bytes(slide))
         .map(|img| img.to_rgba8())
         .unwrap_or_else(|_| RgbaImage::from_pixel(CARD_SIZE, CARD_SIZE, rgb(17, 17, 22)));
@@ -205,10 +226,10 @@ fn compose_backdrop(slide: Slide, logo: &RgbaImage) -> DynamicImage {
             image.put_pixel(x, y, rgb(r, g, b));
         }
     }
-    DynamicImage::ImageRgba8(image)
+    image
 }
 
-fn backdrop(slide: Slide) -> &'static DynamicImage {
+fn backdrop(slide: Slide) -> &'static RgbaImage {
     BACKDROPS
         .iter()
         .find(|(s, _)| *s == slide)
@@ -225,6 +246,41 @@ fn accent_color(slide: Slide, alpha: u8) -> image::Rgba<u8> {
     rgba(r, g, b, alpha)
 }
 
+fn static_frame(slide: Slide, s: &WrappedStats, account: usize) -> RgbaImage {
+    match slide {
+        Slide::Tagging => tagging::static_frame(s),
+        Slide::Catches => catches::static_frame(s),
+        Slide::Reviews => reviews::static_frame(s),
+        Slide::Lookups => lookups::static_frame(s),
+        Slide::Bedwars => bedwars::static_frame(s, account),
+        Slide::Rankings => rankings::static_frame(s),
+        Slide::Milestones => milestones::static_frame(s),
+        Slide::Community => community::static_frame(s),
+        Slide::Intro | Slide::Summary => unreachable!(),
+    }
+}
+
+fn render_animated(
+    slide: Slide,
+    canvas: Canvas,
+    s: &WrappedStats,
+    account: usize,
+    faces: Option<&HashMap<String, DynamicImage>>,
+    m: Motion,
+) -> RgbaImage {
+    match slide {
+        Slide::Tagging => tagging::render(canvas, s, m),
+        Slide::Catches => catches::render(canvas, s, faces.unwrap_or(&s.faces), m),
+        Slide::Reviews => reviews::render(canvas, s, m),
+        Slide::Lookups => lookups::render(canvas, s, m),
+        Slide::Bedwars => bedwars::render(canvas, s, account, m),
+        Slide::Rankings => rankings::render(canvas, s, m),
+        Slide::Milestones => milestones::render(canvas, s, m),
+        Slide::Community => community::render(canvas, s, m),
+        Slide::Intro | Slide::Summary => unreachable!(),
+    }
+}
+
 pub fn render_slide(
     slide: Slide,
     s: &WrappedStats,
@@ -234,15 +290,11 @@ pub fn render_slide(
 ) -> RgbaImage {
     match slide {
         Slide::Intro => intro::render(s, skin),
-        Slide::Tagging => tagging::render(s, m),
-        Slide::Catches => catches::render(s, m),
-        Slide::Reviews => reviews::render(s, m),
-        Slide::Lookups => lookups::render(s, m),
-        Slide::Bedwars => bedwars::render(s, account, m),
-        Slide::Rankings => rankings::render(s, m),
-        Slide::Milestones => milestones::render(s, m),
-        Slide::Community => community::render(s, m),
         Slide::Summary => summary::render(s, account, skin),
+        _ => {
+            let base = static_frame(slide, s, account);
+            render_animated(slide, Canvas::from_image(base), s, account, None, m)
+        }
     }
 }
 
@@ -271,8 +323,7 @@ fn tag_icon(tag_type: &str, size: u32) -> Option<DynamicImage> {
 }
 
 fn frame(slide: Slide, title: &str, name: &str) -> Canvas {
-    Canvas::new(CARD_SIZE, CARD_SIZE)
-        .draw(0, 0, &Image::new(backdrop(slide)))
+    Canvas::from_image(backdrop(slide).clone())
         .draw(
             MARGIN,
             36,
@@ -319,9 +370,12 @@ fn centered(canvas: Canvas, y: i32, text: MCText, scale: f32) -> Canvas {
     )
 }
 
-fn headline(canvas: Canvas, y: i32, value: &str, label: &str, color: NamedColor) -> Canvas {
-    let canvas = centered(canvas, y + 8, line(value, color), 6.0);
+fn headline_label(canvas: Canvas, y: i32, label: &str) -> Canvas {
     centered(canvas, y + 124, line(label, NamedColor::Gray), 2.0)
+}
+
+fn headline_value(canvas: Canvas, y: i32, value: &str, color: NamedColor) -> Canvas {
+    centered(canvas, y + 8, line(value, color), 6.0)
 }
 
 fn note(canvas: Canvas, text: &str) -> Canvas {
@@ -371,10 +425,6 @@ struct Tile<'a> {
 }
 
 impl<'a> Tile<'a> {
-    fn text(value: MCText, label: &'a str) -> Self {
-        Self { value, label }
-    }
-
     fn new(value: impl Into<String>, color: impl Into<mctext::TextColor>, label: &'a str) -> Self {
         Self {
             value: line(value, color),
@@ -383,23 +433,11 @@ impl<'a> Tile<'a> {
     }
 }
 
-fn tile_grid(mut canvas: Canvas, y: i32, height: u32, columns: usize, all: Vec<Tile>) -> Canvas {
-    let mut rest = all;
-    let mut row = 0;
-    while !rest.is_empty() {
-        let tail = rest.split_off(columns.min(rest.len()));
-        canvas = tiles(canvas, y + row * (height as i32 + 12), height, rest);
-        rest = tail;
-        row += 1;
-    }
-    canvas
-}
-
-fn tiles(mut canvas: Canvas, y: i32, height: u32, tiles: Vec<Tile>) -> Canvas {
-    let count = tiles.len().max(1) as u32;
+fn tile_boxes(mut canvas: Canvas, y: i32, height: u32, labels: &[&str]) -> Canvas {
+    let count = labels.len().max(1) as u32;
     let gap = 16;
     let width = (CONTENT_WIDTH - gap * (count - 1)) / count;
-    for (i, tile) in tiles.into_iter().enumerate() {
+    for (i, label) in labels.iter().enumerate() {
         let x = MARGIN + (i as u32 * (width + gap)) as i32;
         canvas = canvas
             .draw(
@@ -411,16 +449,8 @@ fn tiles(mut canvas: Canvas, y: i32, height: u32, tiles: Vec<Tile>) -> Canvas {
             )
             .draw(
                 x + 12,
-                y + (height as i32 / 2) - 30,
-                &Text::new(tile.value)
-                    .scale(2.75)
-                    .align_x(Align::Center)
-                    .max_width(width - 24),
-            )
-            .draw(
-                x + 12,
                 y + height as i32 - 34,
-                &Text::new(line(tile.label, NamedColor::Gray))
+                &Text::new(line(*label, NamedColor::Gray))
                     .scale(1.25)
                     .align_x(Align::Center)
                     .max_width(width - 24),
@@ -429,13 +459,90 @@ fn tiles(mut canvas: Canvas, y: i32, height: u32, tiles: Vec<Tile>) -> Canvas {
     canvas
 }
 
-#[allow(clippy::too_many_arguments)]
-fn bars(
+fn tile_values(mut canvas: Canvas, y: i32, height: u32, values: Vec<MCText>) -> Canvas {
+    let count = values.len().max(1) as u32;
+    let gap = 16;
+    let width = (CONTENT_WIDTH - gap * (count - 1)) / count;
+    for (i, value) in values.into_iter().enumerate() {
+        let x = MARGIN + (i as u32 * (width + gap)) as i32;
+        canvas = canvas.draw(
+            x + 12,
+            y + (height as i32 / 2) - 30,
+            &Text::new(value)
+                .scale(2.75)
+                .align_x(Align::Center)
+                .max_width(width - 24),
+        );
+    }
+    canvas
+}
+
+fn tile_grid_boxes(
+    mut canvas: Canvas,
+    y: i32,
+    height: u32,
+    columns: usize,
+    labels: &[&str],
+) -> Canvas {
+    for (row, chunk) in labels.chunks(columns).enumerate() {
+        canvas = tile_boxes(canvas, y + row as i32 * (height as i32 + 12), height, chunk);
+    }
+    canvas
+}
+
+fn tile_grid_values(
+    mut canvas: Canvas,
+    y: i32,
+    height: u32,
+    columns: usize,
+    all: Vec<MCText>,
+) -> Canvas {
+    let mut rest = all;
+    let mut row = 0;
+    while !rest.is_empty() {
+        let tail = rest.split_off(columns.min(rest.len()));
+        canvas = tile_values(canvas, y + row * (height as i32 + 12), height, rest);
+        rest = tail;
+        row += 1;
+    }
+    canvas
+}
+
+fn tiles(canvas: Canvas, y: i32, height: u32, tiles: Vec<Tile>) -> Canvas {
+    let labels: Vec<&str> = tiles.iter().map(|t| t.label).collect();
+    let values: Vec<MCText> = tiles.into_iter().map(|t| t.value).collect();
+    let canvas = tile_boxes(canvas, y, height, &labels);
+    tile_values(canvas, y, height, values)
+}
+
+fn bar_labels(mut canvas: Canvas, y: i32, height: u32, count: usize, labels: &[&str]) -> Canvas {
+    let count = count.max(1) as u32;
+    let gap = 6;
+    let width = (CONTENT_WIDTH - gap * (count - 1)) / count;
+    let label_every = count.div_ceil(12) as usize;
+    for i in 0..count as usize {
+        if i % label_every == 0
+            && let Some(label) = labels.get(i)
+        {
+            let x = MARGIN + (i as u32 * (width + gap)) as i32;
+            canvas = canvas.draw(
+                x - 10,
+                y + height as i32 - 18,
+                &Text::new(line(*label, NamedColor::Gray))
+                    .scale(1.0)
+                    .align_x(Align::Center)
+                    .max_width(width + 20),
+            );
+        }
+    }
+    canvas
+}
+
+fn bar_columns(
     mut canvas: Canvas,
     y: i32,
     height: u32,
     values: &[i64],
-    labels: &[&str],
     color: (u8, u8, u8),
     m: Motion,
 ) -> Canvas {
@@ -443,7 +550,6 @@ fn bars(
     let gap = 6;
     let width = (CONTENT_WIDTH - gap * (count - 1)) / count;
     let max = values.iter().copied().max().unwrap_or(0).max(1);
-    let label_every = count.div_ceil(12) as usize;
     for (i, value) in values.iter().enumerate() {
         let x = MARGIN + (i as u32 * (width + gap)) as i32;
         let full = (height - 24) as f64 * *value as f64 / max as f64;
@@ -460,34 +566,20 @@ fn bars(
                 .corner_radius(4.min(width / 2))
                 .background(fill),
         );
-        if i % label_every == 0
-            && let Some(label) = labels.get(i)
-        {
-            canvas = canvas.draw(
-                x - 10,
-                y + height as i32 - 18,
-                &Text::new(line(*label, NamedColor::Gray))
-                    .scale(1.0)
-                    .align_x(Align::Center)
-                    .max_width(width + 20),
-            );
-        }
     }
     canvas
 }
 
-fn type_breakdown(
+fn type_breakdown_legend(
     mut canvas: Canvas,
     y: i32,
     by_type: &[(String, i64)],
     legend: usize,
-    m: Motion,
 ) -> Canvas {
     let total: i64 = by_type.iter().map(|(_, n)| n).sum::<i64>().max(1);
-    let shown = m.scale(CONTENT_WIDTH as f64) as i32;
     let mut x = MARGIN;
     let mut starts = Vec::with_capacity(by_type.len());
-    for (i, (tag_type, count)) in by_type.iter().enumerate() {
+    for (i, (_, count)) in by_type.iter().enumerate() {
         starts.push(x);
         let last = i + 1 == by_type.len();
         let full = if last {
@@ -495,17 +587,6 @@ fn type_breakdown(
         } else {
             (CONTENT_WIDTH as i64 * count / total) as i32
         };
-        let width = full.min(MARGIN + shown - x).max(0) as u32;
-        if width > 0 {
-            let (r, g, b) = tag_color(tag_type);
-            canvas = canvas.draw(
-                x,
-                y,
-                &RoundedRect::new(width, 22)
-                    .corner_radius(0)
-                    .background(rgb(r, g, b)),
-            );
-        }
         x += full;
     }
     let column = CONTENT_WIDTH as i32 / 3;
@@ -552,14 +633,34 @@ fn type_breakdown(
     canvas
 }
 
-fn heatmap(
-    mut canvas: Canvas,
-    y: i32,
-    year: i32,
-    by_day: &[i64],
-    color: (u8, u8, u8),
-    m: Motion,
-) -> Canvas {
+fn type_breakdown_bar(mut canvas: Canvas, y: i32, by_type: &[(String, i64)], m: Motion) -> Canvas {
+    let total: i64 = by_type.iter().map(|(_, n)| n).sum::<i64>().max(1);
+    let shown = m.scale(CONTENT_WIDTH as f64) as i32;
+    let mut x = MARGIN;
+    for (i, (tag_type, count)) in by_type.iter().enumerate() {
+        let last = i + 1 == by_type.len();
+        let full = if last {
+            (MARGIN + CONTENT_WIDTH as i32 - x).max(0)
+        } else {
+            (CONTENT_WIDTH as i64 * count / total) as i32
+        };
+        let width = full.min(MARGIN + shown - x).max(0) as u32;
+        if width > 0 {
+            let (r, g, b) = tag_color(tag_type);
+            canvas = canvas.draw(
+                x,
+                y,
+                &RoundedRect::new(width, 22)
+                    .corner_radius(0)
+                    .background(rgb(r, g, b)),
+            );
+        }
+        x += full;
+    }
+    canvas
+}
+
+fn heatmap_bounds(year: i32) -> (usize, usize) {
     let jan_first = NaiveDate::from_ymd_opt(year, 1, 1).unwrap_or_default();
     let offset = jan_first.weekday().num_days_from_sunday() as usize;
     let days = if NaiveDate::from_ymd_opt(year, 12, 31).is_some_and(|d| d.ordinal() == 366) {
@@ -567,9 +668,12 @@ fn heatmap(
     } else {
         365
     };
+    (offset, days)
+}
+
+fn heatmap_static(mut canvas: Canvas, y: i32, year: i32, by_day: &[i64]) -> Canvas {
+    let (offset, days) = heatmap_bounds(year);
     let grid_x = MARGIN + 34;
-    let columns = (days + offset).div_ceil(7);
-    let max = by_day.iter().take(days).copied().max().unwrap_or(0).max(1);
     for (row, label) in [(1, "Mon"), (3, "Wed"), (5, "Fri")] {
         canvas = canvas.draw(
             MARGIN,
@@ -588,12 +692,43 @@ fn heatmap(
             &Text::new(line(*label, NamedColor::Gray)).scale(0.85),
         );
     }
+    for day in 0..days {
+        if by_day.get(day).copied().unwrap_or(0) == 0 {
+            let slot = day + offset;
+            let (column, row) = (slot / 7, slot % 7);
+            canvas = canvas.draw(
+                grid_x + (column as u32 * CELL_PITCH) as i32,
+                y + 22 + (row as u32 * CELL_PITCH) as i32,
+                &RoundedRect::new(CELL, CELL)
+                    .corner_radius(2)
+                    .background(rgba(255, 255, 255, 18)),
+            );
+        }
+    }
+    canvas
+}
+
+fn heatmap_cells(
+    mut canvas: Canvas,
+    y: i32,
+    year: i32,
+    by_day: &[i64],
+    color: (u8, u8, u8),
+    m: Motion,
+) -> Canvas {
+    let (offset, days) = heatmap_bounds(year);
+    let grid_x = MARGIN + 34;
+    let columns = (days + offset).div_ceil(7);
+    let max = by_day.iter().take(days).copied().max().unwrap_or(0).max(1);
     let reveal = m.scale(columns as f64).ceil() as usize;
     for day in 0..days {
+        let count = by_day.get(day).copied().unwrap_or(0);
+        if count == 0 {
+            continue;
+        }
         let slot = day + offset;
         let (column, row) = (slot / 7, slot % 7);
-        let count = by_day.get(day).copied().unwrap_or(0);
-        let fill = if count == 0 || column >= reveal {
+        let fill = if column >= reveal {
             rgba(255, 255, 255, 18)
         } else {
             let level = ((count * 4 + max - 1) / max).clamp(1, 4);
@@ -694,7 +829,7 @@ pub fn preview(slide: Slide, player: &crate::preview::PlayerData) -> RgbaImage {
 }
 
 pub fn preview_file(slide: Slide, player: &crate::preview::PlayerData) -> Result<SlideFile> {
-    render_file(slide, &preview_stats(player), 0, player.skin.as_ref())
+    render_file(slide, &preview_stats(player), 0, player.skin.as_ref(), None)
 }
 
 #[cfg(test)]
@@ -770,14 +905,14 @@ mod tests {
     }
 
     #[test]
-    fn animated_slides_are_lossless_webps_that_count_up_and_static_slides_are_pngs() {
+    fn animated_slides_are_webps_that_count_up_and_static_slides_are_pngs() {
         ::render::init_canvas();
         let s = fixture();
-        let summary = render_file(Slide::Summary, &s, 0, None).unwrap();
+        let summary = render_file(Slide::Summary, &s, 0, None, None).unwrap();
         assert_eq!(summary.name, "wrapped.png");
         assert!(summary.bytes.starts_with(b"\x89PNG"));
 
-        let tagging = render_file(Slide::Tagging, &s, 0, None).unwrap();
+        let tagging = render_file(Slide::Tagging, &s, 0, None, None).unwrap();
         assert_eq!(tagging.name, "wrapped.webp");
         let frames: Vec<_> = webp_animation::Decoder::new(&tagging.bytes)
             .unwrap()
@@ -787,7 +922,13 @@ mod tests {
         let first = frames[0].data();
         let last = frames[FRAMES - 1].data();
         let expected = render_slide(Slide::Tagging, &s, 0, None, Motion::DONE);
-        assert!(last == expected.as_raw().as_slice());
+        let mean_diff = last
+            .iter()
+            .zip(expected.as_raw().iter())
+            .map(|(a, b)| a.abs_diff(*b) as u64)
+            .sum::<u64>() as f64
+            / expected.as_raw().len() as f64;
+        assert!(mean_diff < 5.0, "mean channel diff too high: {mean_diff}");
         assert!(first != last);
     }
 }

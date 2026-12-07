@@ -148,40 +148,49 @@ impl<'a> WrappedRepository<'a> {
     }
 
     pub async fn tags(&self, author: i64, w: YearWindow) -> Result<TagYear, sqlx::Error> {
-        let rows: Vec<(Option<String>, i32, i32, DateTime<Utc>)> = sqlx::query_as(&format!(
-            "SELECT e.tag_type, {}, {}, e.ts FROM player_events e
-             WHERE {} AND e.ts >= $2 AND e.ts < $3
-             ORDER BY e.ts",
-            utc_part("MONTH", "e.ts"),
-            utc_part("DOW", "e.ts"),
-            placed_filter("e.author = $1"),
-        ))
-        .bind(author)
-        .bind(w.start)
-        .bind(w.end)
-        .fetch_all(self.pool)
-        .await?;
+        let rows_fut = async {
+            sqlx::query_as::<_, (Option<String>, i32, i32, DateTime<Utc>)>(&format!(
+                "SELECT e.tag_type, {}, {}, e.ts FROM player_events e
+                 WHERE {} AND e.ts >= $2 AND e.ts < $3
+                 ORDER BY e.ts",
+                utc_part("MONTH", "e.ts"),
+                utc_part("DOW", "e.ts"),
+                placed_filter("e.author = $1"),
+            ))
+            .bind(author)
+            .bind(w.start)
+            .bind(w.end)
+            .fetch_all(self.pool)
+            .await
+        };
 
-        let (active,): (i64,) = sqlx::query_as(&format!(
-            "{} SELECT COUNT(*) FILTER (WHERE state = 'active') FROM ends",
-            tag_ends_sql("e.author = $1", "$2", "$3"),
-        ))
-        .bind(author)
-        .bind(w.start)
-        .bind(w.end)
-        .fetch_one(self.pool)
-        .await?;
+        let active_fut = async {
+            sqlx::query_as::<_, (i64,)>(&format!(
+                "{} SELECT COUNT(*) FILTER (WHERE state = 'active') FROM ends",
+                tag_ends_sql("e.author = $1", "$2", "$3"),
+            ))
+            .bind(author)
+            .bind(w.start)
+            .bind(w.end)
+            .fetch_one(self.pool)
+            .await
+        };
 
-        let (lifetime_before, lifetime_after): (i64, i64) = sqlx::query_as(&format!(
-            "SELECT COUNT(*) FILTER (WHERE e.ts < $2), COUNT(*) FILTER (WHERE e.ts < $3)
-             FROM player_events e WHERE {}",
-            placed_filter("e.author = $1"),
-        ))
-        .bind(author)
-        .bind(w.start)
-        .bind(w.end)
-        .fetch_one(self.pool)
-        .await?;
+        let lifetime_fut = async {
+            sqlx::query_as::<_, (i64, i64)>(&format!(
+                "SELECT COUNT(*) FILTER (WHERE e.ts < $2), COUNT(*) FILTER (WHERE e.ts < $3)
+                 FROM player_events e WHERE {}",
+                placed_filter("e.author = $1"),
+            ))
+            .bind(author)
+            .bind(w.start)
+            .bind(w.end)
+            .fetch_one(self.pool)
+            .await
+        };
+
+        let (rows, (active,), (lifetime_before, lifetime_after)) =
+            tokio::try_join!(rows_fut, active_fut, lifetime_fut)?;
 
         let jan_first = NaiveDate::from_ymd_opt(w.start.year(), 1, 1).unwrap_or_default();
         let mut year = TagYear {
@@ -332,12 +341,7 @@ impl<'a> WrappedRepository<'a> {
         w: YearWindow,
         rules: &ReviewRules,
     ) -> Result<ReviewYear, sqlx::Error> {
-        let (submitted, accepted, rejected, first_review_at): (
-            i64,
-            i64,
-            i64,
-            Option<DateTime<Utc>>,
-        ) = sqlx::query_as(
+        let submitted_fut = sqlx::query_as::<_, (i64, i64, i64, Option<DateTime<Utc>>)>(
             "SELECT
                  COUNT(*) FILTER (WHERE status <> 'draft' AND created_at >= $2 AND created_at < $3),
                  COUNT(*) FILTER (WHERE status = 'accepted' AND resolved_at >= $2 AND resolved_at < $3),
@@ -348,55 +352,71 @@ impl<'a> WrappedRepository<'a> {
         .bind(discord_id)
         .bind(w.start)
         .bind(w.end)
-        .fetch_one(self.pool)
-        .await?;
+        .fetch_one(self.pool);
 
-        let (votes_cast, first_vote_at): (i64, Option<DateTime<Utc>>) = sqlx::query_as(
+        let votes_fut = sqlx::query_as::<_, (i64, Option<DateTime<Utc>>)>(
             "SELECT COUNT(DISTINCT review_id), MIN(cast_at) FROM review_vote
              WHERE voter_id = $1 AND disposition <> 'voided' AND cast_at >= $2 AND cast_at < $3",
         )
         .bind(discord_id)
         .bind(w.start)
         .bind(w.end)
-        .fetch_one(self.pool)
-        .await?;
+        .fetch_one(self.pool);
 
-        let (correct, incorrect): (i64, i64) = sqlx::query_as(&format!(
-            "{} SELECT COUNT(*) FILTER (WHERE correct), COUNT(*) FILTER (WHERE wrong)
-             FROM scored WHERE voter_id = $1 AND resolved_at >= $2 AND resolved_at < $3",
-            scored_votes_sql(rules.bonus_weight),
-        ))
-        .bind(discord_id)
-        .bind(w.start)
-        .bind(w.end)
-        .fetch_one(self.pool)
-        .await?;
+        let scored_fut = async {
+            sqlx::query_as::<_, (i64, i64)>(&format!(
+                "{} SELECT COUNT(*) FILTER (WHERE correct), COUNT(*) FILTER (WHERE wrong)
+                 FROM scored WHERE voter_id = $1 AND resolved_at >= $2 AND resolved_at < $3",
+                scored_votes_sql(rules.bonus_weight),
+            ))
+            .bind(discord_id)
+            .bind(w.start)
+            .bind(w.end)
+            .fetch_one(self.pool)
+            .await
+        };
 
-        let monthly: Vec<(i32, i64)> = sqlx::query_as(&format!(
-            "SELECT {}, COUNT(DISTINCT review_id) FROM review_vote
-             WHERE voter_id = $1 AND disposition <> 'voided' AND cast_at >= $2 AND cast_at < $3
-             GROUP BY 1",
-            utc_part("MONTH", "cast_at"),
-        ))
-        .bind(discord_id)
-        .bind(w.start)
-        .bind(w.end)
-        .fetch_all(self.pool)
-        .await?;
-        let mut votes_by_month = [0; 12];
-        for (month, votes) in monthly {
-            votes_by_month[(month - 1) as usize] += votes;
-        }
+        let monthly_fut = async {
+            sqlx::query_as::<_, (i32, i64)>(&format!(
+                "SELECT {}, COUNT(DISTINCT review_id) FROM review_vote
+                 WHERE voter_id = $1 AND disposition <> 'voided' AND cast_at >= $2 AND cast_at < $3
+                 GROUP BY 1",
+                utc_part("MONTH", "cast_at"),
+            ))
+            .bind(discord_id)
+            .bind(w.start)
+            .bind(w.end)
+            .fetch_all(self.pool)
+            .await
+        };
 
-        let (evidence_added,): (i64,) = sqlx::query_as(
+        let evidence_fut = sqlx::query_as::<_, (i64,)>(
             "SELECT COUNT(*) FROM review_evidence
              WHERE added_by = $1 AND added_at >= $2 AND added_at < $3",
         )
         .bind(discord_id)
         .bind(w.start)
         .bind(w.end)
-        .fetch_one(self.pool)
-        .await?;
+        .fetch_one(self.pool);
+
+        let (
+            (submitted, accepted, rejected, first_review_at),
+            (votes_cast, first_vote_at),
+            (correct, incorrect),
+            monthly,
+            (evidence_added,),
+        ) = tokio::try_join!(
+            submitted_fut,
+            votes_fut,
+            scored_fut,
+            monthly_fut,
+            evidence_fut
+        )?;
+
+        let mut votes_by_month = [0; 12];
+        for (month, votes) in monthly {
+            votes_by_month[(month - 1) as usize] += votes;
+        }
 
         Ok(ReviewYear {
             submitted,
@@ -467,30 +487,33 @@ impl<'a> WrappedRepository<'a> {
         w: YearWindow,
         rules: &ReviewRules,
     ) -> Result<StandingReached, sqlx::Error> {
-        let reviewer_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+        let reviewer_fut = sqlx::query_scalar::<_, DateTime<Utc>>(
             "SELECT resolved_at FROM review
              WHERE submitter_id = $1 AND status = 'accepted' AND resolved_at IS NOT NULL
              ORDER BY resolved_at, id OFFSET $2 LIMIT 1",
         )
         .bind(discord_id)
         .bind(rules.vote_grant_approvals.max(1) - 1)
-        .fetch_optional(self.pool)
-        .await?;
+        .fetch_optional(self.pool);
 
-        let trusted_at: Option<DateTime<Utc>> = sqlx::query_scalar(&format!(
-            "{} , running AS (
-                 SELECT resolved_at,
-                        SUM(points) OVER (ORDER BY resolved_at, review_id) AS total
-                 FROM scored WHERE voter_id = $1
-             )
-             SELECT resolved_at FROM running WHERE total >= $2
-             ORDER BY resolved_at LIMIT 1",
-            scored_votes_sql(rules.bonus_weight),
-        ))
-        .bind(discord_id)
-        .bind(rules.tag_grant_correct)
-        .fetch_optional(self.pool)
-        .await?;
+        let trusted_fut = async {
+            sqlx::query_scalar::<_, DateTime<Utc>>(&format!(
+                "{} , running AS (
+                     SELECT resolved_at,
+                            SUM(points) OVER (ORDER BY resolved_at, review_id) AS total
+                     FROM scored WHERE voter_id = $1
+                 )
+                 SELECT resolved_at FROM running WHERE total >= $2
+                 ORDER BY resolved_at LIMIT 1",
+                scored_votes_sql(rules.bonus_weight),
+            ))
+            .bind(discord_id)
+            .bind(rules.tag_grant_correct)
+            .fetch_optional(self.pool)
+            .await
+        };
+
+        let (reviewer_at, trusted_at) = tokio::try_join!(reviewer_fut, trusted_fut)?;
 
         Ok(StandingReached {
             reviewer_at: reviewer_at.filter(|at| w.contains(*at)),
@@ -516,31 +539,38 @@ impl<'a> WrappedRepository<'a> {
     }
 
     pub async fn community(&self, w: YearWindow) -> Result<CommunityYear, sqlx::Error> {
-        let mut by_type: Vec<(String, i64)> = sqlx::query_as(&format!(
-            "SELECT COALESCE(e.tag_type, ''), COUNT(*) FROM player_events e
-             WHERE {} AND e.ts >= $1 AND e.ts < $2
-             GROUP BY 1 ORDER BY 2 DESC, 1",
-            placed_filter("TRUE"),
-        ))
-        .bind(w.start)
-        .bind(w.end)
-        .fetch_all(self.pool)
-        .await?;
-        by_type.retain(|(t, _)| !t.is_empty());
+        let by_type_fut = async {
+            sqlx::query_as::<_, (String, i64)>(&format!(
+                "SELECT COALESCE(e.tag_type, ''), COUNT(*) FROM player_events e
+                 WHERE {} AND e.ts >= $1 AND e.ts < $2
+                 GROUP BY 1 ORDER BY 2 DESC, 1",
+                placed_filter("TRUE"),
+            ))
+            .bind(w.start)
+            .bind(w.end)
+            .fetch_all(self.pool)
+            .await
+        };
 
-        let (reviews_resolved, votes_cast, requests): (i64, i64, i64) = sqlx::query_as(&format!(
-            "SELECT
-                 (SELECT COUNT(*) FROM review WHERE status IN ('accepted', 'rejected')
-                    AND resolved_at >= $1 AND resolved_at < $2),
-                 (SELECT COUNT(*) FROM (SELECT DISTINCT review_id, voter_id FROM review_vote
-                    WHERE disposition <> 'voided' AND cast_at >= $1 AND cast_at < $2) d),
-                 (SELECT COALESCE(SUM(requests), 0)::bigint FROM api_caller_hour
-                    WHERE hour >= $1 AND hour < $2 AND cause NOT IN ({CALLER_LIMIT}, {AUTH}))"
-        ))
-        .bind(w.start)
-        .bind(w.end)
-        .fetch_one(self.pool)
-        .await?;
+        let totals_fut = async {
+            sqlx::query_as::<_, (i64, i64, i64)>(&format!(
+                "SELECT
+                     (SELECT COUNT(*) FROM review WHERE status IN ('accepted', 'rejected')
+                        AND resolved_at >= $1 AND resolved_at < $2),
+                     (SELECT COUNT(*) FROM (SELECT DISTINCT review_id, voter_id FROM review_vote
+                        WHERE disposition <> 'voided' AND cast_at >= $1 AND cast_at < $2) d),
+                     (SELECT COALESCE(SUM(requests), 0)::bigint FROM api_caller_hour
+                        WHERE hour >= $1 AND hour < $2 AND cause NOT IN ({CALLER_LIMIT}, {AUTH}))"
+            ))
+            .bind(w.start)
+            .bind(w.end)
+            .fetch_one(self.pool)
+            .await
+        };
+
+        let (mut by_type, (reviews_resolved, votes_cast, requests)) =
+            tokio::try_join!(by_type_fut, totals_fut)?;
+        by_type.retain(|(t, _)| !t.is_empty());
 
         Ok(CommunityYear {
             tags_placed: by_type.iter().map(|(_, n)| n).sum(),

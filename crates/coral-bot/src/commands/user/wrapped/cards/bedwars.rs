@@ -1,32 +1,43 @@
 use image::RgbaImage;
-use render::canvas::NamedColor;
+use render::canvas::{Canvas, MCText, NamedColor};
 use render::cards::format_ratio;
 
 use super::super::bedwars::{BedwarsTotals, BedwarsYear};
-use super::super::stats::Slide;
-use super::super::stats::WrappedStats;
-use super::{Motion, Tile, centered, frame, join, line, note, number, tile_grid};
+use super::super::stats::{BedwarsAccount, Slide, WrappedStats};
+use super::{Motion, centered, frame, join, line, note, number, tile_grid_boxes, tile_grid_values};
+
+const LABELS: [&str; 9] = [
+    "games played",
+    "wins",
+    "final kills",
+    "beds broken",
+    "kills",
+    "WLR",
+    "FKDR",
+    "BBLR",
+    "KDR",
+];
+
+fn selected_account(s: &WrappedStats, account: usize) -> Option<&BedwarsAccount> {
+    s.bedwars
+        .get(account)
+        .filter(|a| a.year.is_some())
+        .or_else(|| s.bedwars.iter().find(|a| a.year.is_some()))
+}
 
 fn gained(
     year: &BedwarsYear,
     m: Motion,
-    label: &'static str,
     color: NamedColor,
     field: fn(&BedwarsTotals) -> u64,
-) -> Tile<'static> {
-    Tile::new(
+) -> MCText {
+    line(
         format!("+{}", number(m.count(year.gained(field) as i64))),
         color,
-        label,
     )
 }
 
-fn ratio_tile(
-    year: &BedwarsYear,
-    m: Motion,
-    label: &'static str,
-    field: fn(&BedwarsTotals) -> f64,
-) -> Tile<'static> {
+fn ratio_value(year: &BedwarsYear, m: Motion, field: fn(&BedwarsTotals) -> f64) -> MCText {
     let (old, new) = (field(&year.before), field(&year.after));
     let shown = old + m.scale(new - old);
     let color = if new > old + 0.005 {
@@ -36,23 +47,17 @@ fn ratio_tile(
     } else {
         NamedColor::White
     };
-    Tile::text(
-        join(vec![
-            line(format_ratio(old), NamedColor::Gray),
-            line(" -> ", NamedColor::DarkGray),
-            line(format_ratio(shown), color),
-        ]),
-        label,
-    )
+    join(vec![
+        line(format_ratio(old), NamedColor::Gray),
+        line(" -> ", NamedColor::DarkGray),
+        line(format_ratio(shown), color),
+    ])
 }
 
-pub fn render(s: &WrappedStats, account: usize, m: Motion) -> RgbaImage {
-    let selected = s
-        .bedwars
-        .get(account)
-        .filter(|a| a.year.is_some())
-        .or_else(|| s.bedwars.iter().find(|a| a.year.is_some()));
-    let Some((name, year)) = selected.and_then(|a| a.year.as_ref().map(|y| (&a.name, y))) else {
+pub fn static_frame(s: &WrappedStats, account: usize) -> RgbaImage {
+    let Some((name, year)) =
+        selected_account(s, account).and_then(|a| a.year.as_ref().map(|y| (&a.name, y)))
+    else {
         return frame(Slide::Bedwars, "Bedwars", &s.name).build();
     };
     let canvas = frame(Slide::Bedwars, "Bedwars", name);
@@ -66,39 +71,7 @@ pub fn render(s: &WrappedStats, account: usize, m: Motion) -> RgbaImage {
         ]),
         4.5,
     );
-    let canvas = centered(
-        canvas,
-        225,
-        join(vec![
-            line(
-                format!("+{}", number(m.count(year.stars_gained() as i64))),
-                NamedColor::Gold,
-            ),
-            line(" stars this year", NamedColor::Gray),
-        ]),
-        2.25,
-    );
-    let canvas = tile_grid(
-        canvas,
-        290,
-        112,
-        3,
-        vec![
-            gained(year, m, "games played", NamedColor::White, |t| {
-                t.games_played
-            }),
-            gained(year, m, "wins", NamedColor::Green, |t| t.wins),
-            gained(year, m, "final kills", NamedColor::Red, |t| t.final_kills),
-            gained(year, m, "beds broken", NamedColor::Yellow, |t| {
-                t.beds_broken
-            }),
-            gained(year, m, "kills", NamedColor::Gold, |t| t.kills),
-            ratio_tile(year, m, "WLR", BedwarsTotals::wlr),
-            ratio_tile(year, m, "FKDR", BedwarsTotals::fkdr),
-            ratio_tile(year, m, "BBLR", BedwarsTotals::bblr),
-            ratio_tile(year, m, "KDR", BedwarsTotals::kdr),
-        ],
-    );
+    let canvas = tile_grid_boxes(canvas, 290, 112, 3, &LABELS);
     let mut notes = Vec::new();
     if year.short_window {
         notes.push(format!("Since {}", year.since.format("%-d %b")));
@@ -117,6 +90,42 @@ pub fn render(s: &WrappedStats, account: usize, m: Motion) -> RgbaImage {
         )
         .build(),
     }
+}
+
+pub fn render(canvas: Canvas, s: &WrappedStats, account: usize, m: Motion) -> RgbaImage {
+    let Some(year) = selected_account(s, account).and_then(|a| a.year.as_ref()) else {
+        return canvas.build();
+    };
+    let canvas = centered(
+        canvas,
+        225,
+        join(vec![
+            line(
+                format!("+{}", number(m.count(year.stars_gained() as i64))),
+                NamedColor::Gold,
+            ),
+            line(" stars this year", NamedColor::Gray),
+        ]),
+        2.25,
+    );
+    tile_grid_values(
+        canvas,
+        290,
+        112,
+        3,
+        vec![
+            gained(year, m, NamedColor::White, |t| t.games_played),
+            gained(year, m, NamedColor::Green, |t| t.wins),
+            gained(year, m, NamedColor::Red, |t| t.final_kills),
+            gained(year, m, NamedColor::Yellow, |t| t.beds_broken),
+            gained(year, m, NamedColor::Gold, |t| t.kills),
+            ratio_value(year, m, BedwarsTotals::wlr),
+            ratio_value(year, m, BedwarsTotals::fkdr),
+            ratio_value(year, m, BedwarsTotals::bblr),
+            ratio_value(year, m, BedwarsTotals::kdr),
+        ],
+    )
+    .build()
 }
 
 fn capitalized(text: &str) -> String {

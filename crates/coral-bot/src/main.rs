@@ -37,6 +37,7 @@ fn init_logging() {
 
 async fn init_data() -> Result<Data> {
     render::init_canvas();
+    tokio::task::spawn_blocking(coral_bot::commands::user::wrapped::cards::warm_backdrops);
 
     let database_url = env::var("DATABASE_URL").expect("DATABASE_URL required");
     let redis_url = env::var("REDIS_URL").expect("REDIS_URL required");

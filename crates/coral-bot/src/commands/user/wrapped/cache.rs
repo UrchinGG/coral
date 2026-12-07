@@ -1,43 +1,42 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use chrono::Utc;
+use futures_util::future::{join_all, try_join_all};
 use image::DynamicImage;
 use serde_json::Value;
+use tokio::sync::{OnceCell, Semaphore};
 
 use database::{
     AccountRepository, CacheRepository, CommunityYear, Coverage, DiscordUsernameCacheRepository,
-    Leaderboard, LeaderboardRepository, MemberRepository, ReviewRulesRepository, WrappedRepository,
-    YearWindow,
+    Leaderboard, LeaderboardRepository, MemberRepository, ReviewRules, ReviewRulesRepository,
+    WrappedRepository, YearWindow,
 };
 
 use super::YEAR;
 use super::bedwars::{bedwars_span, bedwars_year};
+use super::cards::CATCHES_VIEWED_ROWS;
 use super::stats::{
     BedwarsAccount, Catch, RankLine, Slide, Viewed, WrappedStats, milestones, rank_line, rank_of,
     top_percent,
 };
-use crate::framework::Data;
+use crate::framework::{AccessRank, Data};
 use crate::utils::resolve_username_or_fetch;
 
 const TTL: Duration = Duration::from_secs(3600);
+const ACCESS_TTL: Duration = Duration::from_secs(300);
 const TOP_COUNT: usize = 3;
 const UNKNOWN_USER: &str = "Unknown user";
 const LIST_COUNT: usize = 5;
 const FACE_SIZE: u32 = 64;
 const FACE_TIMEOUT: Duration = Duration::from_secs(5);
-
-const BOARDS: [(Leaderboard, &str); 5] = [
-    (Leaderboard::Taggers, "taggers"),
-    (Leaderboard::Requesters, "requesters"),
-    (Leaderboard::Voters, "voters"),
-    (Leaderboard::AcceptedReviews, "review submitters"),
-    (Leaderboard::StaffResolutions, "staff reviewers"),
-];
+const PRERENDER_CONCURRENCY: usize = 2;
 
 pub struct Shared {
+    rules: ReviewRules,
     rankings: Vec<(&'static str, Vec<(i64, i64)>)>,
     community: CommunityYear,
     top_taggers: Vec<String>,
@@ -45,13 +44,79 @@ pub struct Shared {
     coverage: Coverage,
 }
 
-type ImageKey = (u64, Slide, usize);
+pub type ImageKey = (u64, Slide, usize);
+type FaceMap = HashMap<String, DynamicImage>;
+type InflightMap<K, V> = Mutex<HashMap<K, Arc<OnceCell<V>>>>;
 
-#[derive(Default)]
 pub struct WrappedCache {
     users: Mutex<HashMap<u64, (Arc<WrappedStats>, Instant)>>,
     shared: tokio::sync::Mutex<Option<(Arc<Shared>, Instant)>>,
     images: Mutex<HashMap<ImageKey, Arc<Vec<u8>>>>,
+    inflight: InflightMap<ImageKey, Arc<Vec<u8>>>,
+    faces: Mutex<HashMap<u64, Arc<FaceMap>>>,
+    faces_inflight: InflightMap<u64, Arc<FaceMap>>,
+    access: Mutex<HashMap<u64, (AccessRank, bool, Instant)>>,
+    prerendering: Mutex<HashSet<(u64, usize)>>,
+    prerender_limit: Arc<Semaphore>,
+}
+
+impl Default for WrappedCache {
+    fn default() -> Self {
+        Self {
+            users: Mutex::new(HashMap::new()),
+            shared: tokio::sync::Mutex::new(None),
+            images: Mutex::new(HashMap::new()),
+            inflight: Mutex::new(HashMap::new()),
+            faces: Mutex::new(HashMap::new()),
+            faces_inflight: Mutex::new(HashMap::new()),
+            access: Mutex::new(HashMap::new()),
+            prerendering: Mutex::new(HashSet::new()),
+            prerender_limit: Arc::new(Semaphore::new(PRERENDER_CONCURRENCY)),
+        }
+    }
+}
+
+pub struct PrerenderGuard {
+    cache: Arc<WrappedCache>,
+    key: (u64, usize),
+}
+
+impl Drop for PrerenderGuard {
+    fn drop(&mut self) {
+        self.cache.prerendering.lock().unwrap().remove(&self.key);
+    }
+}
+
+struct CellGuard<'a, K: Eq + std::hash::Hash + Copy, V> {
+    map: &'a Mutex<HashMap<K, Arc<OnceCell<V>>>>,
+    key: K,
+    cell: Arc<OnceCell<V>>,
+}
+
+impl<K: Eq + std::hash::Hash + Copy, V> CellGuard<'_, K, V> {
+    fn finish(self) {
+        let mut guard = self.map.lock().unwrap();
+        if guard
+            .get(&self.key)
+            .is_some_and(|c| Arc::ptr_eq(c, &self.cell))
+        {
+            guard.remove(&self.key);
+        }
+        std::mem::forget(self);
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Copy, V> Drop for CellGuard<'_, K, V> {
+    fn drop(&mut self) {
+        let mut guard = self.map.lock().unwrap();
+        if Arc::strong_count(&self.cell) == 2
+            && guard
+                .get(&self.key)
+                .is_some_and(|c| Arc::ptr_eq(c, &self.cell))
+        {
+            guard.remove(&self.key);
+        }
+    }
 }
 
 impl WrappedCache {
@@ -63,6 +128,13 @@ impl WrappedCache {
             .map(|(stats, _)| stats.clone())
     }
 
+    pub fn is_current_stats(&self, target: u64, stats: &Arc<WrappedStats>) -> bool {
+        let users = self.users.lock().unwrap();
+        users
+            .get(&target)
+            .is_some_and(|(current, at)| at.elapsed() < TTL && Arc::ptr_eq(current, stats))
+    }
+
     pub async fn stats(&self, data: &Data, target: u64, name: String) -> Result<Arc<WrappedStats>> {
         if let Some(stats) = self.cached_stats(target) {
             return Ok(stats);
@@ -70,10 +142,7 @@ impl WrappedCache {
         let shared = self.shared(data).await?;
         let stats = Arc::new(collect(data, target, name, &shared).await?);
         self.evict_expired();
-        self.images
-            .lock()
-            .unwrap()
-            .retain(|(user, _, _), _| *user != target);
+        self.clear_user_derived(target);
         self.users
             .lock()
             .unwrap()
@@ -81,19 +150,158 @@ impl WrappedCache {
         Ok(stats)
     }
 
+    pub fn cached_access(&self, user_id: u64) -> Option<(AccessRank, bool)> {
+        self.access
+            .lock()
+            .unwrap()
+            .get(&user_id)
+            .filter(|(_, _, at)| at.elapsed() < ACCESS_TTL)
+            .map(|(rank, in_home_guild, _)| (*rank, *in_home_guild))
+    }
+
+    pub fn put_access(&self, user_id: u64, rank: AccessRank, in_home_guild: bool) {
+        self.access
+            .lock()
+            .unwrap()
+            .insert(user_id, (rank, in_home_guild, Instant::now()));
+    }
+
     pub fn image(&self, key: ImageKey) -> Option<Arc<Vec<u8>>> {
         self.images.lock().unwrap().get(&key).cloned()
     }
 
-    pub fn put_image(&self, key: ImageKey, bytes: Vec<u8>) -> Arc<Vec<u8>> {
-        let bytes = Arc::new(bytes);
-        self.images.lock().unwrap().insert(key, bytes.clone());
-        bytes
+    pub async fn get_or_render_image<F, Fut>(
+        &self,
+        key: ImageKey,
+        stats: &Arc<WrappedStats>,
+        render: F,
+    ) -> Result<Arc<Vec<u8>>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Vec<u8>>>,
+    {
+        if self.is_current_stats(key.0, stats)
+            && let Some(bytes) = self.image(key)
+        {
+            return Ok(bytes);
+        }
+        let cell = self
+            .inflight
+            .lock()
+            .unwrap()
+            .entry(key)
+            .or_insert_with(|| Arc::new(OnceCell::new()))
+            .clone();
+        let guard = CellGuard {
+            map: &self.inflight,
+            key,
+            cell,
+        };
+        let result = guard
+            .cell
+            .get_or_try_init(|| async {
+                if self.is_current_stats(key.0, stats)
+                    && let Some(bytes) = self.image(key)
+                {
+                    return Ok(bytes);
+                }
+                let bytes = Arc::new(render().await?);
+                if self.is_current_stats(key.0, stats) {
+                    self.images.lock().unwrap().insert(key, bytes.clone());
+                }
+                Ok::<_, anyhow::Error>(bytes)
+            })
+            .await
+            .cloned();
+        guard.finish();
+        result
+    }
+
+    pub async fn faces(&self, data: &Data, target: u64, stats: &Arc<WrappedStats>) -> Arc<FaceMap> {
+        if self.is_current_stats(target, stats)
+            && let Some(cached) = self.faces.lock().unwrap().get(&target).cloned()
+        {
+            return cached;
+        }
+        if !stats.faces.is_empty() {
+            return Arc::new(stats.faces.clone());
+        }
+        let wanted = face_uuids(stats);
+        if wanted.is_empty() {
+            let empty = Arc::new(HashMap::new());
+            if self.is_current_stats(target, stats) {
+                self.faces.lock().unwrap().insert(target, empty.clone());
+            }
+            return empty;
+        }
+        let cell = self
+            .faces_inflight
+            .lock()
+            .unwrap()
+            .entry(target)
+            .or_insert_with(|| Arc::new(OnceCell::new()))
+            .clone();
+        let guard = CellGuard {
+            map: &self.faces_inflight,
+            key: target,
+            cell,
+        };
+        let faces = guard
+            .cell
+            .get_or_init(|| async {
+                if self.is_current_stats(target, stats)
+                    && let Some(cached) = self.faces.lock().unwrap().get(&target).cloned()
+                {
+                    return cached;
+                }
+                let fetched = Arc::new(fetch_faces(data, wanted).await);
+                if self.is_current_stats(target, stats) {
+                    self.faces.lock().unwrap().insert(target, fetched.clone());
+                }
+                fetched
+            })
+            .await
+            .clone();
+        guard.finish();
+        faces
+    }
+
+    pub fn try_begin_prerender(
+        self: &Arc<Self>,
+        target: u64,
+        account: usize,
+    ) -> Option<PrerenderGuard> {
+        let key = (target, account);
+        self.prerendering
+            .lock()
+            .unwrap()
+            .insert(key)
+            .then(|| PrerenderGuard {
+                cache: self.clone(),
+                key,
+            })
+    }
+
+    pub fn prerender_limit(&self) -> Arc<Semaphore> {
+        self.prerender_limit.clone()
+    }
+
+    fn clear_user_derived(&self, target: u64) {
+        self.images
+            .lock()
+            .unwrap()
+            .retain(|(user, _, _), _| *user != target);
+        self.inflight
+            .lock()
+            .unwrap()
+            .retain(|(user, _, _), _| *user != target);
+        self.faces.lock().unwrap().remove(&target);
+        self.faces_inflight.lock().unwrap().remove(&target);
     }
 
     fn evict_expired(&self) {
         let mut users = self.users.lock().unwrap();
-        let expired: Vec<u64> = users
+        let expired: HashSet<u64> = users
             .iter()
             .filter(|(_, (_, at))| at.elapsed() >= TTL)
             .map(|(id, _)| *id)
@@ -102,10 +310,28 @@ impl WrappedCache {
             users.remove(id);
         }
         drop(users);
-        self.images
+        if !expired.is_empty() {
+            self.images
+                .lock()
+                .unwrap()
+                .retain(|(user, _, _), _| !expired.contains(user));
+            self.inflight
+                .lock()
+                .unwrap()
+                .retain(|(user, _, _), _| !expired.contains(user));
+            self.faces
+                .lock()
+                .unwrap()
+                .retain(|user, _| !expired.contains(user));
+            self.faces_inflight
+                .lock()
+                .unwrap()
+                .retain(|user, _| !expired.contains(user));
+        }
+        self.access
             .lock()
             .unwrap()
-            .retain(|(user, _, _), _| !expired.contains(user));
+            .retain(|_, (_, _, at)| at.elapsed() < ACCESS_TTL);
     }
 
     async fn shared(&self, data: &Data) -> Result<Arc<Shared>> {
@@ -121,21 +347,56 @@ impl WrappedCache {
     }
 }
 
+fn face_uuids(stats: &WrappedStats) -> Vec<String> {
+    let mut wanted: Vec<String> = stats.catches.iter().map(|c| c.uuid.clone()).collect();
+    for viewed in stats.most_viewed.iter().take(CATCHES_VIEWED_ROWS) {
+        if !wanted.contains(&viewed.uuid) {
+            wanted.push(viewed.uuid.clone());
+        }
+    }
+    wanted
+}
+
 async fn compute_shared(data: &Data) -> Result<Shared> {
     let pool = data.db.pool();
     let window = YearWindow::year(YEAR);
-    let rules = ReviewRulesRepository::new(pool).current().await?;
     let boards = LeaderboardRepository::new(pool);
     let wrapped = WrappedRepository::new(pool);
 
-    let mut rankings = Vec::new();
-    for (board, noun) in BOARDS {
-        rankings.push((noun, boards.ranking(board, window.start, window.end).await?));
-    }
-    rankings.push((
-        "correct voters",
-        wrapped.correct_vote_ranking(window, &rules).await?,
-    ));
+    let rules_and_votes = async {
+        let rules = ReviewRulesRepository::new(pool).current().await?;
+        let votes = wrapped.correct_vote_ranking(window, &rules).await?;
+        Ok((rules, votes))
+    };
+
+    let (
+        taggers,
+        requesters,
+        voters,
+        accepted_reviews,
+        staff_resolutions,
+        (rules, correct_voters),
+        community,
+        coverage,
+    ) = tokio::try_join!(
+        boards.ranking(Leaderboard::Taggers, window.start, window.end),
+        boards.ranking(Leaderboard::Requesters, window.start, window.end),
+        boards.ranking(Leaderboard::Voters, window.start, window.end),
+        boards.ranking(Leaderboard::AcceptedReviews, window.start, window.end),
+        boards.ranking(Leaderboard::StaffResolutions, window.start, window.end),
+        rules_and_votes,
+        wrapped.community(window),
+        wrapped.coverage(),
+    )?;
+
+    let rankings = vec![
+        ("taggers", taggers),
+        ("requesters", requesters),
+        ("voters", voters),
+        ("review submitters", accepted_reviews),
+        ("staff reviewers", staff_resolutions),
+        ("correct voters", correct_voters),
+    ];
 
     let top_ids = |noun: &str| -> Vec<i64> {
         rankings
@@ -161,10 +422,11 @@ async fn compute_shared(data: &Data) -> Result<Shared> {
     };
 
     Ok(Shared {
+        rules,
         top_taggers: name_of(&tagger_ids),
         top_voters: name_of(&voter_ids),
-        community: wrapped.community(window).await?,
-        coverage: wrapped.coverage().await?,
+        community,
+        coverage,
         rankings,
     })
 }
@@ -173,9 +435,7 @@ async fn collect(data: &Data, target: u64, name: String, shared: &Shared) -> Res
     let pool = data.db.pool();
     let window = YearWindow::year(YEAR);
     let id = target as i64;
-    let rules = ReviewRulesRepository::new(pool).current().await?;
     let wrapped = WrappedRepository::new(pool);
-    let member = MemberRepository::new(pool).get_by_discord_id(id).await?;
 
     let ranks = shared
         .rankings
@@ -189,26 +449,56 @@ async fn collect(data: &Data, target: u64, name: String, shared: &Shared) -> Res
         })
         .collect();
 
-    let (most_viewed, views_exact) = most_viewed(data, id, window, &shared.coverage).await?;
+    let member_and_bedwars = async {
+        let members = MemberRepository::new(pool);
+        let accounts = AccountRepository::new(pool);
+        let (member, linked) =
+            tokio::try_join!(members.get_by_discord_id(id), accounts.list_uuids(id))?;
+        let bedwars = bedwars_accounts(
+            data,
+            member.as_ref().and_then(|m| m.uuid.clone()),
+            linked,
+            window,
+        )
+        .await?;
+        Ok::<_, anyhow::Error>((member, bedwars))
+    };
+
+    let (
+        tags,
+        reviews,
+        lookups,
+        standing,
+        action_times,
+        catches,
+        (most_viewed, views_exact),
+        (member, bedwars),
+    ) = tokio::try_join!(
+        async { Ok::<_, anyhow::Error>(wrapped.tags(id, window).await?) },
+        async { Ok::<_, anyhow::Error>(wrapped.reviews(id, window, &shared.rules).await?) },
+        async { Ok::<_, anyhow::Error>(wrapped.lookups(id, window).await?) },
+        async {
+            Ok::<_, anyhow::Error>(wrapped.standing_reached(id, window, &shared.rules).await?)
+        },
+        async { Ok::<_, anyhow::Error>(wrapped.action_times(id, window).await?) },
+        catches(data, id, window),
+        most_viewed(data, id, window, &shared.coverage),
+        member_and_bedwars,
+    )?;
+
     let mut s = WrappedStats {
         name,
         window,
-        tags: wrapped.tags(id, window).await?,
-        reviews: wrapped.reviews(id, window, &rules).await?,
-        lookups: wrapped.lookups(id, window).await?,
-        standing: wrapped.standing_reached(id, window, &rules).await?,
-        action_times: wrapped.action_times(id, window).await?,
-        catches: catches(data, id, window).await?,
+        tags,
+        reviews,
+        lookups,
+        standing,
+        action_times,
+        catches,
         most_viewed,
         views_exact,
         faces: HashMap::new(),
-        bedwars: bedwars_accounts(
-            data,
-            id,
-            member.as_ref().and_then(|m| m.uuid.clone()),
-            window,
-        )
-        .await?,
+        bedwars,
         ranks,
         milestones: Vec::new(),
         join_years: member
@@ -221,13 +511,6 @@ async fn collect(data: &Data, target: u64, name: String, shared: &Shared) -> Res
         coverage: shared.coverage.clone(),
     };
     s.milestones = milestones(&s);
-    let mut wanted: Vec<String> = s.catches.iter().map(|c| c.uuid.clone()).collect();
-    for viewed in &s.most_viewed {
-        if !wanted.contains(&viewed.uuid) {
-            wanted.push(viewed.uuid.clone());
-        }
-    }
-    s.faces = faces(data, wanted).await;
     Ok(s)
 }
 
@@ -240,23 +523,30 @@ async fn catches(data: &Data, id: i64, window: YearWindow) -> Result<Vec<Catch>>
     let uuids: Vec<String> = candidates.iter().map(|(uuid, _)| uuid.clone()).collect();
     let mut ranked = wrapped.catch_experience(&uuids).await?;
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let mut catches = Vec::new();
-    for (uuid, exp) in ranked.into_iter().take(LIST_COUNT) {
-        let tag_type = candidates
-            .iter()
-            .find(|(candidate, _)| *candidate == uuid)
-            .map(|(_, tag_type)| tag_type.clone())
-            .unwrap_or_default();
+    let top: Vec<(String, i64, String)> = ranked
+        .into_iter()
+        .take(LIST_COUNT)
+        .map(|(uuid, exp)| {
+            let tag_type = candidates
+                .iter()
+                .find(|(candidate, _)| *candidate == uuid)
+                .map(|(_, tag_type)| tag_type.clone())
+                .unwrap_or_default();
+            (uuid, exp, tag_type)
+        })
+        .collect();
+    let catches = join_all(top.into_iter().map(|(uuid, exp, tag_type)| async move {
         let name = resolve_username_or_fetch(&uuid, data)
             .await
             .unwrap_or_else(|| uuid.clone());
-        catches.push(Catch {
+        Catch {
             star: hypixel::calculate_level(exp.max(0) as u64) as u32,
             uuid,
             name,
             tag_type,
-        });
-    }
+        }
+    }))
+    .await;
     Ok(catches)
 }
 
@@ -286,17 +576,17 @@ async fn most_viewed(
                 .await?
         }
     };
-    let mut viewed = Vec::new();
-    for (uuid, count) in rows {
+    let viewed = join_all(rows.into_iter().map(|(uuid, count)| async move {
         let name = resolve_username_or_fetch(&uuid, data)
             .await
             .unwrap_or_else(|| uuid.clone());
-        viewed.push(Viewed { uuid, name, count });
-    }
+        Viewed { uuid, name, count }
+    }))
+    .await;
     Ok((viewed, exact))
 }
 
-async fn faces(data: &Data, uuids: Vec<String>) -> HashMap<String, DynamicImage> {
+async fn fetch_faces(data: &Data, uuids: Vec<String>) -> FaceMap {
     let fetches = uuids.into_iter().map(|uuid| async move {
         let png = tokio::time::timeout(
             FACE_TIMEOUT,
@@ -308,37 +598,33 @@ async fn faces(data: &Data, uuids: Vec<String>) -> HashMap<String, DynamicImage>
         let face = image::load_from_memory(&png).ok()?;
         Some((uuid, face))
     });
-    futures_util::future::join_all(fetches)
-        .await
-        .into_iter()
-        .flatten()
-        .collect()
+    join_all(fetches).await.into_iter().flatten().collect()
 }
 
 async fn bedwars_accounts(
     data: &Data,
-    id: i64,
     primary: Option<String>,
+    linked: Vec<String>,
     window: YearWindow,
 ) -> Result<Vec<BedwarsAccount>> {
     let mut uuids: Vec<String> = primary.into_iter().collect();
-    for uuid in AccountRepository::new(data.db.pool())
-        .list_uuids(id)
-        .await?
-    {
+    for uuid in linked {
         if !uuids.contains(&uuid) {
             uuids.push(uuid);
         }
     }
-    let mut accounts = Vec::new();
-    for uuid in uuids {
-        let name = resolve_username_or_fetch(&uuid, data)
-            .await
-            .unwrap_or_else(|| uuid.clone());
-        let year = bedwars_for(data, &uuid, window).await?;
-        accounts.push(BedwarsAccount { uuid, name, year });
-    }
-    Ok(accounts)
+    try_join_all(uuids.into_iter().map(|uuid| async move {
+        let (name, year) = tokio::join!(
+            resolve_username_or_fetch(&uuid, data),
+            bedwars_for(data, &uuid, window),
+        );
+        Ok(BedwarsAccount {
+            name: name.unwrap_or_else(|| uuid.clone()),
+            uuid,
+            year: year?,
+        })
+    }))
+    .await
 }
 
 async fn bedwars_for(
@@ -372,4 +658,118 @@ async fn bedwars_for(
         after_at,
         end,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    fn seed_user(cache: &WrappedCache, user: u64) -> Arc<WrappedStats> {
+        let stats = Arc::new(WrappedStats::default());
+        cache
+            .users
+            .lock()
+            .unwrap()
+            .insert(user, (stats.clone(), Instant::now()));
+        stats
+    }
+
+    #[test]
+    fn access_cache_hits_and_evicts_expired() {
+        let cache = WrappedCache::default();
+        assert_eq!(cache.cached_access(42), None);
+        cache.put_access(42, AccessRank::Moderator, true);
+        assert_eq!(cache.cached_access(42), Some((AccessRank::Moderator, true)));
+
+        cache.access.lock().unwrap().insert(
+            42,
+            (
+                AccessRank::Moderator,
+                true,
+                Instant::now() - ACCESS_TTL - Duration::from_secs(1),
+            ),
+        );
+        assert_eq!(cache.cached_access(42), None);
+        cache.evict_expired();
+        assert!(!cache.access.lock().unwrap().contains_key(&42));
+    }
+
+    #[tokio::test]
+    async fn inflight_image_renders_are_deduplicated() {
+        let cache = Arc::new(WrappedCache::default());
+        let stats = seed_user(&cache, 7);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let key = (7, Slide::Tagging, 0);
+
+        let (a, b) = tokio::join!(
+            cache.get_or_render_image(key, &stats, {
+                let calls = calls.clone();
+                move || async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    Ok(vec![1, 2, 3])
+                }
+            }),
+            cache.get_or_render_image(key, &stats, {
+                let calls = calls.clone();
+                move || async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    Ok(vec![4, 5, 6])
+                }
+            }),
+        );
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(cache.image(key).as_deref(), Some(&vec![1, 2, 3]));
+        assert!(cache.inflight.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_stats_render_does_not_clobber_cache() {
+        let cache = WrappedCache::default();
+        let old = seed_user(&cache, 9);
+        let _new = seed_user(&cache, 9);
+        let key = (9, Slide::Lookups, 0);
+
+        let rendered = cache
+            .get_or_render_image(key, &old, || async { Ok(vec![9, 9]) })
+            .await
+            .unwrap();
+        assert_eq!(rendered.as_slice(), &[9, 9]);
+        assert!(cache.image(key).is_none());
+    }
+
+    #[test]
+    fn prerender_guard_deduplicates_and_releases_on_drop() {
+        let cache = Arc::new(WrappedCache::default());
+        let guard = cache.try_begin_prerender(1, 0);
+        assert!(guard.is_some());
+        assert!(cache.try_begin_prerender(1, 0).is_none());
+        assert!(cache.try_begin_prerender(1, 1).is_some());
+        drop(guard);
+        assert!(cache.try_begin_prerender(1, 0).is_some());
+    }
+
+    #[test]
+    fn face_uuids_limits_most_viewed_to_displayed_rows() {
+        let mut s = WrappedStats::default();
+        s.catches.push(Catch {
+            uuid: "c1".into(),
+            name: "C1".into(),
+            tag_type: "sniper".into(),
+            star: 100,
+        });
+        for i in 0..5 {
+            s.most_viewed.push(Viewed {
+                uuid: format!("v{i}"),
+                name: format!("V{i}"),
+                count: 10,
+            });
+        }
+        assert_eq!(face_uuids(&s), vec!["c1", "v0", "v1", "v2"]);
+    }
 }

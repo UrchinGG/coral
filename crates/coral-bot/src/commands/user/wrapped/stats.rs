@@ -741,6 +741,9 @@ mod tests {
         weekend_and_specialist.tags.placed = 20;
         weekend_and_specialist.tags.by_type = vec![("sniper".to_string(), 20)];
         assert_eq!(persona(&weekend_and_specialist), Persona::WeekendWarrior);
+        let mut weekend_and_streak = with_times("2026-03-07T20:00:00Z", 25, 7);
+        weekend_and_streak.tags.by_day = vec![1; 14];
+        assert_eq!(persona(&weekend_and_streak), Persona::WeekendWarrior);
         assert_eq!(
             persona(&with_times("2026-03-07T20:00:00Z", 19, 7)),
             Persona::Observer
