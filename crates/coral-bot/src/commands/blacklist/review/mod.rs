@@ -14,6 +14,7 @@ pub mod deadline;
 pub mod edit;
 pub mod guide;
 pub mod publish;
+pub mod recorder_status;
 pub mod render;
 pub mod resolve;
 pub mod revision;

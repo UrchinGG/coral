@@ -535,6 +535,46 @@ impl<'a> ReviewRepository<'a> {
         Ok(())
     }
 
+    pub async fn recorder_status_message(&self, id: i64) -> Result<Option<i64>, sqlx::Error> {
+        sqlx::query_scalar("SELECT message_id FROM review_recorder_status WHERE review_id = $1")
+            .bind(id)
+            .fetch_optional(self.pool)
+            .await
+    }
+
+    pub async fn set_recorder_status_message(
+        &self,
+        id: i64,
+        message_id: i64,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO review_recorder_status (review_id, message_id) VALUES ($1, $2)
+             ON CONFLICT (review_id) DO UPDATE SET message_id = EXCLUDED.message_id",
+        )
+        .bind(id)
+        .bind(message_id)
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn with_recorder_status_citing(
+        &self,
+        replay_id: &str,
+    ) -> Result<Vec<i64>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT status.review_id FROM review_recorder_status status
+             WHERE EXISTS (
+                 SELECT 1 FROM review_evidence evidence
+                 WHERE evidence.review_id = status.review_id AND evidence.kind = 'replay'
+                   AND lower(evidence.replay_id) = lower($1)
+             )",
+        )
+        .bind(replay_id)
+        .fetch_all(self.pool)
+        .await
+    }
+
     pub async fn open_confirm(&self, id: i64) -> Result<(), sqlx::Error> {
         sqlx::query("UPDATE review SET confirm_state = 'pending' WHERE id = $1")
             .bind(id)

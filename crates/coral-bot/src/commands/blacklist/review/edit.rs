@@ -176,6 +176,7 @@ async fn publish_session(ctx: &Context, data: &Data, loaded: &Loaded) -> Result<
         .await
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
     rerender_post(ctx, data, loaded.review.id).await;
+    super::recorder_status::sync(ctx, data, loaded.review.id).await;
     Ok(())
 }
 

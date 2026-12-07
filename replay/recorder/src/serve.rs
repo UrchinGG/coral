@@ -246,6 +246,7 @@ impl Service {
                     recorded.replay_id,
                     recorded.duration_ms as i32,
                     &recorded.spans_ms,
+                    recorded.remaining_ms as i32,
                 )
                 .await?;
         }

@@ -133,6 +133,7 @@ impl Handler {
         crate::events::spawn_subscriber(ctx.clone(), self.data.clone());
         crate::events::spawn_sync_subscriber(ctx.clone(), self.data.clone());
         commands::blacklist::review::guide::spawn_guide_watcher(ctx.clone(), self.data.clone());
+        commands::blacklist::review::recorder_status::spawn_watcher(ctx.clone(), self.data.clone());
         tokio::spawn(commands::blacklist::review::deadline::hydrate(
             ctx.clone(),
             self.data.clone(),

@@ -43,6 +43,7 @@ pub struct Recorded {
     pub replay_id: Uuid,
     pub duration_ms: u32,
     pub spans_ms: Vec<i32>,
+    pub remaining_ms: u32,
 }
 
 pub struct Pieces {
@@ -247,10 +248,12 @@ impl Splitting {
     pub fn recorded(&self) -> Vec<Recorded> {
         let replays = self.replays();
         let recorded = |shared: &Shared| {
+            let duration_ms = shared.known_duration()?;
             Some(Recorded {
                 replay_id: shared.recording.replay_id,
-                duration_ms: shared.known_duration()?,
+                duration_ms,
                 spans_ms: shared.spans_ms(),
+                remaining_ms: shared.remaining_ms(duration_ms),
             })
         };
         replays.values().filter_map(recorded).collect()
@@ -370,6 +373,11 @@ impl Shared {
             .collect()
     }
 
+    fn remaining_ms(&self, duration_ms: u32) -> u32 {
+        let remaining = |stretch: Stretch| stretch.remaining_ms(duration_ms);
+        self.planned().into_iter().map(remaining).max().unwrap_or(0)
+    }
+
     fn planned(&self) -> Vec<Stretch> {
         let planned = |running: &Running| Stretch {
             from_ms: running.from_ms,
@@ -411,6 +419,7 @@ mod tests {
             size_bytes: None,
             played_before: Utc::now() - chrono::Duration::hours(played_hours_ago),
             recorded_ms: Vec::new(),
+            ready_estimate: None,
             queued_at: Utc::now(),
             started_at: None,
             finished_at: None,

@@ -329,6 +329,7 @@ async fn apply(
         Err(e) => return refusal(e),
     };
     super::publish::try_rerender_post(ctx, data, review.id).await?;
+    super::recorder_status::sync(ctx, data, review.id).await;
     edit_request_message(ctx, review, &request, false).await?;
     let by_submitter = applied_by == review.submitter_id as u64;
     let notice = CreateMessage::new()

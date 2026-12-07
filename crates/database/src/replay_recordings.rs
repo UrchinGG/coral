@@ -3,7 +3,7 @@ use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
 const COLUMNS: &str = "replay_id, requested_by, public, share_key, state, state_detail, account_id, attempts, \
-     needs_rank_above, duration_ms, size_bytes, played_before, recorded_ms, queued_at, started_at, finished_at";
+     needs_rank_above, duration_ms, size_bytes, played_before, recorded_ms, ready_estimate, queued_at, started_at, finished_at";
 const RANK_ORDER: &str = "ARRAY['none', 'vip', 'vip_plus', 'mvp', 'mvp_plus', 'mvp_plus_plus']";
 const VIEWING_MINUTES: &str = "CASE $2 WHEN 'none' THEN 30 WHEN 'vip' THEN 1440 WHEN 'vip_plus' THEN 2880 WHEN 'mvp' THEN 4320 END";
 const RANKS: [&str; 6] = [
@@ -17,6 +17,7 @@ const RANKS: [&str; 6] = [
 const VIEWING_MINUTES_BY_RANK: [Option<i64>; 6] =
     [Some(30), Some(1440), Some(2880), Some(4320), None, None];
 const WATCH_PAGE: &str = "https://urchin.gg/replays";
+const ESTIMATE_DRIFT_SECONDS: i32 = 5;
 const DASHED_UUID: &str = "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$";
 
 #[derive(Debug, Clone, PartialEq, Eq, FromRow)]
@@ -34,6 +35,7 @@ pub struct ReplayRecording {
     pub size_bytes: Option<i64>,
     pub played_before: DateTime<Utc>,
     pub recorded_ms: Vec<i32>,
+    pub ready_estimate: Option<DateTime<Utc>>,
     pub queued_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
@@ -180,7 +182,8 @@ impl<'a> ReplayRecordingRepository<'a> {
         sqlx::query_as(&format!(
             "UPDATE replay_recordings
              SET state = 'recording', state_detail = '', account_id = $1,
-                 attempts = attempts + 1, started_at = NOW(), recorded_ms = '{{}}'
+                 attempts = attempts + 1, started_at = NOW(), recorded_ms = '{{}}',
+                 ready_estimate = NULL
              WHERE replay_id = (
                  SELECT replay_id FROM replay_recordings
                  WHERE state = 'queued' AND retry_at <= NOW()
@@ -349,6 +352,15 @@ impl<'a> ReplayRecordingRepository<'a> {
         .await
     }
 
+    pub async fn among(&self, replays: &[Uuid]) -> Result<Vec<ReplayRecording>, sqlx::Error> {
+        sqlx::query_as(&format!(
+            "SELECT {COLUMNS} FROM replay_recordings WHERE replay_id = ANY($1)"
+        ))
+        .bind(replays)
+        .fetch_all(self.pool)
+        .await
+    }
+
     pub async fn ready_among(&self, replays: &[Uuid]) -> Result<Vec<Uuid>, sqlx::Error> {
         let ready: Vec<Uuid> = sqlx::query_scalar(
             "SELECT replay_id FROM replay_recordings WHERE replay_id = ANY($1) AND state = 'ready'",
@@ -401,14 +413,22 @@ impl<'a> ReplayRecordingRepository<'a> {
         replay_id: Uuid,
         duration_ms: i32,
         recorded_ms: &[i32],
+        remaining_ms: i32,
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
-            "UPDATE replay_recordings SET duration_ms = $2, recorded_ms = $3
+            "WITH estimate AS (SELECT NOW() + make_interval(secs => $4 / 1000.0) AS ready_at)
+             UPDATE replay_recordings SET duration_ms = $2, recorded_ms = $3,
+                 ready_estimate = CASE
+                     WHEN ABS(EXTRACT(EPOCH FROM estimate.ready_at - ready_estimate)) <= $5
+                     THEN ready_estimate ELSE estimate.ready_at END
+             FROM estimate
              WHERE replay_id = $1 AND state = 'recording'",
         )
         .bind(replay_id)
         .bind(duration_ms)
         .bind(recorded_ms)
+        .bind(remaining_ms)
+        .bind(ESTIMATE_DRIFT_SECONDS)
         .execute(self.pool)
         .await?;
         Ok(())
@@ -666,7 +686,7 @@ mod tests {
             repo.mark_ready(*settled, 60_000, 1).await.unwrap();
         }
         let recording = repo.claim(account.id, "vip").await.unwrap().unwrap();
-        repo.set_progress(recording.replay_id, 60_000, &[0, 5_000])
+        repo.set_progress(recording.replay_id, 60_000, &[0, 5_000], 55_000)
             .await
             .unwrap();
 
@@ -702,6 +722,43 @@ mod tests {
         let wait = repo.seconds_until_next_retry().await.unwrap().unwrap();
         assert!((25.0..=30.0).contains(&wait));
         repo.mark_failed(replay, "").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_estimate_is_announced_only_when_it_moves() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let _whole_queue = QUEUE.lock().await;
+        let repo = ReplayRecordingRepository::new(&pool);
+        let replay = Uuid::new_v4();
+        repo.enqueue(replay, 44, false).await.unwrap();
+        sqlx::query("UPDATE replay_recordings SET state = 'recording' WHERE replay_id = $1")
+            .bind(replay)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut listener = sqlx::postgres::PgListener::connect_with(&pool)
+            .await
+            .unwrap();
+        listener.listen("replay_recording_changed").await.unwrap();
+        let repo = &repo;
+        let estimate = |remaining_ms| async move {
+            repo.set_progress(replay, 600_000, &[], remaining_ms)
+                .await
+                .unwrap();
+            repo.get(replay).await.unwrap().unwrap().ready_estimate
+        };
+        let first = estimate(60_000).await;
+        assert_eq!(estimate(58_000).await, first);
+        assert!(estimate(20_000).await < first);
+        repo.mark_failed(replay, "").await.unwrap();
+        let mut heard = Vec::new();
+        for _ in 0..3 {
+            let change = tokio::time::timeout(std::time::Duration::from_secs(5), listener.recv());
+            heard.push(change.await.unwrap().unwrap().payload().to_owned());
+        }
+        assert_eq!(heard, vec![replay.to_string(); 3]);
     }
 
     #[tokio::test]

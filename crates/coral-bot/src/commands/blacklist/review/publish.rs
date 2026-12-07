@@ -214,6 +214,7 @@ pub async fn submit(
                 ctx.clone(),
                 data.clone(),
                 thread_id,
+                loaded.review.id,
                 card.map(|(_, png)| png),
             ));
             render::simple(format!(
@@ -410,11 +411,18 @@ pub async fn set_forum_tags(
     }
 }
 
-async fn post_followups(ctx: Context, data: Data, thread_id: ThreadId, card: Option<Vec<u8>>) {
+async fn post_followups(
+    ctx: Context,
+    data: Data,
+    thread_id: ThreadId,
+    review_id: i64,
+    card: Option<Vec<u8>>,
+) {
     if let Some(png) = card {
         post_card(&ctx, thread_id, png).await;
     }
     ping_reviewers(&ctx, &data, thread_id).await;
+    super::recorder_status::sync(&ctx, &data, review_id).await;
 }
 
 async fn post_card(ctx: &Context, thread_id: ThreadId, png: Vec<u8>) {
