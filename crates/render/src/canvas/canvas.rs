@@ -15,6 +15,13 @@ impl Canvas {
         }
     }
 
+    pub fn from_image(buffer: RgbaImage) -> Self {
+        Self {
+            buffer,
+            renderer: TextRenderer::new(),
+        }
+    }
+
     pub fn background(mut self, color: Rgba<u8>) -> Self {
         for pixel in self.buffer.pixels_mut() {
             *pixel = color;

@@ -124,8 +124,8 @@ pub fn register() -> CreateCommand<'static> {
 pub async fn run(ctx: &Context, command: &CommandInteraction, data: &Data) -> Result<()> {
     command.defer_ephemeral(&ctx.http).await?;
     let invoker = command.user.id.get();
-    let rank = rank_of_user(data, invoker).await;
-    if let Err(reason) = gate(Utc::now(), rank, in_home_guild(ctx, data, invoker).await) {
+    let (rank, in_home) = fetch_access(ctx, data, invoker, command.guild_id).await;
+    if let Err(reason) = gate(Utc::now(), rank, in_home) {
         command.edit_response(&ctx.http, notice(reason)).await?;
         return Ok(());
     }
@@ -182,8 +182,11 @@ pub async fn handle_component(
     if !owned_by(&view, clicker) {
         return Ok(());
     }
-    let rank = rank_of_user(data, clicker).await;
-    if let Err(reason) = gate(Utc::now(), rank, in_home_guild(ctx, data, clicker).await) {
+    let (rank, in_home) = match data.wrapped.cached_access(clicker) {
+        Some(access) => access,
+        None => fetch_access(ctx, data, clicker, component.guild_id).await,
+    };
+    if let Err(reason) = gate(Utc::now(), rank, in_home) {
         component.edit_response(&ctx.http, notice(reason)).await?;
         return Ok(());
     }
@@ -252,6 +255,24 @@ async fn share(
     Ok(())
 }
 
+async fn fetch_access(
+    ctx: &Context,
+    data: &Data,
+    user_id: u64,
+    guild_id: Option<GuildId>,
+) -> (AccessRank, bool) {
+    let in_home_fast = data.home_guild_id.is_some() && guild_id == data.home_guild_id;
+    let (rank, in_home) = tokio::join!(rank_of_user(data, user_id), async {
+        if in_home_fast {
+            true
+        } else {
+            in_home_guild(ctx, data, user_id).await
+        }
+    });
+    data.wrapped.put_access(user_id, rank, in_home);
+    (rank, in_home)
+}
+
 async fn rank_of_user(data: &Data, user_id: u64) -> AccessRank {
     let member = MemberRepository::new(data.db.pool())
         .get_by_discord_id(user_id as i64)
@@ -288,31 +309,73 @@ async fn slide_file(
     account: usize,
 ) -> Result<Arc<Vec<u8>>> {
     let key = (target, slide, account);
-    if let Some(bytes) = data.wrapped.image(key) {
-        return Ok(bytes);
-    }
-    let skin = match slide {
-        Slide::Intro | Slide::Summary => {
-            let uuid = stats
-                .bedwars
-                .get(account)
-                .or(stats.bedwars.first())
-                .map(|a| a.uuid.clone());
-            match uuid {
-                Some(uuid) => crate::commands::stats::fetch_skin(data, &uuid, None, false)
-                    .await
-                    .map(|skin| skin.data),
-                None => None,
+    data.wrapped
+        .get_or_render_image(key, stats, || async {
+            let skin = match slide {
+                Slide::Intro | Slide::Summary => {
+                    let uuid = stats
+                        .bedwars
+                        .get(account)
+                        .or(stats.bedwars.first())
+                        .map(|a| a.uuid.clone());
+                    match uuid {
+                        Some(uuid) => crate::commands::stats::fetch_skin(data, &uuid, None, false)
+                            .await
+                            .map(|skin| skin.data),
+                        None => None,
+                    }
+                }
+                _ => None,
+            };
+            let faces = match slide {
+                Slide::Catches => Some(data.wrapped.faces(data, target, stats).await),
+                _ => None,
+            };
+            let stats = stats.clone();
+            let file = tokio::task::spawn_blocking(move || {
+                cards::render_file(slide, &stats, account, skin.as_ref(), faces.as_deref())
+            })
+            .await??;
+            Ok(file.bytes)
+        })
+        .await
+}
+
+fn spawn_prerender(
+    data: Data,
+    stats: Arc<WrappedStats>,
+    target: u64,
+    current_index: usize,
+    account: usize,
+) {
+    let Some(guard) = data.wrapped.try_begin_prerender(target, account) else {
+        return;
+    };
+    tokio::spawn(async move {
+        let _guard = guard;
+        let deck = slides(&stats);
+        let order = ((current_index + 1)..deck.len()).chain(0..current_index);
+        let limit = data.wrapped.prerender_limit();
+        for index in order {
+            if !data.wrapped.is_current_stats(target, &stats) {
+                break;
+            }
+            let slide = deck[index];
+            let key = (target, slide, account);
+            if data.wrapped.image(key).is_some() {
+                continue;
+            }
+            let Ok(_permit) = limit.acquire().await else {
+                break;
+            };
+            if !data.wrapped.is_current_stats(target, &stats) {
+                break;
+            }
+            if let Err(err) = slide_file(&data, &stats, target, slide, account).await {
+                tracing::debug!("wrapped prerender skipped for {slide:?}: {err}");
             }
         }
-        _ => None,
-    };
-    let stats = stats.clone();
-    let file = tokio::task::spawn_blocking(move || {
-        cards::render_file(slide, &stats, account, skin.as_ref())
-    })
-    .await??;
-    Ok(data.wrapped.put_image(key, file.bytes))
+    });
 }
 
 async fn slide_response(
@@ -329,6 +392,7 @@ async fn slide_response(
         0
     };
     let bytes = slide_file(data, &stats, view.target, slide, account).await?;
+    spawn_prerender(data.clone(), stats.clone(), view.target, index, account);
     let file_name = cards::file_name(slide);
 
     let at = |slide: usize| ViewId {

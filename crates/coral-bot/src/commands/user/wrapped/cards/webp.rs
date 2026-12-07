@@ -1,10 +1,12 @@
 use anyhow::{Result, anyhow};
 use image::RgbaImage;
-use webp_animation::{AnimParams, Encoder, EncoderOptions, EncodingConfig, EncodingType};
+use webp_animation::{
+    AnimParams, Encoder, EncoderOptions, EncodingConfig, EncodingType, LossyEncodingConfig,
+};
 
 const PLAY_ONCE: i32 = 1;
-const EFFORT: f32 = 75.0;
-const METHOD: usize = 4;
+const QUALITY: f32 = 85.0;
+const METHOD: usize = 2;
 
 pub fn encode(frames: &[RgbaImage], delays_ms: &[i32]) -> Result<Vec<u8>> {
     let first = frames
@@ -15,8 +17,8 @@ pub fn encode(frames: &[RgbaImage], delays_ms: &[i32]) -> Result<Vec<u8>> {
             loop_count: PLAY_ONCE,
         },
         encoding_config: Some(EncodingConfig {
-            encoding_type: EncodingType::Lossless,
-            quality: EFFORT,
+            encoding_type: EncodingType::Lossy(LossyEncodingConfig::default()),
+            quality: QUALITY,
             method: METHOD,
         }),
         ..EncoderOptions::default()
@@ -50,7 +52,7 @@ mod tests {
     }
 
     #[test]
-    fn frames_keep_their_timing_and_stay_pixel_exact() {
+    fn frames_keep_their_timing_and_stay_visually_close() {
         let frames = vec![
             solid([20, 20, 30, 255], None),
             solid([20, 20, 30, 255], Some((4, [250, 80, 80, 255]))),
@@ -62,7 +64,18 @@ mod tests {
         let ends: Vec<i32> = decoded.iter().map(|frame| frame.timestamp()).collect();
         assert_eq!(ends, [60, 120, 4120]);
         for (decoded, frame) in decoded.iter().zip(&frames) {
-            assert_eq!(decoded.data(), frame.as_raw().as_slice());
+            let raw = decoded.data();
+            let expected = frame.as_raw().as_slice();
+            assert_eq!(raw.len(), expected.len());
+            let mean_diff: f64 = raw
+                .iter()
+                .zip(expected)
+                .map(|(a, b)| a.abs_diff(*b) as f64)
+                .sum::<f64>()
+                / raw.len() as f64;
+            assert!(mean_diff < 5.0, "mean channel diff too high: {mean_diff}");
         }
+        assert_ne!(decoded[0].data(), decoded[1].data());
+        assert_ne!(decoded[1].data(), decoded[2].data());
     }
 }
