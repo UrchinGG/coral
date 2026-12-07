@@ -112,6 +112,10 @@ pub fn is_animated(slide: Slide) -> bool {
     !matches!(slide, Slide::Intro | Slide::Summary)
 }
 
+pub fn uses_account(slide: Slide) -> bool {
+    matches!(slide, Slide::Intro | Slide::Bedwars | Slide::Summary)
+}
+
 pub fn file_name(slide: Slide) -> &'static str {
     match is_animated(slide) {
         true => "wrapped.webp",

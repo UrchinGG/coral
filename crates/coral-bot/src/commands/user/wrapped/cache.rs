@@ -102,7 +102,7 @@ impl<K: Eq + std::hash::Hash + Copy, V> CellGuard<'_, K, V> {
         {
             guard.remove(&self.key);
         }
-        std::mem::forget(self);
+        drop(guard);
     }
 }
 
@@ -129,10 +129,22 @@ impl WrappedCache {
     }
 
     pub fn is_current_stats(&self, target: u64, stats: &Arc<WrappedStats>) -> bool {
+        self.if_current(target, stats, || ()).is_some()
+    }
+
+    fn if_current<R>(
+        &self,
+        target: u64,
+        stats: &Arc<WrappedStats>,
+        f: impl FnOnce() -> R,
+    ) -> Option<R> {
         let users = self.users.lock().unwrap();
-        users
+        let current = users
             .get(&target)
-            .is_some_and(|(current, at)| at.elapsed() < TTL && Arc::ptr_eq(current, stats))
+            .is_some_and(|(current, at)| at.elapsed() < TTL && Arc::ptr_eq(current, stats));
+        let result = current.then(f);
+        drop(users);
+        result
     }
 
     pub async fn stats(&self, data: &Data, target: u64, name: String) -> Result<Arc<WrappedStats>> {
@@ -142,11 +154,10 @@ impl WrappedCache {
         let shared = self.shared(data).await?;
         let stats = Arc::new(collect(data, target, name, &shared).await?);
         self.evict_expired();
+        let mut users = self.users.lock().unwrap();
         self.clear_user_derived(target);
-        self.users
-            .lock()
-            .unwrap()
-            .insert(target, (stats.clone(), Instant::now()));
+        users.insert(target, (stats.clone(), Instant::now()));
+        drop(users);
         Ok(stats)
     }
 
@@ -180,18 +191,19 @@ impl WrappedCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Vec<u8>>>,
     {
-        if self.is_current_stats(key.0, stats)
-            && let Some(bytes) = self.image(key)
-        {
+        if let Some(Some(bytes)) = self.if_current(key.0, stats, || self.image(key)) {
             return Ok(bytes);
         }
-        let cell = self
-            .inflight
-            .lock()
-            .unwrap()
-            .entry(key)
-            .or_insert_with(|| Arc::new(OnceCell::new()))
-            .clone();
+        let Some(cell) = self.if_current(key.0, stats, || {
+            self.inflight
+                .lock()
+                .unwrap()
+                .entry(key)
+                .or_insert_with(|| Arc::new(OnceCell::new()))
+                .clone()
+        }) else {
+            return Ok(Arc::new(render().await?));
+        };
         let guard = CellGuard {
             map: &self.inflight,
             key,
@@ -200,27 +212,38 @@ impl WrappedCache {
         let result = guard
             .cell
             .get_or_try_init(|| async {
-                if self.is_current_stats(key.0, stats)
-                    && let Some(bytes) = self.image(key)
-                {
+                if let Some(Some(bytes)) = self.if_current(key.0, stats, || self.image(key)) {
                     return Ok(bytes);
                 }
                 let bytes = Arc::new(render().await?);
-                if self.is_current_stats(key.0, stats) {
+                self.if_current(key.0, stats, || {
                     self.images.lock().unwrap().insert(key, bytes.clone());
-                }
+                });
                 Ok::<_, anyhow::Error>(bytes)
             })
             .await
             .cloned();
-        guard.finish();
+        if result.is_ok() {
+            guard.finish();
+        }
         result
     }
 
+    fn cached_faces(&self, target: u64, stats: &Arc<WrappedStats>) -> Option<Arc<FaceMap>> {
+        self.if_current(target, stats, || {
+            self.faces.lock().unwrap().get(&target).cloned()
+        })
+        .flatten()
+    }
+
+    fn put_faces(&self, target: u64, stats: &Arc<WrappedStats>, faces: &Arc<FaceMap>) {
+        self.if_current(target, stats, || {
+            self.faces.lock().unwrap().insert(target, faces.clone());
+        });
+    }
+
     pub async fn faces(&self, data: &Data, target: u64, stats: &Arc<WrappedStats>) -> Arc<FaceMap> {
-        if self.is_current_stats(target, stats)
-            && let Some(cached) = self.faces.lock().unwrap().get(&target).cloned()
-        {
+        if let Some(cached) = self.cached_faces(target, stats) {
             return cached;
         }
         if !stats.faces.is_empty() {
@@ -229,18 +252,19 @@ impl WrappedCache {
         let wanted = face_uuids(stats);
         if wanted.is_empty() {
             let empty = Arc::new(HashMap::new());
-            if self.is_current_stats(target, stats) {
-                self.faces.lock().unwrap().insert(target, empty.clone());
-            }
+            self.put_faces(target, stats, &empty);
             return empty;
         }
-        let cell = self
-            .faces_inflight
-            .lock()
-            .unwrap()
-            .entry(target)
-            .or_insert_with(|| Arc::new(OnceCell::new()))
-            .clone();
+        let Some(cell) = self.if_current(target, stats, || {
+            self.faces_inflight
+                .lock()
+                .unwrap()
+                .entry(target)
+                .or_insert_with(|| Arc::new(OnceCell::new()))
+                .clone()
+        }) else {
+            return Arc::new(fetch_faces(data, wanted).await);
+        };
         let guard = CellGuard {
             map: &self.faces_inflight,
             key: target,
@@ -249,15 +273,11 @@ impl WrappedCache {
         let faces = guard
             .cell
             .get_or_init(|| async {
-                if self.is_current_stats(target, stats)
-                    && let Some(cached) = self.faces.lock().unwrap().get(&target).cloned()
-                {
+                if let Some(cached) = self.cached_faces(target, stats) {
                     return cached;
                 }
                 let fetched = Arc::new(fetch_faces(data, wanted).await);
-                if self.is_current_stats(target, stats) {
-                    self.faces.lock().unwrap().insert(target, fetched.clone());
-                }
+                self.put_faces(target, stats, &fetched);
                 fetched
             })
             .await
@@ -309,7 +329,6 @@ impl WrappedCache {
         for id in &expired {
             users.remove(id);
         }
-        drop(users);
         if !expired.is_empty() {
             self.images
                 .lock()
@@ -741,6 +760,74 @@ mod tests {
             .unwrap();
         assert_eq!(rendered.as_slice(), &[9, 9]);
         assert!(cache.image(key).is_none());
+    }
+
+    #[tokio::test]
+    async fn finished_render_releases_inflight_cell() {
+        let cache = WrappedCache::default();
+        let stats = seed_user(&cache, 3);
+        let key = (3, Slide::Tagging, 0);
+
+        let bytes = cache
+            .get_or_render_image(key, &stats, || async { Ok(vec![1]) })
+            .await
+            .unwrap();
+        assert_eq!(Arc::strong_count(&bytes), 2);
+        cache.images.lock().unwrap().clear();
+        assert_eq!(Arc::strong_count(&bytes), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_render_keeps_cell_for_waiters() {
+        let cache = WrappedCache::default();
+        let stats = seed_user(&cache, 4);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let key = (4, Slide::Reviews, 0);
+
+        let render = |fail: bool, ms: u64| {
+            let calls = calls.clone();
+            move || async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                match fail {
+                    true => Err(anyhow::anyhow!("boom")),
+                    false => Ok(vec![4]),
+                }
+            }
+        };
+        let (a, b, c) = tokio::join!(
+            cache.get_or_render_image(key, &stats, render(true, 10)),
+            cache.get_or_render_image(key, &stats, render(false, 50)),
+            async {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                cache
+                    .get_or_render_image(key, &stats, render(false, 0))
+                    .await
+            },
+        );
+        assert!(a.is_err());
+        assert!(Arc::ptr_eq(&b.unwrap(), &c.unwrap()));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(cache.inflight.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_stats_render_is_not_shared_with_current() {
+        let cache = WrappedCache::default();
+        let old = seed_user(&cache, 5);
+        let new = seed_user(&cache, 5);
+        let key = (5, Slide::Community, 0);
+
+        let (stale, current) = tokio::join!(
+            cache.get_or_render_image(key, &old, || async {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                Ok(vec![1])
+            }),
+            cache.get_or_render_image(key, &new, || async { Ok(vec![2]) }),
+        );
+        assert_eq!(stale.unwrap().as_slice(), &[1]);
+        assert_eq!(current.unwrap().as_slice(), &[2]);
+        assert_eq!(cache.image(key).as_deref(), Some(&vec![2]));
     }
 
     #[test]

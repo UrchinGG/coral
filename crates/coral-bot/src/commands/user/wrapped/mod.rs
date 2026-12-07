@@ -13,6 +13,7 @@ use database::MemberRepository;
 
 use crate::framework::{AccessRank, AccessRankExt, Data};
 use crate::utils::text;
+use cache::ImageKey;
 use stats::{Slide, WrappedStats, slides};
 
 pub const ID_PREFIX: &str = "wr:";
@@ -269,17 +270,21 @@ async fn fetch_access(
             in_home_guild(ctx, data, user_id).await
         }
     });
-    data.wrapped.put_access(user_id, rank, in_home);
+    let Some(rank) = rank else {
+        return (AccessRank::of(data, user_id, None), in_home);
+    };
+    if gate(Utc::now(), rank, in_home).is_ok() {
+        data.wrapped.put_access(user_id, rank, in_home);
+    }
     (rank, in_home)
 }
 
-async fn rank_of_user(data: &Data, user_id: u64) -> AccessRank {
+async fn rank_of_user(data: &Data, user_id: u64) -> Option<AccessRank> {
     let member = MemberRepository::new(data.db.pool())
         .get_by_discord_id(user_id as i64)
         .await
-        .ok()
-        .flatten();
-    AccessRank::of(data, user_id, member.as_ref())
+        .ok()?;
+    Some(AccessRank::of(data, user_id, member.as_ref()))
 }
 
 async fn in_home_guild(ctx: &Context, data: &Data, user_id: u64) -> bool {
@@ -301,6 +306,15 @@ fn notice(message: &str) -> EditInteractionResponse<'static> {
         ))])
 }
 
+fn image_key(target: u64, slide: Slide, account: usize) -> ImageKey {
+    let account = if cards::uses_account(slide) {
+        account
+    } else {
+        0
+    };
+    (target, slide, account)
+}
+
 async fn slide_file(
     data: &Data,
     stats: &Arc<WrappedStats>,
@@ -308,7 +322,8 @@ async fn slide_file(
     slide: Slide,
     account: usize,
 ) -> Result<Arc<Vec<u8>>> {
-    let key = (target, slide, account);
+    let key = image_key(target, slide, account);
+    let account = key.2;
     data.wrapped
         .get_or_render_image(key, stats, || async {
             let skin = match slide {
@@ -361,8 +376,11 @@ fn spawn_prerender(
                 break;
             }
             let slide = deck[index];
-            let key = (target, slide, account);
-            if data.wrapped.image(key).is_some() {
+            if data
+                .wrapped
+                .image(image_key(target, slide, account))
+                .is_some()
+            {
                 continue;
             }
             let Ok(_permit) = limit.acquire().await else {
@@ -534,5 +552,16 @@ mod tests {
         }
         assert_eq!(ViewId::decode("wr:nav:x:1:2:3"), None);
         assert_eq!(ViewId::decode("lb:board:taggers"), None);
+    }
+
+    #[test]
+    fn image_key_ignores_account_for_account_free_cards() {
+        for slide in Slide::ALL {
+            let expected = match slide {
+                Slide::Intro | Slide::Bedwars | Slide::Summary => 2,
+                _ => 0,
+            };
+            assert_eq!(image_key(9, slide, 2), (9, slide, expected));
+        }
     }
 }
