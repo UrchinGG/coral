@@ -511,6 +511,24 @@ impl Handler {
                 )
                 .await
             }
+            _ if id.starts_with("evidence_add_replay") => {
+                commands::blacklist::evidence_post::menu::handle_add_replay(
+                    ctx, component, &self.data,
+                )
+                .await
+            }
+            _ if id.starts_with("evidence_remove_replay") => {
+                commands::blacklist::evidence_post::menu::handle_remove_replay(
+                    ctx, component, &self.data,
+                )
+                .await
+            }
+            _ if id.starts_with("evidence_rsel:") => {
+                commands::blacklist::evidence_post::menu::handle_replay_removal(
+                    ctx, component, &self.data,
+                )
+                .await
+            }
             _ if id.starts_with("evidence_manage:") => {
                 commands::blacklist::evidence_post::menu::handle_manage(ctx, component, &self.data)
                     .await
@@ -679,6 +697,12 @@ impl Handler {
             }
             _ if id.starts_with("session_duels_rename_modal:") => {
                 commands::stats::duels::handle_rename_modal(ctx, modal, &self.data).await
+            }
+            _ if id.starts_with("evidence_replay_modal:") => {
+                commands::blacklist::evidence_post::menu::handle_replay_modal(
+                    ctx, modal, &self.data,
+                )
+                .await
             }
             _ if id.starts_with("evidence_media_modal:") => {
                 commands::blacklist::evidence_post::menu::handle_media_modal(ctx, modal, &self.data)

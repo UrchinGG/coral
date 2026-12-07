@@ -1,7 +1,9 @@
 use anyhow::Result;
 use serenity::all::*;
 
-use database::{EvidencePostRepository, PostStatus};
+use blacklist::{format_timestamps, parse_replay, parse_timestamps};
+use database::{EvidencePostRepository, PostReplay, PostStatus, ReplayRecordingRepository};
+use uuid::Uuid;
 
 use super::convert::{Conversion, Credit};
 use super::media::{self, current_media};
@@ -14,6 +16,13 @@ use crate::utils::discord_media::MessageMedia;
 use crate::utils::text;
 
 const STAFF_ONLY: &str = "Only staff can change evidence posts";
+const ALREADY_ADDED: &str = "You already added this replay";
+const UNREADABLE_REPLAY: &str =
+    "That replay could not be read. Paste the /replay command or the replay ID.";
+const UNREADABLE_TIMESTAMPS: &str =
+    "Could not read timestamps. Enter them as comma-separated minutes:seconds.";
+const REPLAY_MODAL: &str = "evidence_replay_modal:";
+const REPLAY_REMOVAL: &str = "evidence_rsel:";
 
 pub async fn handle_retired_button(ctx: &Context, component: &ComponentInteraction) -> Result<()> {
     interact::send_component_error(
@@ -117,6 +126,193 @@ pub async fn handle_media_modal(
         )
         .await?;
     Ok(())
+}
+
+pub async fn handle_add_replay(
+    ctx: &Context,
+    component: &ComponentInteraction,
+    data: &Data,
+) -> Result<()> {
+    if get_rank(data, component.user.id.get()).await? < AccessRank::Helper {
+        return interact::send_component_error(ctx, component, "Error", STAFF_ONLY).await;
+    }
+    let thread_id = component.channel_id.get();
+    let replay = CreateInputText::new(InputTextStyle::Short, "replay")
+        .placeholder("/replay 9f2fa87d-ed0b-471b-a2e6-cb42777beec8")
+        .min_length(1)
+        .max_length(200);
+    let timestamps = CreateInputText::new(InputTextStyle::Short, "timestamps")
+        .placeholder("0:32, 2:26")
+        .required(false)
+        .max_length(100);
+    let modal =
+        CreateModal::new(format!("{REPLAY_MODAL}{thread_id}"), "Add Replay").components(vec![
+            CreateModalComponent::Label(CreateLabel::input_text("Replay Command or ID", replay)),
+            CreateModalComponent::Label(CreateLabel::input_text(
+                "Timestamps (optional)",
+                timestamps,
+            )),
+        ]);
+    component
+        .create_response(&ctx.http, CreateInteractionResponse::Modal(modal))
+        .await?;
+    Ok(())
+}
+
+pub async fn handle_replay_modal(
+    ctx: &Context,
+    modal: &ModalInteraction,
+    data: &Data,
+) -> Result<()> {
+    let staff = modal.user.id.get();
+    if get_rank(data, staff).await? < AccessRank::Helper {
+        return interact::send_modal_error(ctx, modal, "Error", STAFF_ONLY).await;
+    }
+    let thread = modal.data.custom_id.strip_prefix(REPLAY_MODAL);
+    let Some(thread_id) = thread.and_then(|raw| raw.parse::<i64>().ok()) else {
+        return Ok(());
+    };
+    modal.defer_ephemeral(&ctx.http).await?;
+    let field = |name| interact::extract_modal_value(&modal.data.components, name);
+    let message = match add_replay(
+        ctx,
+        data,
+        thread_id,
+        &field("replay"),
+        &field("timestamps"),
+        staff,
+    )
+    .await
+    {
+        Ok(message) => message,
+        Err(e) => e.to_string(),
+    };
+    modal
+        .edit_response(
+            &ctx.http,
+            EditInteractionResponse::new()
+                .flags(MessageFlags::IS_COMPONENTS_V2)
+                .components(vec![CreateComponent::Container(CreateContainer::new(
+                    vec![text(message)],
+                ))]),
+        )
+        .await?;
+    Ok(())
+}
+
+async fn add_replay(
+    ctx: &Context,
+    data: &Data,
+    thread_id: i64,
+    replay: &str,
+    timestamps: &str,
+    staff: u64,
+) -> Result<String> {
+    let replay_id = parse_replay(replay).and_then(|replay| replay.id.parse::<Uuid>().ok());
+    let Some(replay_id) = replay_id else {
+        return Ok(UNREADABLE_REPLAY.to_string());
+    };
+    let Some(timestamps) = parse_timestamps(timestamps) else {
+        return Ok(UNREADABLE_TIMESTAMPS.to_string());
+    };
+    let added = EvidencePostRepository::new(data.db.pool())
+        .replays(thread_id)
+        .await?;
+    if added.iter().any(|replay| replay.replay_id == replay_id) {
+        return Ok(ALREADY_ADDED.to_string());
+    }
+    let replay = PostReplay {
+        replay_id,
+        timestamps: Some(format_timestamps(&timestamps)).filter(|marked| !marked.is_empty()),
+    };
+    let conversion =
+        ops::add_replays(ctx, data, thread_id, &[replay], staff, Credit::Confirmer).await?;
+    ReplayRecordingRepository::new(data.db.pool())
+        .enqueue_public(replay_id, staff as i64)
+        .await?;
+    Ok(match conversion {
+        Conversion::Converted => "Added the replay. The tag is now confirmed.".to_string(),
+        Conversion::Failed(cause) => {
+            format!("Added the replay. The tag could not be confirmed. {cause}")
+        }
+        Conversion::AlreadyConfirmed | Conversion::NotApplicable => "Added the replay.".to_string(),
+    })
+}
+
+pub async fn handle_remove_replay(
+    ctx: &Context,
+    component: &ComponentInteraction,
+    data: &Data,
+) -> Result<()> {
+    if get_rank(data, component.user.id.get()).await? < AccessRank::Helper {
+        return interact::send_component_error(ctx, component, "Error", STAFF_ONLY).await;
+    }
+    component.defer_ephemeral(&ctx.http).await?;
+    let thread_id = component.channel_id.get() as i64;
+    let replays = EvidencePostRepository::new(data.db.pool())
+        .replays(thread_id)
+        .await?;
+    let options: Vec<CreateSelectMenuOption> = replays
+        .iter()
+        .map(|replay| {
+            let id = replay.replay_id.to_string();
+            let option = CreateSelectMenuOption::new(id.clone(), id);
+            match &replay.timestamps {
+                Some(timestamps) => option.description(format!("at {timestamps}")),
+                None => option,
+            }
+        })
+        .collect();
+    if options.is_empty() {
+        return interact::edit_component(ctx, component, removed_notice()).await;
+    }
+    let select = CreateSelectMenu::new(
+        format!("{REPLAY_REMOVAL}{thread_id}"),
+        CreateSelectMenuKind::String {
+            options: options.into(),
+        },
+    )
+    .placeholder("Choose the replay to remove...");
+    let view = vec![CreateComponent::Container(CreateContainer::new(vec![
+        text("## Remove Replay"),
+        CreateContainerComponent::ActionRow(CreateActionRow::SelectMenu(select)),
+    ]))];
+    interact::edit_component(ctx, component, view).await
+}
+
+pub async fn handle_replay_removal(
+    ctx: &Context,
+    component: &ComponentInteraction,
+    data: &Data,
+) -> Result<()> {
+    if get_rank(data, component.user.id.get()).await? < AccessRank::Helper {
+        return interact::send_component_error(ctx, component, "Error", STAFF_ONLY).await;
+    }
+    let thread = component.data.custom_id.strip_prefix(REPLAY_REMOVAL);
+    let chosen = match &component.data.kind {
+        ComponentInteractionDataKind::StringSelect { values } => values.first(),
+        _ => None,
+    };
+    let (Some(thread_id), Some(replay_id)) = (
+        thread.and_then(|raw| raw.parse::<i64>().ok()),
+        chosen.and_then(|raw| raw.parse::<Uuid>().ok()),
+    ) else {
+        return Ok(());
+    };
+    component
+        .create_response(&ctx.http, CreateInteractionResponse::Acknowledge)
+        .await?;
+    let view = match ops::remove_replay(ctx, data, thread_id, replay_id).await {
+        Ok(()) => removed_notice(),
+        Err(e) => vec![interact::error_container("Error", &e.to_string())],
+    };
+    interact::edit_component(ctx, component, view).await
+}
+
+fn removed_notice() -> Vec<CreateComponent<'static>> {
+    vec![CreateComponent::Container(CreateContainer::new(vec![
+        text("Removed"),
+    ]))]
 }
 
 pub async fn add_sources(

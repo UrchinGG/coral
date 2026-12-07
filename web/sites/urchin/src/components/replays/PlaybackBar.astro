@@ -24,6 +24,7 @@ import Icon from "./Icon.astro";
           <i class="hover"></i>
           <i class="played"></i>
         </div>
+        <div id="marks" class="marks" aria-hidden="true"></div>
         <div class="head" aria-hidden="true">
           <i></i>
         </div>
@@ -211,6 +212,22 @@ import Icon from "./Icon.astro";
     opacity: 0;
     scale: var(--hover, 0) 1;
     transition: opacity var(--transition);
+  }
+
+  .marks {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+
+    & :global(i) {
+      position: absolute;
+      top: calc(var(--rail) - 5px);
+      width: 2px;
+      height: 10px;
+      margin-left: -1px;
+      border-radius: 1px;
+      background: #ff5555;
+    }
   }
 
   .head {

@@ -1,5 +1,5 @@
 use anyhow::Result;
-use blacklist::parse_replay;
+use blacklist::{format_timestamps, parse_replay, parse_timestamps};
 use serenity::all::*;
 
 use database::{ReviewRepository, ReviewStatus, VoteKind};
@@ -13,6 +13,11 @@ use super::{
 use crate::framework::Data;
 use crate::interact;
 
+const ALREADY_ADDED: &str = "You already added this replay";
+const UNREADABLE_REPLAY: &str =
+    "That replay could not be read. Paste the /replay command or the replay ID.";
+const UNREADABLE_TIMESTAMPS: &str =
+    "Could not read timestamps. Enter them as comma-separated minutes:seconds.";
 const EXPIRED_DRAFT: &str = "This draft expired. Run /tag add again to start a new one.";
 const NOT_YOURS: &str = "Only the submitter can use this.";
 const MODAL_ACTIONS: &[&str] = &["replay", "media", "evnote", "evreplay", "reason"];
@@ -132,20 +137,34 @@ pub async fn handle_modal(ctx: &Context, modal: &ModalInteraction, data: &Data) 
                 &modal.data.components,
                 "note",
             ));
-            match parse_replay(&raw) {
-                None => Some(
-                    "That replay could not be read. Paste the /replay command or the replay ID.",
-                ),
-                Some(replay) => {
-                    let existing = piece_of(&loaded, id.extra);
+            let timestamps = parse_timestamps(&interact::extract_modal_value(
+                &modal.data.components,
+                "timestamps",
+            ));
+            let existing = piece_of(&loaded, id.extra);
+            let already_added = |replay_id: &str| {
+                loaded.evidence.iter().any(|piece| {
+                    Some(piece.id) != existing.map(|existing| existing.id)
+                        && piece
+                            .replay_id
+                            .as_deref()
+                            .is_some_and(|added| added.eq_ignore_ascii_case(replay_id))
+                })
+            };
+            match (parse_replay(&raw), timestamps) {
+                (None, _) => Some(UNREADABLE_REPLAY),
+                (_, None) => Some(UNREADABLE_TIMESTAMPS),
+                (Some(replay), _) if already_added(&replay.id) => Some(ALREADY_ADDED),
+                (Some(replay), Some(timestamps)) => {
                     if let Some(existing) = existing {
                         repo.remove_evidence(existing.id).await?;
                     }
+                    let timestamps = optional(format_timestamps(&timestamps));
                     repo.add_replay(
                         review_id,
                         revision,
                         &replay.id,
-                        replay.timestamp.as_deref(),
+                        timestamps.as_deref(),
                         note.as_deref(),
                         modal.user.id.get() as i64,
                     )
@@ -265,16 +284,25 @@ async fn open_replay_modal(
     existing: Option<&database::Evidence>,
 ) -> Result<()> {
     let mut replay = CreateInputText::new(InputTextStyle::Short, "replay")
-        .placeholder("/replay 9f2fa87d-ed0b-471b-a2e6-cb42777beec8 #9d303f9d")
+        .placeholder("/replay 9f2fa87d-ed0b-471b-a2e6-cb42777beec8")
         .min_length(1)
         .max_length(200);
+    let mut timestamps = CreateInputText::new(InputTextStyle::Short, "timestamps")
+        .placeholder("0:32, 2:26")
+        .required(false)
+        .max_length(100);
     let mut note = CreateInputText::new(InputTextStyle::Short, "note")
-        .placeholder("Optional note about this replay")
         .required(false)
         .max_length(NOTE_MAX_CHARS);
     let modal_id = match existing {
         Some(piece) => {
-            replay = replay.value(render::replay_command(piece));
+            replay = replay.value(format!(
+                "/replay {}",
+                piece.replay_id.as_deref().unwrap_or_default()
+            ));
+            if let Some(marked) = render::marked_timestamps(piece) {
+                timestamps = timestamps.value(marked.to_owned());
+            }
             if let Some(existing_note) = &piece.note {
                 note = note.value(existing_note.clone());
             }
@@ -284,6 +312,7 @@ async fn open_replay_modal(
     };
     let modal = CreateModal::new(modal_id, "Add Replay Evidence").components(vec![
         CreateModalComponent::Label(CreateLabel::input_text("Replay Command or ID", replay)),
+        CreateModalComponent::Label(CreateLabel::input_text("Timestamps (optional)", timestamps)),
         CreateModalComponent::Label(CreateLabel::input_text("Note (optional)", note)),
     ]);
     component
@@ -302,7 +331,6 @@ async fn open_note_modal(
         return Ok(());
     };
     let mut note = CreateInputText::new(InputTextStyle::Short, "note")
-        .placeholder("Optional note about this file")
         .required(false)
         .max_length(NOTE_MAX_CHARS);
     if let Some(existing) = &piece.note {

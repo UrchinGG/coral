@@ -1,4 +1,4 @@
-import { $, clock } from "./dom";
+import { $, clock, h } from "./dom";
 import type { Match } from "./match";
 
 export const bindTimeline = (seek: (time: number) => void) => {
@@ -65,8 +65,17 @@ export const bindTimeline = (seek: (time: number) => void) => {
     if (!pressed) leave();
   });
 
-  return (match: Match) => {
+  return (match: Match, marks: number[]) => {
     duration = match.info.durationMs;
+    $("#marks").replaceChildren(
+      ...marks
+        .filter((time) => time <= duration)
+        .map((time) => {
+          const mark = h("i");
+          mark.style.left = `${(time / duration) * 100}%`;
+          return mark;
+        }),
+    );
     track.ariaValueMax = String(Math.round(duration));
     $("#duration").textContent = clock(duration);
     let second = -1;

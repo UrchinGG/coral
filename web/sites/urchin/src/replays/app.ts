@@ -203,7 +203,10 @@ const run = async (viewer: Viewer) => {
       session = {
         match,
         everyFrame: [
-          showTimeline(match),
+          showTimeline(
+            match,
+            input === requestedRecording ? requested.marks : [],
+          ),
           hud.show(match),
           sound.show(viewer.soundNames),
         ],
@@ -290,7 +293,9 @@ const run = async (viewer: Viewer) => {
     return open;
   }
   const suspect = match.players.find(({ suspect }) => suspect);
+  const [firstMark] = requested.marks;
   if (time !== undefined) seek(time);
+  else if (firstMark !== undefined) seekBefore(firstMark);
   if (
     player !== undefined &&
     match.players[player] &&

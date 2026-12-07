@@ -1,7 +1,9 @@
 use serenity::all::*;
 use uuid::Uuid;
 
-use database::{EvidencePost, EvidencePostRepository, Origin, PostStatus, get_locked, set_status};
+use database::{
+    EvidencePost, EvidencePostRepository, Origin, PostReplay, PostStatus, get_locked, set_status,
+};
 
 use super::convert::{self, Conversion, Credit};
 use super::media::{self, Change, EditError, EditReport, NewFile, View, edit_post};
@@ -144,7 +146,7 @@ pub async fn add_replays(
     ctx: &Context,
     data: &Data,
     thread_id: i64,
-    replays: &[Uuid],
+    replays: &[PostReplay],
     actor: u64,
     credit: Credit,
 ) -> Result<Conversion, OpError> {
@@ -220,6 +222,38 @@ pub async fn remove(
     .await?;
     tx.commit().await?;
     Ok(report)
+}
+
+pub async fn remove_replay(
+    ctx: &Context,
+    data: &Data,
+    thread_id: i64,
+    replay_id: Uuid,
+) -> Result<(), OpError> {
+    let repo = EvidencePostRepository::new(data.db.pool());
+    let post = repo.get(thread_id).await?.ok_or(OpError::NoPost)?;
+    let tx = repo.begin_locked(&post.uuid).await?;
+    if post.status == Some(PostStatus::Archived) {
+        return Err(OpError::Archived);
+    }
+    super::reopen_if_idle(ctx, thread_id).await;
+    repo.remove_replay(thread_id, replay_id).await?;
+    let username = username(data, &post).await;
+    let tag = render::tag_view(ctx, data, &post)
+        .await
+        .map_err(OpError::Database)?;
+    edit_post(
+        ctx,
+        data,
+        &post,
+        &username,
+        &tag,
+        View::Live,
+        Change::Rerender,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 pub async fn refresh_for_player(ctx: &Context, data: &Data, uuid: &str) -> Result<(), OpError> {

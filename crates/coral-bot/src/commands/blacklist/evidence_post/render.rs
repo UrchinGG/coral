@@ -1,8 +1,6 @@
 use blacklist::{EMOTE_EVIDENCE, EMOTE_NO_EVIDENCE};
+use database::{BlacklistRepository, EvidencePost, PostReplay, suspect_watch_url};
 use serenity::all::*;
-use uuid::Uuid;
-
-use database::{BlacklistRepository, EvidencePost, suspect_watch_url};
 
 use super::super::channel::{format_added_line, format_reviewed_line, format_tag_block};
 use super::FACE_FILENAME;
@@ -81,10 +79,22 @@ pub fn live(
             .label("Add Media")
             .style(ButtonStyle::Primary),
     ];
+    buttons.push(
+        CreateButton::new("evidence_add_replay")
+            .label("Add Replay")
+            .style(ButtonStyle::Primary),
+    );
     if !refs.gallery.is_empty() {
         buttons.push(
             CreateButton::new(format!("evidence_manage:{uuid}"))
                 .label("Remove Media")
+                .style(ButtonStyle::Secondary),
+        );
+    }
+    if !refs.replays.is_empty() {
+        buttons.push(
+            CreateButton::new("evidence_remove_replay")
+                .label("Remove Replay")
                 .style(ButtonStyle::Secondary),
         );
     }
@@ -112,7 +122,7 @@ pub fn archived(username: &str, uuid: &str, refs: &Refs) -> Vec<CreateComponent<
 
 pub struct Refs {
     pub gallery: Vec<String>,
-    pub replays: Vec<Uuid>,
+    pub replays: Vec<PostReplay>,
     pub face: String,
 }
 
@@ -153,14 +163,34 @@ fn header_emote(refs: &Refs) -> &'static str {
     }
 }
 
-fn replay_rows(replays: &[Uuid], uuid: &str) -> Vec<CreateContainerComponent<'static>> {
+fn replay_rows(replays: &[PostReplay], uuid: &str) -> Vec<CreateContainerComponent<'static>> {
     replays
         .iter()
         .map(|replay| {
-            let replay_id = replay.to_string();
-            watch_row(format!("`/replay {replay_id}`"), &replay_id, uuid)
+            let replay_id = replay.replay_id.to_string();
+            let timestamps = replay.timestamps.as_deref();
+            let block = replay_block(&format!("/replay {replay_id}"), None, timestamps);
+            watch_row(block, &replay_id, uuid, timestamps)
         })
         .collect()
+}
+
+pub fn replay_block(command: &str, note: Option<&str>, timestamps: Option<&str>) -> String {
+    let mut lines = vec![match timestamps {
+        Some(timestamps) => format!("`{command}` ({timestamps})"),
+        None => format!("`{command}`"),
+    }];
+    if let Some(note) = note {
+        lines.push(format!("> {}", sanitize_reason(note)));
+    }
+    lines.join("\n")
+}
+
+pub fn replay_label(command: &str, timestamps: Option<&str>) -> String {
+    match timestamps {
+        Some(timestamps) => format!("`{command}` at {timestamps}"),
+        None => format!("`{command}`"),
+    }
 }
 
 fn gallery(files: &[String]) -> Option<CreateContainerComponent<'static>> {
@@ -184,13 +214,15 @@ pub fn watch_row(
     line: String,
     replay_id: &str,
     suspect_uuid: &str,
+    timestamps: Option<&str>,
 ) -> CreateContainerComponent<'static> {
     CreateContainerComponent::Section(CreateSection::new(
         vec![CreateSectionComponent::TextDisplay(CreateTextDisplay::new(
             line,
         ))],
         CreateSectionAccessory::Button(
-            CreateButton::new_link(suspect_watch_url(replay_id, suspect_uuid)).label(WATCH_LABEL),
+            CreateButton::new_link(suspect_watch_url(replay_id, suspect_uuid, timestamps))
+                .label(WATCH_LABEL),
         ),
     ))
 }

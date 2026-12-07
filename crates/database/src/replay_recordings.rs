@@ -43,9 +43,19 @@ pub struct ReplayRecordingRepository<'a> {
     pool: &'a PgPool,
 }
 
-pub fn suspect_watch_url(replay_id: &str, suspect_uuid: &str) -> String {
+pub fn suspect_watch_url(replay_id: &str, suspect_uuid: &str, timestamps: Option<&str>) -> String {
+    let seconds: Vec<String> = timestamps
+        .and_then(blacklist::parse_timestamps)
+        .unwrap_or_default()
+        .iter()
+        .map(u32::to_string)
+        .collect();
+    let marked = match seconds.is_empty() {
+        true => String::new(),
+        false => format!("&t={}", seconds.join(",")),
+    };
     format!(
-        "{WATCH_PAGE}?id={replay_id}&suspect={}",
+        "{WATCH_PAGE}?id={replay_id}&suspect={}{marked}",
         suspect_uuid.replace('-', "")
     )
 }
@@ -97,6 +107,22 @@ impl<'a> ReplayRecordingRepository<'a> {
         .execute(self.pool)
         .await?;
         Ok(inserted.rows_affected() == 1)
+    }
+
+    pub async fn enqueue_public(
+        &self,
+        replay_id: Uuid,
+        requested_by: i64,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO replay_recordings (replay_id, requested_by, public) VALUES ($1, $2, TRUE)
+             ON CONFLICT (replay_id) DO UPDATE SET public = TRUE",
+        )
+        .bind(replay_id)
+        .bind(requested_by)
+        .execute(self.pool)
+        .await?;
+        Ok(())
     }
 
     pub async fn enqueue_from_reviews(

@@ -13,6 +13,11 @@ export const requested = {
   player: params.has("player") ? Number(params.get("player")) : undefined,
   chat: params.get("chat") === "1",
   autoplay: params.get("autoplay") === "1",
+  marks: (params.get("t") ?? "")
+    .split(",")
+    .filter(Boolean)
+    .map((seconds) => Number(seconds) * 1000)
+    .filter(Number.isFinite),
   suspect: params
     .get("suspect")
     ?.replaceAll("-", "")
@@ -31,6 +36,9 @@ const linked = (link?: SourceLink) => {
     url.searchParams.set(name, value);
   }
   if (requested.suspect) url.searchParams.set("suspect", requested.suspect);
+  if (requested.marks.length) {
+    url.searchParams.set("t", requested.marks.map((ms) => ms / 1000).join(","));
+  }
   return url;
 };
 

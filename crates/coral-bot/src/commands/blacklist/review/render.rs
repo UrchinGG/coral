@@ -12,7 +12,7 @@ use database::{
 };
 
 use super::super::channel::{format_ign, format_tag_block};
-use super::super::evidence_post::render::watch_row;
+use super::super::evidence_post::render::{replay_block, replay_label, watch_row};
 use super::community::{ADD, DISMISS};
 use super::{
     EVIDENCE_VOTES_NEEDED, Loaded, REVIEW_TAGS, REVISION_VOTES_NEEDED, custom_id, custom_id_with,
@@ -629,7 +629,9 @@ fn replay_rows(
         .filter(|e| e.kind == EvidenceKind::Replay)
         .map(|piece| {
             let replay_id = piece.replay_id.as_deref().unwrap_or_default();
-            watch_row(piece_line(piece), replay_id, suspect_uuid)
+            let timestamps = marked_timestamps(piece);
+            let block = replay_block(&replay_command(piece), piece.note.as_deref(), timestamps);
+            watch_row(block, replay_id, suspect_uuid, timestamps)
         })
         .collect()
 }
@@ -658,16 +660,27 @@ fn piece_line(piece: &Evidence) -> String {
 }
 
 fn replay_line(piece: &Evidence) -> String {
-    let command = replay_command(piece);
-    with_note(format!("- `{command}`"), piece.note.as_deref())
+    let label = replay_label(&replay_command(piece), marked_timestamps(piece));
+    with_note(format!("- {label}"), piece.note.as_deref())
 }
 
 pub fn replay_command(piece: &Evidence) -> String {
     Replay {
         id: piece.replay_id.clone().unwrap_or_default(),
-        timestamp: piece.replay_ts.clone(),
+        timestamp: piece.replay_ts.clone().filter(|code| is_hypixel_code(code)),
     }
     .format_command()
+}
+
+pub fn marked_timestamps(piece: &Evidence) -> Option<&str> {
+    piece
+        .replay_ts
+        .as_deref()
+        .filter(|timestamps| !is_hypixel_code(timestamps))
+}
+
+fn is_hypixel_code(timestamp: &str) -> bool {
+    timestamp.starts_with('#')
 }
 
 fn with_note(line: String, note: Option<&str>) -> String {

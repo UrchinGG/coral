@@ -3,7 +3,7 @@ use blacklist::lookup as lookup_tag;
 use serenity::all::*;
 
 use database::{
-    BlacklistRepository, ConfirmState, Evidence, EvidenceKind, EvidencePostRepository,
+    BlacklistRepository, ConfirmState, Evidence, EvidenceKind, EvidencePostRepository, PostReplay,
     ReplayRecordingRepository, Review, ReviewGuideRepository, ReviewRepository,
 };
 use uuid::Uuid;
@@ -266,15 +266,23 @@ async fn live_evidence(data: &Data, review: &Review) -> Result<Vec<Evidence>> {
     Ok(repo.evidence(review.id, revision.revision).await?)
 }
 
-async fn recorded_replays(data: &Data, evidence: &[Evidence]) -> Result<Vec<Uuid>> {
-    let cited: Vec<Uuid> = evidence
+async fn recorded_replays(data: &Data, evidence: &[Evidence]) -> Result<Vec<PostReplay>> {
+    let cited: Vec<PostReplay> = evidence
         .iter()
         .filter(|e| e.kind == EvidenceKind::Replay)
-        .filter_map(|e| e.replay_id.as_deref()?.parse().ok())
+        .filter_map(|e| {
+            Some(PostReplay {
+                replay_id: e.replay_id.as_deref()?.parse().ok()?,
+                timestamps: super::render::marked_timestamps(e).map(str::to_owned),
+            })
+        })
         .collect();
-    Ok(ReplayRecordingRepository::new(data.db.pool())
-        .ready_among(&cited)
-        .await?)
+    let ids: Vec<Uuid> = cited.iter().map(|replay| replay.replay_id).collect();
+    let ready = ReplayRecordingRepository::new(data.db.pool())
+        .ready_among(&ids)
+        .await?;
+    let recorded = |replay: &PostReplay| ready.contains(&replay.replay_id);
+    Ok(cited.into_iter().filter(recorded).collect())
 }
 
 async fn media_sources(

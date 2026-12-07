@@ -77,6 +77,12 @@ struct PostRow {
     created_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct PostReplay {
+    pub replay_id: Uuid,
+    pub timestamps: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct EvidencePost {
     pub thread_id: i64,
@@ -196,9 +202,9 @@ impl<'a> EvidencePostRepository<'a> {
         Ok(row.map(EvidencePost::from))
     }
 
-    pub async fn replays(&self, thread_id: i64) -> Result<Vec<Uuid>, sqlx::Error> {
-        sqlx::query_scalar(
-            "SELECT replay_id FROM evidence_post_replays WHERE thread_id = $1
+    pub async fn replays(&self, thread_id: i64) -> Result<Vec<PostReplay>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT replay_id, timestamps FROM evidence_post_replays WHERE thread_id = $1
              ORDER BY added_at, replay_id",
         )
         .bind(thread_id)
@@ -206,15 +212,34 @@ impl<'a> EvidencePostRepository<'a> {
         .await
     }
 
-    pub async fn add_replays(&self, thread_id: i64, replays: &[Uuid]) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "INSERT INTO evidence_post_replays (thread_id, replay_id)
-             SELECT $1, UNNEST($2::uuid[]) ON CONFLICT DO NOTHING",
+    pub async fn add_replays(
+        &self,
+        thread_id: i64,
+        replays: &[PostReplay],
+    ) -> Result<u64, sqlx::Error> {
+        let ids: Vec<Uuid> = replays.iter().map(|replay| replay.replay_id).collect();
+        let timestamps: Vec<Option<String>> = replays
+            .iter()
+            .map(|replay| replay.timestamps.clone())
+            .collect();
+        let added = sqlx::query(
+            "INSERT INTO evidence_post_replays (thread_id, replay_id, timestamps)
+             SELECT $1, * FROM UNNEST($2::uuid[], $3::text[]) ON CONFLICT DO NOTHING",
         )
         .bind(thread_id)
-        .bind(replays)
+        .bind(ids)
+        .bind(timestamps)
         .execute(self.pool)
         .await?;
+        Ok(added.rows_affected())
+    }
+
+    pub async fn remove_replay(&self, thread_id: i64, replay_id: Uuid) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM evidence_post_replays WHERE thread_id = $1 AND replay_id = $2")
+            .bind(thread_id)
+            .bind(replay_id)
+            .execute(self.pool)
+            .await?;
         Ok(())
     }
 
@@ -385,10 +410,27 @@ mod tests {
         })
         .await
         .unwrap();
-        let replay = Uuid::from_u128(unique() as u128);
-        repo.add_replays(thread_id, &[replay]).await.unwrap();
-        repo.add_replays(thread_id, &[replay]).await.unwrap();
-        assert_eq!(repo.replays(thread_id).await.unwrap(), [replay]);
+        let replay = PostReplay {
+            replay_id: Uuid::from_u128(unique() as u128),
+            timestamps: Some("0:32, 2:26".to_owned()),
+        };
+        assert_eq!(
+            repo.add_replays(thread_id, &[replay.clone()])
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            repo.add_replays(thread_id, &[replay.clone()])
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(repo.replays(thread_id).await.unwrap(), [replay.clone()]);
+        repo.remove_replay(thread_id, replay.replay_id)
+            .await
+            .unwrap();
+        assert_eq!(repo.replays(thread_id).await.unwrap(), []);
     }
 
     #[tokio::test]

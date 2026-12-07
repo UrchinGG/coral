@@ -4,6 +4,7 @@ const COLOR_RED: u32 = 0xFF0000;
 const COLOR_ORANGE: u32 = 0xFFA500;
 const COLOR_PURPLE: u32 = 0xAF00AF;
 const COLOR_GRAY: u32 = 0xC0C0C0;
+const MAX_TIMESTAMPS: usize = 10;
 
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct TagDefinition {
@@ -157,6 +158,35 @@ pub fn parse_replay(input: &str) -> Option<Replay> {
     Some(Replay { id, timestamp })
 }
 
+pub fn parse_timestamps(input: &str) -> Option<Vec<u32>> {
+    let mut seconds = input
+        .split([',', ' '])
+        .filter(|moment| !moment.is_empty())
+        .map(parse_timestamp)
+        .collect::<Option<Vec<u32>>>()?;
+    seconds.sort_unstable();
+    seconds.dedup();
+    (seconds.len() <= MAX_TIMESTAMPS).then_some(seconds)
+}
+
+pub fn format_timestamps(seconds: &[u32]) -> String {
+    let moments: Vec<String> = seconds
+        .iter()
+        .map(|moment| format!("{}:{:02}", moment / 60, moment % 60))
+        .collect();
+    moments.join(", ")
+}
+
+fn parse_timestamp(moment: &str) -> Option<u32> {
+    let (minutes, seconds) = moment.split_once(':')?;
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    if !digits(minutes) || minutes.len() > 3 || !digits(seconds) || seconds.len() != 2 {
+        return None;
+    }
+    let seconds: u32 = seconds.parse().ok().filter(|seconds| *seconds < 60)?;
+    Some(minutes.parse::<u32>().ok()? * 60 + seconds)
+}
+
 fn is_dashed_uuid(s: &str) -> bool {
     s.len() == 36 && {
         let parts: Vec<&str> = s.split('-').collect();
@@ -177,6 +207,18 @@ mod tests {
         for tag in ALL_TAGS {
             assert!(lookup(tag.name).is_some(), "lookup failed for {}", tag.name);
         }
+    }
+
+    #[test]
+    fn timestamps_are_minutes_and_seconds_in_order() {
+        assert_eq!(parse_timestamps("2:26, 00:32  2:26"), Some(vec![32, 146]));
+        assert_eq!(parse_timestamps(""), Some(vec![]));
+        assert_eq!(format_timestamps(&[32, 146, 3605]), "0:32, 2:26, 60:05");
+        for unreadable in ["1:5", "1:60", "#9d303f9d", "7:48-7:58", "90", "1:2:03"] {
+            assert_eq!(parse_timestamps(unreadable), None, "{unreadable}");
+        }
+        let many = vec!["0:01"; MAX_TIMESTAMPS + 1].join(",");
+        assert_eq!(parse_timestamps(&many), Some(vec![1]));
     }
 
     #[test]

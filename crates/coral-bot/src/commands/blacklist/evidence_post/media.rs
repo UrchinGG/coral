@@ -2,8 +2,7 @@ use std::collections::HashMap;
 
 use serenity::all::*;
 
-use database::{EvidencePost, EvidencePostRepository};
-use uuid::Uuid;
+use database::{EvidencePost, EvidencePostRepository, PostReplay};
 
 use super::render::{self, Refs, TagView};
 use super::{FACE_FILENAME, face_attachment};
@@ -175,7 +174,7 @@ struct Page<'a> {
     view: View,
     username: &'a str,
     tag: &'a TagView,
-    replays: &'a [Uuid],
+    replays: &'a [PostReplay],
 }
 
 fn render_view(

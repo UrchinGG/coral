@@ -46,8 +46,8 @@ pub use delta::session_delta;
 pub use developer_keys::{DeveloperKey, DeveloperKeyRepository, permissions};
 pub use discord_cache::{CachedDiscordUsername, DiscordUsernameCacheRepository};
 pub use evidence_posts::{
-    EvidencePost, EvidencePostRepository, NewPost, Origin, PendingTag, PostStatus, get_locked,
-    lock_player, set_pending, set_status,
+    EvidencePost, EvidencePostRepository, NewPost, Origin, PendingTag, PostReplay, PostStatus,
+    get_locked, lock_player, set_pending, set_status,
 };
 pub use flag_dismissals::{FlagDismissal, FlagDismissalRepository};
 pub use guild_cache::GuildCacheRepository;
