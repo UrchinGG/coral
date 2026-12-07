@@ -1,16 +1,18 @@
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use database::ReplayRecording;
 use replay_recorder::schedule::{
     Covered, GAP_MARGIN_MS, Gap, HANDOVER_MS, MIN_JOIN_MS, Stretch, chain, choose_split, uncovered,
 };
-use replay_recorder::{Control, Failure, FailureCode, Recording, Remote, Segment, TimedPacket};
+use replay_recorder::{
+    Control, Coverage, Failure, FailureCode, Recording, Remote, Segment, TimedPacket,
+};
+use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
-const FREE_FOR: Duration = Duration::from_secs(12);
-const UNCLAIMED_FOR: Duration = Duration::from_secs(120);
+pub const UNCLAIMED_FOR: Duration = Duration::from_secs(120);
 const MAX_RETRIES: u32 = 3;
 pub const INCOMPLETE: &str = "Parts of the replay could not be recorded.";
 const BOT_STOPPED: &str = "The bot stopped before recording.";
@@ -18,8 +20,9 @@ const CLOCK_STEP_MS: u32 = 1_000;
 
 #[derive(Default)]
 pub struct Splitting {
+    pub changed: Arc<Notify>,
     replays: Mutex<HashMap<Uuid, Shared>>,
-    free: Mutex<HashMap<i64, Free>>,
+    free_ranks: Mutex<HashMap<i64, String>>,
 }
 
 pub struct Assignment {
@@ -27,6 +30,7 @@ pub struct Assignment {
     pub stretch: u32,
     pub segment: Segment,
     pub control: Control,
+    pub coverage: watch::Receiver<Option<Coverage>>,
 }
 
 pub enum Progress {
@@ -44,11 +48,6 @@ pub struct Recorded {
 pub struct Pieces {
     pub in_order: Vec<Vec<TimedPacket>>,
     pub duration_ms: u32,
-}
-
-struct Free {
-    rank: String,
-    until: Instant,
 }
 
 struct Shared {
@@ -98,20 +97,18 @@ impl Splitting {
             to_ms: None,
         };
         let assignment = shared.start(account_id, whole, None);
-        self.free().remove(&account_id);
+        self.leave(account_id);
         self.replays().insert(recording.replay_id, shared);
         assignment
     }
 
+    pub fn leave(&self, account_id: i64) {
+        self.free_ranks().remove(&account_id);
+    }
+
     pub fn help(&self, account_id: i64, rank: &str) -> Option<Assignment> {
-        let now = Instant::now();
-        let mut free = self.free();
-        free.retain(|_, bot| bot.until > now);
-        let asking = Free {
-            rank: rank.to_owned(),
-            until: now + FREE_FOR,
-        };
-        free.insert(account_id, asking);
+        let mut free = self.free_ranks();
+        free.insert(account_id, rank.to_owned());
         let mut replays = self.replays();
         let abandoned = replays
             .values_mut()
@@ -128,7 +125,7 @@ impl Splitting {
             .filter_map(|shared| {
                 let duration_ms = shared.known_duration()?;
                 let stretches = shared.planned();
-                let able = |bot: &&Free| shared.recording.may_be_opened_by(&bot.rank);
+                let able = |rank: &&String| shared.recording.may_be_opened_by(rank);
                 let free_bots = free.values().filter(able).count() as u32;
                 let split = choose_split(&stretches, duration_ms, free_bots)?;
                 let remaining = stretches[split.stretch].remaining_ms(duration_ms);
@@ -167,6 +164,7 @@ impl Splitting {
                 shared.end_stretch(relieved, Some(corrected_ms + HANDOVER_MS));
             }
         }
+        self.changed.notify_waiters();
     }
 
     pub fn finish(&self, replay_id: Uuid, stretch: u32, recording: Option<Recording>) {
@@ -238,6 +236,7 @@ impl Splitting {
             Some(gap) if shared.abandoned.is_empty() && shared.retries < MAX_RETRIES => {
                 shared.retries += 1;
                 shared.abandoned.push(gap);
+                self.changed.notify_waiters();
                 Progress::Recording
             }
             _ if !shared.abandoned.is_empty() && waited < UNCLAIMED_FOR => Progress::Recording,
@@ -271,8 +270,10 @@ impl Splitting {
         })
     }
 
-    fn free(&self) -> MutexGuard<'_, HashMap<i64, Free>> {
-        self.free.lock().unwrap_or_else(PoisonError::into_inner)
+    fn free_ranks(&self) -> MutexGuard<'_, HashMap<i64, String>> {
+        self.free_ranks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn replays(&self) -> MutexGuard<'_, HashMap<Uuid, Shared>> {
@@ -283,6 +284,7 @@ impl Splitting {
 impl Shared {
     fn start(&mut self, account_id: i64, gap: Gap, stops_at_ms: Option<u32>) -> Assignment {
         let (control, remote) = Control::remote();
+        let coverage = remote.coverage.clone();
         self.stretches_started += 1;
         self.stretches.push(Running {
             id: self.stretches_started,
@@ -302,6 +304,7 @@ impl Shared {
                 end_ms: stops_at_ms,
             },
             control,
+            coverage,
         }
     }
 

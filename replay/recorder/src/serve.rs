@@ -18,14 +18,14 @@ use replay_recorder::{
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use tokio::time::{MissedTickBehavior, interval, sleep};
+use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 use uuid::Uuid;
 
-use crate::splitting::{Assignment, INCOMPLETE, Progress, Splitting};
+use crate::splitting::{Assignment, INCOMPLETE, Progress, Splitting, UNCLAIMED_FOR};
 use crate::vault::Vault;
 
 const POOL: PoolSettings = PoolSettings {
-    max_connections: 4,
+    max_connections: 5,
     acquire_timeout: Duration::from_secs(10),
     statement_timeout: Duration::from_secs(5),
     application_name: "coral-recorder",
@@ -47,13 +47,13 @@ const SWEEP_EVERY_TICKS: u32 = 15;
 const REVIEW_WINDOW_DAYS: i32 = 3;
 const WAITING_PER_SUBMITTER: i64 = 5;
 const ABANDONED_AFTER_HOURS: i32 = 3;
-const QUEUE_POLL: Duration = Duration::from_secs(5);
+const WORK_CHANNEL: &str = "recorder_work";
+const LISTEN_AGAIN: Duration = Duration::from_secs(5);
 const DAILY_WINDOW_HOURS: i32 = 24;
 const DAILY_RECORDINGS: i64 = 60;
 const DAILY_CAP_RECHECK: Duration = Duration::from_secs(600);
 const RETRY_DELAYS_SECONDS: [f64; 3] = [5.0, 20.0, 60.0];
 const UNRANKED: &str = "none";
-const SHARED_POLL: Duration = Duration::from_secs(1);
 const PLAYER_UUID_VERSION: u128 = 4;
 const UUID_VERSION_SHIFT: u32 = 76;
 const UUID_VERSION_MASK: u128 = 0xf;
@@ -77,6 +77,11 @@ struct CoralApi {
     key: String,
 }
 
+struct LeavesOnDrop<'a> {
+    splitting: &'a Splitting,
+    account_id: i64,
+}
+
 enum Refusal {
     Stop(String),
     Reject(String),
@@ -89,6 +94,7 @@ pub async fn serve(server: String) -> Outcome<()> {
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     service.queue().requeue_all_recording().await?;
     service.store_missing_players().await?;
+    tokio::spawn(service.clone().watch_for_work());
     let mut ticks = 0u32;
     loop {
         ticker.tick().await;
@@ -98,7 +104,6 @@ pub async fn serve(server: String) -> Outcome<()> {
             eprintln!("could not sweep the recording queue: {error}");
         }
         ticks = ticks.wrapping_add(1);
-        service.splitting.hand_over();
         if let Err(error) = service.publish_progress().await {
             eprintln!("could not publish recording progress: {error}");
         }
@@ -161,6 +166,34 @@ impl Service {
 
     fn queue(&self) -> ReplayRecordingRepository<'_> {
         ReplayRecordingRepository::new(self.database.pool())
+    }
+
+    async fn watch_for_work(self: Arc<Self>) {
+        loop {
+            if let Err(error) = self.wake_on_work().await {
+                eprintln!("could not listen for recording work: {error}");
+            }
+            sleep(LISTEN_AGAIN).await;
+        }
+    }
+
+    async fn wake_on_work(&self) -> Outcome<()> {
+        let mut listener = self.database.listen(WORK_CHANNEL).await?;
+        loop {
+            let queue = self.queue();
+            queue
+                .enqueue_from_reviews(REVIEW_WINDOW_DAYS, WAITING_PER_SUBMITTER)
+                .await?;
+            self.splitting.changed.notify_waiters();
+            let retry_due = queue
+                .seconds_until_next_retry()
+                .await?
+                .map(Duration::from_secs_f64);
+            tokio::select! {
+                notified = listener.try_recv() => { notified?; }
+                _ = sleep(retry_due.unwrap_or_default()), if retry_due.is_some() => {}
+            }
+        }
     }
 
     async fn sweep(&self) -> Outcome<()> {
@@ -365,6 +398,10 @@ impl Service {
         jobs: mpsc::Sender<Job>,
         mut states: watch::Receiver<BotState>,
     ) -> Outcome<()> {
+        let _leaves = LeavesOnDrop {
+            splitting: &self.splitting,
+            account_id: id,
+        };
         loop {
             if states
                 .wait_for(|state| *state == BotState::Ready)
@@ -373,8 +410,12 @@ impl Service {
             {
                 return std::future::pending().await;
             }
+            let changed = self.splitting.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
             let queue = self.queue();
             if queue.started_recently(id, DAILY_WINDOW_HOURS).await? >= DAILY_RECORDINGS {
+                self.splitting.leave(id);
                 sleep(DAILY_CAP_RECHECK).await;
                 continue;
             }
@@ -393,7 +434,12 @@ impl Service {
                 None => match self.splitting.help(id, &rank) {
                     Some(assignment) => assignment,
                     None => {
-                        sleep(QUEUE_POLL).await;
+                        tokio::select! {
+                            _ = changed => {}
+                            _ = states.wait_for(|state| *state != BotState::Ready) => {
+                                self.splitting.leave(id);
+                            }
+                        }
                         continue;
                     }
                 },
@@ -414,19 +460,34 @@ impl Service {
             stretch,
             segment,
             control,
+            mut coverage,
         } = assignment;
-        let (done, finished) = oneshot::channel();
+        let (done, mut finished) = oneshot::channel();
         let job = Job {
             segment,
             control,
             done,
         };
         let sent = jobs.send(job).await.is_ok();
-        let recording = finished.await.ok().filter(|_| sent);
+        let mut reached = (false, false);
+        let recording = loop {
+            tokio::select! {
+                recording = &mut finished => break recording.ok().filter(|_| sent),
+                Ok(()) = coverage.changed() => {
+                    let playing = *coverage.borrow_and_update();
+                    let corrected = playing.and_then(|playing| playing.corrected_clock_ms);
+                    let now = (playing.is_some(), corrected.is_some());
+                    if std::mem::replace(&mut reached, now) != now {
+                        self.splitting.hand_over();
+                    }
+                }
+            }
+        };
         let failure = recording
             .as_ref()
             .map(|recording| recording.failure.clone());
         self.splitting.finish(replay_id, stretch, recording);
+        self.splitting.hand_over();
         failure
     }
 
@@ -441,8 +502,11 @@ impl Service {
     async fn finish_shared(&self, claimed: &ReplayRecording, rank: &str) -> Outcome<()> {
         let replay_id = claimed.replay_id;
         let failure = loop {
+            let changed = self.splitting.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
             match self.splitting.progress(replay_id) {
-                Progress::Recording => sleep(SHARED_POLL).await,
+                Progress::Recording => drop(timeout(UNCLAIMED_FOR, changed).await),
                 Progress::Complete => break None,
                 Progress::Failed(failure) => break Some(failure),
             }
@@ -557,6 +621,12 @@ impl Service {
             .await
             .map_err(unavailable)?;
         Ok(session.identity)
+    }
+}
+
+impl Drop for LeavesOnDrop<'_> {
+    fn drop(&mut self) {
+        self.splitting.leave(self.account_id);
     }
 }
 

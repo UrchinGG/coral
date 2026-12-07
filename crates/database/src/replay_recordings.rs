@@ -260,6 +260,15 @@ impl<'a> ReplayRecordingRepository<'a> {
         Ok(requeued.rows_affected())
     }
 
+    pub async fn seconds_until_next_retry(&self) -> Result<Option<f64>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT EXTRACT(EPOCH FROM MIN(retry_at) - NOW())::float8
+             FROM replay_recordings WHERE state = 'queued' AND retry_at > NOW()",
+        )
+        .fetch_one(self.pool)
+        .await
+    }
+
     pub async fn requeue_all_recording(&self) -> Result<u64, sqlx::Error> {
         let requeued = sqlx::query(
             "UPDATE replay_recordings SET state = 'queued', account_id = NULL
@@ -646,6 +655,27 @@ mod tests {
             .await
             .unwrap();
         accounts.remove_account(account.id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn queueing_a_replay_notifies_the_recorder() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let _whole_queue = QUEUE.lock().await;
+        let mut listener = sqlx::postgres::PgListener::connect_with(&pool)
+            .await
+            .unwrap();
+        listener.listen("recorder_work").await.unwrap();
+        let repo = ReplayRecordingRepository::new(&pool);
+        let replay = Uuid::new_v4();
+        repo.enqueue(replay, 44, false).await.unwrap();
+        let heard = tokio::time::timeout(std::time::Duration::from_secs(5), listener.recv());
+        assert!(heard.await.unwrap().is_ok());
+        repo.requeue(replay, "", 30.0, None).await.unwrap();
+        let wait = repo.seconds_until_next_retry().await.unwrap().unwrap();
+        assert!((25.0..=30.0).contains(&wait));
+        repo.mark_failed(replay, "").await.unwrap();
     }
 
     #[tokio::test]
