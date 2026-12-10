@@ -25,11 +25,21 @@ export interface DevKey {
   created_at: string;
 }
 
+export interface HypixelCalls {
+  kind: string;
+  today: number;
+  week: number;
+}
+
 export interface WasteStanding {
   allowance: number;
   refill_per_day: number;
   spent: number;
+  peak_spent: number;
+  peak_days: number;
+  strikes: number;
   blocked_until: string | null;
+  hypixel_calls: HypixelCalls[];
 }
 
 export interface Budget {
@@ -174,6 +184,36 @@ export function blocksPanel(state: BlockState, change: Change) {
         className: "dim",
         textContent: `refills ${FORMATS.number(waste.refill_per_day)} a day`,
       }),
+    ),
+    row(
+      "Waste peak",
+      `${FORMATS.number(waste.peak_spent)} of ${FORMATS.number(waste.allowance)}`,
+      el("span", {
+        className: "dim",
+        textContent: `last ${waste.peak_days} days`,
+      }),
+    ),
+    ...(waste.strikes > 0
+      ? [
+          row(
+            "Waste strikes",
+            `${waste.strikes}`,
+            el("span", {
+              className: "dim",
+              textContent: "each block lasts twice as long as the last",
+            }),
+          ),
+        ]
+      : []),
+    ...waste.hypixel_calls.map((calls) =>
+      row(
+        `Hypixel calls, ${calls.kind} key`,
+        `${FORMATS.number(calls.today)} today`,
+        el("span", {
+          className: "dim",
+          textContent: `${FORMATS.number(calls.week)} in 7 days`,
+        }),
+      ),
     ),
   );
 }

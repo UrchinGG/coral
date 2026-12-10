@@ -27,6 +27,7 @@ import Admin from "@/layouts/Admin.astro";
     </section>
     <div class="seg" data-windows></div>
     <div data-upstream></div>
+    <div class="stack" data-callers></div>
     <p class="muted" data-status></p>
     <div class="stack" data-extensions></div>
   </div>
@@ -35,18 +36,39 @@ import Admin from "@/layouts/Admin.astro";
 <script>
   import { API } from "@/lib/paths";
   import { load } from "@/lib/api";
-  import { el } from "@/lib/dom";
+  import { el, panel, row, widePanel } from "@/lib/dom";
   import { renderView, type ExtensionView } from "@/lib/extension";
   import { FORMATS } from "@/lib/format";
   import { fillTab } from "@/lib/tabbar";
   import { WINDOWS, upstream } from "@/lib/traffic";
+  import { refLink, type Ref } from "@/lib/refs";
+  import { can, session } from "@/lib/session";
 
   interface Upstream {
     series: { requests: number; errors: number }[];
     capacity: { used: number; limit: number } | null;
   }
 
+  interface HypixelCallers {
+    kinds: {
+      kind: string;
+      callers: { account: Ref; today: number; week: number }[];
+    }[];
+  }
+
+  interface WastePeaks {
+    allowance: number;
+    days: number;
+    peaks: number[];
+  }
+
   const WARN_SHARE = 0.9;
+  const NO_LABELS = { discord: {}, minecraft: {} };
+  const PERCENTILES: [string, number][] = [
+    ["Median peak", 0.5],
+    ["90th percentile", 0.9],
+    ["99th percentile", 0.99],
+  ];
   const root = document.getElementById("hypixel")!;
   const part = (name: string) =>
     root.querySelector<HTMLElement>(`[data-${name}]`)!;
@@ -96,6 +118,75 @@ import Admin from "@/layouts/Admin.astro";
   }
 
   drawUpstream();
+
+  function callersPanel({ kind, callers }: HypixelCallers["kinds"][number]) {
+    return widePanel(
+      `Hypixel calls, ${kind} keys`,
+      ...callers.map((caller) =>
+        row(
+          refLink(caller.account, NO_LABELS),
+          `${FORMATS.number(caller.today)} today`,
+          el("span", {
+            className: "dim",
+            textContent: `${FORMATS.number(caller.week)} in 7 days`,
+          }),
+        ),
+      ),
+    );
+  }
+
+  function percentile(sorted: number[], share: number) {
+    return sorted[
+      Math.min(sorted.length - 1, Math.floor(sorted.length * share))
+    ];
+  }
+
+  function peaksPanel({ allowance, days, peaks }: WastePeaks) {
+    if (!peaks.length)
+      return panel(
+        "Waste peaks",
+        row("Keys", `No key has wasted a Hypixel call in ${days} days`),
+      );
+    const share = (value: number) =>
+      `${FORMATS.number(Math.round(value))} (${Math.round((value / allowance) * 100)}%)`;
+    return panel(
+      "Waste peaks",
+      row(
+        "Keys",
+        FORMATS.number(peaks.length),
+        el("span", {
+          className: "dim",
+          textContent: `peak allowance spend over ${days} days, allowance ${FORMATS.number(allowance)}`,
+        }),
+      ),
+      ...PERCENTILES.map(([label, at]) =>
+        row(label, share(percentile(peaks, at))),
+      ),
+      row("Highest", share(peaks[peaks.length - 1])),
+      row(
+        "Over half",
+        FORMATS.number(peaks.filter((peak) => peak >= allowance / 2).length),
+      ),
+      row(
+        "Blocked",
+        FORMATS.number(peaks.filter((peak) => peak >= allowance).length),
+      ),
+    );
+  }
+
+  session().then(async (viewer) => {
+    if (!can(viewer, "key_limits_write")) return;
+    const [callers, peaks] = await Promise.all([
+      load<HypixelCallers>("/traffic/hypixel-callers"),
+      load<WastePeaks>("/traffic/waste-peaks"),
+    ]);
+    part("callers").replaceChildren(
+      peaksPanel(peaks),
+      ...callers.kinds
+        .filter(({ callers }) => callers.length)
+        .map(callersPanel),
+    );
+  });
 
   async function show(id: string, holder: HTMLElement) {
     const run = async (action: string, input: Record<string, unknown>) => {
