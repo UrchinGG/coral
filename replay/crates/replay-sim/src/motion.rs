@@ -6,7 +6,9 @@ use replay_model::{MoveKind, Moves, Player};
 use crate::{SWING_MS, TICK_MS, since, wrap};
 
 const WHOLE_TICK_MS: u32 = TICK_MS as u32;
-const LERP_TICKS: f32 = 3.0;
+const LOOK_LERP_TICKS: f32 = 3.0;
+const LONGEST_MOVING_GAP_MS: u32 = 4 * WHOLE_TICK_MS;
+const STEP_AFTER_REST_MS: u32 = 2 * WHOLE_TICK_MS;
 const MAX_TWIST: f32 = 75f32.to_radians();
 const CATCH_UP_TWIST: f32 = 50f32.to_radians();
 const WALKING: f32 = 0.0025;
@@ -31,7 +33,8 @@ pub struct Life {
 
 struct Motion {
     now: Tick,
-    target: Vec3,
+    from: Vec3,
+    from_ms: u32,
     target_yaw: f32,
     target_pitch: f32,
     remaining: f32,
@@ -73,16 +76,24 @@ fn simulate(
     swings: &[u32],
 ) -> Vec<Tick> {
     let mut motion = Motion::spawn(moves, range.start);
-    let mut pending = range.skip(1).peekable();
+    let mut pending = range.clone().skip(1).peekable();
+    let mut ahead = range
+        .skip(1)
+        .filter(|&index| carries_position(moves.kind[index]))
+        .peekable();
     (0..=last.saturating_sub(start) / WHOLE_TICK_MS + 1)
         .map(|tick| {
             let now = start + tick * WHOLE_TICK_MS;
             while let Some(index) = pending.next_if(|&index| moves.t[index] <= now) {
                 motion.receive(moves, index);
             }
+            while ahead.next_if(|&index| moves.t[index] <= now).is_some() {}
+            let next = ahead
+                .peek()
+                .map(|&index| (moves.t[index], Vec3::from(moves.pos[index])));
             let swinging =
                 since(swings, now as f32).is_some_and(|elapsed| elapsed < SWING_MS as f32);
-            motion.tick(swinging)
+            motion.tick(now, next, swinging)
         })
         .collect()
 }
@@ -110,7 +121,29 @@ impl Tick {
     }
 }
 
+fn carries_position(kind: MoveKind) -> bool {
+    !matches!(kind, MoveKind::Look | MoveKind::HeadLook)
+}
+
 impl Motion {
+    fn position_at(&self, ms: u32, next: Option<(u32, Vec3)>) -> Vec3 {
+        let Some((next_ms, next_position)) = next else {
+            return self.from;
+        };
+        let gap = next_ms - self.from_ms;
+        let glide = if gap <= LONGEST_MOVING_GAP_MS {
+            gap
+        } else {
+            STEP_AFTER_REST_MS
+        };
+        let begun = next_ms - glide;
+        if ms <= begun {
+            return self.from;
+        }
+        self.from
+            .lerp(next_position, (ms - begun) as f32 / glide as f32)
+    }
+
     fn spawn(moves: &Moves, index: usize) -> Motion {
         let position = Vec3::from(moves.pos[index]);
         let yaw = moves.yaw[index];
@@ -125,7 +158,8 @@ impl Motion {
                 limb_swing: 0.0,
                 limb_amount: 0.0,
             },
-            target: position,
+            from: position,
+            from_ms: moves.t[index],
             target_yaw: yaw,
             target_pitch: pitch,
             remaining: 0.0,
@@ -145,21 +179,25 @@ impl Motion {
             return;
         }
         let looked = kind != MoveKind::Relative;
-        self.target = moves.pos[index].into();
+        if carries_position(kind) {
+            self.from = moves.pos[index].into();
+            self.from_ms = moves.t[index];
+        }
         self.target_yaw = if looked { moves.yaw[index] } else { now.yaw };
         self.target_pitch = if looked {
             moves.pitch[index]
         } else {
             now.pitch
         };
-        self.remaining = LERP_TICKS;
+        self.remaining = LOOK_LERP_TICKS;
     }
 
-    fn tick(&mut self, swinging: bool) -> Tick {
+    fn tick(&mut self, ms: u32, next: Option<(u32, Vec3)>, swinging: bool) -> Tick {
+        let position = self.position_at(ms, next);
         let now = &mut self.now;
         let previous = now.position;
+        now.position = position;
         if self.remaining > 0.0 {
-            now.position += (self.target - now.position) / self.remaining;
             now.yaw += wrap(self.target_yaw - now.yaw) / self.remaining;
             now.pitch += (self.target_pitch - now.pitch) / self.remaining;
             self.remaining -= 1.0;
@@ -181,5 +219,38 @@ impl Motion {
         now.limb_amount += ((step.length() * 4.0).min(1.0) - now.limb_amount) * 0.4;
         now.limb_swing += now.limb_amount;
         *now
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn walk(samples: &[(u32, f32)]) -> Vec<Tick> {
+        let mut moves = Moves::default();
+        for (index, &(t, x)) in samples.iter().enumerate() {
+            moves.t.push(t);
+            moves.pos.push([x, 64.0, 0.0]);
+            moves.yaw.push(0.0);
+            moves.pitch.push(0.0);
+            moves.head_yaw.push(0.0);
+            moves.kind.push(if index == 0 {
+                MoveKind::Spawn
+            } else {
+                MoveKind::Relative
+            });
+        }
+        simulate(&moves, 0..samples.len(), 0, samples.last().unwrap().0, &[])
+    }
+
+    #[test]
+    fn a_player_is_drawn_where_each_position_sample_puts_them() {
+        let ticks = walk(&[(0, 0.0), (100, 0.4), (200, 0.6), (700, 0.8)]);
+        let x = |ms: usize| ticks[ms / 50].position.x;
+
+        assert_eq!([x(0), x(100), x(200), x(700)], [0.0, 0.4, 0.6, 0.8]);
+        assert_eq!(x(50), 0.2);
+        assert_eq!([x(400), x(600)], [0.6, 0.6]);
+        assert!((x(650) - 0.7).abs() < 1e-6);
     }
 }
