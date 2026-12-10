@@ -24,6 +24,21 @@ const SUMMARY_SQL: &str = "SELECT count(*) AS lookups,
      FROM api_request_subject
      WHERE member_id = $1 AND key_kind = $4 AND ts >= $2 AND ts < $3";
 
+const SHARED_IP_MEMBERS: i64 = 3;
+
+const ALTS_SQL: &str = "WITH ips AS (
+        SELECT DISTINCT ip FROM api_request_log
+        WHERE member_id = $1 AND ts >= $2 AND ts < $3 AND ip IS NOT NULL
+     ), seen AS (
+        SELECT n.ip, n.member_id FROM api_request_log n JOIN ips USING (ip)
+        WHERE n.ts >= $3 AND n.member_id <> $1 AND n.key_kind = $4
+        GROUP BY 1, 2
+     ), unshared AS (
+        SELECT ip FROM seen GROUP BY ip HAVING count(*) <= $5
+     )
+     SELECT DISTINCT s.member_id, m.discord_id
+     FROM seen s JOIN unshared USING (ip) JOIN members m ON m.id = s.member_id";
+
 const BUCKETS_SQL: &str =
     "SELECT floor(extract(epoch FROM ts - $2) / $5)::int8 AS bucket, count(*) AS lookups
      FROM api_request_subject
@@ -59,17 +74,65 @@ struct LookupSummary {
 }
 
 #[derive(FromRow)]
+struct Alt {
+    member_id: i64,
+    discord_id: i64,
+}
+
+#[derive(FromRow)]
 struct LookupBucket {
     bucket: i64,
     lookups: i64,
 }
 
 pub async fn flags(pool: &PgPool, redis: &RedisPool) -> Result<Vec<Flag>, AdminError> {
-    Ok(blocked_accounts(pool, redis)
-        .await?
+    let blocked = blocked_accounts(pool, redis).await?;
+    let alts = try_join_all(
+        blocked
+            .iter()
+            .map(|(block, discord_id)| alt_flags(pool, *block, *discord_id)),
+    )
+    .await?;
+    Ok(blocked
         .into_iter()
         .map(|(block, discord_id)| waste_flag(block, discord_id))
+        .chain(alts.into_iter().flatten())
         .collect())
+}
+
+async fn alt_flags(pool: &PgPool, block: Block, discord_id: i64) -> Result<Vec<Flag>, AdminError> {
+    let alts: Vec<Alt> = sqlx::query_as(ALTS_SQL)
+        .bind(block.member_id)
+        .bind(block.blocked_at - LOOKBACK)
+        .bind(block.blocked_at)
+        .bind(KeyKind::Personal.label())
+        .bind(SHARED_IP_MEMBERS)
+        .fetch_all(pool)
+        .await
+        .context("find keys calling from the IPs of a key blocked for waste")?;
+    Ok(alts
+        .into_iter()
+        .map(|alt| alt_flag(&block, discord_id, alt))
+        .collect())
+}
+
+fn alt_flag(block: &Block, discord_id: i64, alt: Alt) -> Flag {
+    Flag::new(
+        FlagKind::Waste,
+        FlagLevel::Warning,
+        format!("{}:alt:{}", flag_key(block), alt.member_id),
+        "Personal key calling from an IP that a key blocked for wasting Hypixel calls used in the day before its block".into(),
+    )
+    .with_refs(vec![
+        EntityRef::Account {
+            discord_id: alt.discord_id,
+            member_id: Some(alt.member_id),
+        },
+        EntityRef::Account {
+            discord_id,
+            member_id: Some(block.member_id),
+        },
+    ])
 }
 
 pub async fn blocked_keys(
@@ -222,6 +285,38 @@ mod tests {
                 discord_id: 42,
                 member_id: Some(7)
             }]
+        );
+    }
+
+    #[test]
+    fn an_alt_names_itself_then_the_blocked_account() {
+        let block = Block {
+            member_id: 7,
+            blocked_at: Utc.with_ymd_and_hms(2026, 11, 2, 14, 5, 0).unwrap(),
+            until: Utc.with_ymd_and_hms(2026, 11, 9, 14, 5, 0).unwrap(),
+        };
+        let flag = alt_flag(
+            &block,
+            42,
+            Alt {
+                member_id: 8,
+                discord_id: 43,
+            },
+        );
+        assert_eq!(flag.key, "waste:7:1793628300:alt:8");
+        assert_eq!(flag.level, FlagLevel::Warning);
+        assert_eq!(
+            flag.refs,
+            vec![
+                EntityRef::Account {
+                    discord_id: 43,
+                    member_id: Some(8)
+                },
+                EntityRef::Account {
+                    discord_id: 42,
+                    member_id: Some(7)
+                },
+            ]
         );
     }
 
