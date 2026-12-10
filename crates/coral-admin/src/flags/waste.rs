@@ -120,7 +120,7 @@ async fn blocked_key(
             member_id: Some(block.member_id),
         },
         blocked_at: block.blocked_at,
-        until: block.until(),
+        until: block.until,
         summary,
         series: fill_series(&buckets),
     })
@@ -185,7 +185,7 @@ fn waste_flag(block: Block, discord_id: i64) -> Flag {
         flag_key(&block),
         format!(
             "Personal key blocked until {}: its lookups made {} Hypixel calls on offline players that found nothing, faster than the {} a day it is allowed",
-            block.until().format(UNTIL_FORMAT),
+            block.until.format(UNTIL_FORMAT),
             grouped(ALLOWANCE as i64),
             grouped(REFILL_PER_DAY as i64),
         ),
@@ -207,6 +207,7 @@ mod tests {
         let block = Block {
             member_id: 7,
             blocked_at: Utc.with_ymd_and_hms(2026, 11, 2, 14, 5, 0).unwrap(),
+            until: Utc.with_ymd_and_hms(2026, 11, 9, 14, 5, 0).unwrap(),
         };
         let flag = waste_flag(block, 42);
         assert_eq!(flag.key, "waste:7:1793628300");

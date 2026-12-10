@@ -64,6 +64,6 @@ async fn usage_of(
         .context("read the key's waste block")?;
     Ok(Usage {
         spent,
-        blocked_until: block.map(|block| block.until()),
+        blocked_until: block.map(|block| block.until),
     })
 }

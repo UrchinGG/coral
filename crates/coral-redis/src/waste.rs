@@ -7,10 +7,13 @@ use redis::aio::ConnectionManager;
 pub const ALLOWANCE: f64 = 500.0;
 pub const REFILL_PER_DAY: f64 = 2_500.0;
 pub const BLOCK_FOR: TimeDelta = TimeDelta::days(7);
+pub const MAX_BLOCK: TimeDelta = TimeDelta::weeks(8);
+pub const STRIKES_FOR: TimeDelta = TimeDelta::days(90);
 
 const SECS_PER_DAY: f64 = 86_400.0;
 const ALLOWANCE_PREFIX: &str = "waste:allowance:personal:";
 const BLOCK_PREFIX: &str = "waste:block:personal:";
+const STRIKE_PREFIX: &str = "waste:strikes:personal:";
 
 static CHARGE: LazyLock<redis::Script> = LazyLock::new(|| {
     redis::Script::new(
@@ -27,10 +30,14 @@ static CHARGE: LazyLock<redis::Script> = LazyLock::new(|| {
             return 0
         end
         redis.call('DEL', KEYS[1])
-        if redis.call('SET', KEYS[2], now, 'EX', ARGV[4], 'NX') then
-            return 1
+        if redis.call('EXISTS', KEYS[2]) == 1 then
+            return 0
         end
-        return 0
+        local strikes = redis.call('INCR', KEYS[3])
+        redis.call('EXPIRE', KEYS[3], ARGV[6])
+        local block_for = math.floor(math.min(ARGV[4] * 2 ^ (strikes - 1), ARGV[5]))
+        redis.call('SET', KEYS[2], now .. ':' .. (now + block_for), 'EX', block_for)
+        return 1
         ",
     )
 });
@@ -45,6 +52,7 @@ pub enum Charge {
 pub struct Block {
     pub member_id: i64,
     pub blocked_at: DateTime<Utc>,
+    pub until: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,8 +62,19 @@ pub struct Allowance {
 }
 
 impl Block {
-    pub fn until(&self) -> DateTime<Utc> {
-        self.blocked_at + BLOCK_FOR
+    fn parse(member_id: i64, raw: &str) -> Option<Self> {
+        let (blocked_at, until) = match raw.split_once(':') {
+            Some((at, until)) => (at.parse().ok()?, until.parse().ok()?),
+            None => {
+                let at: i64 = raw.parse().ok()?;
+                (at, at + BLOCK_FOR.num_seconds())
+            }
+        };
+        Some(Self {
+            member_id,
+            blocked_at: DateTime::from_timestamp(blocked_at, 0)?,
+            until: DateTime::from_timestamp(until, 0)?,
+        })
     }
 }
 
@@ -67,10 +86,13 @@ pub async fn charge(
     let blocked: i64 = CHARGE
         .key(allowance_key(member_id))
         .key(block_key(member_id))
+        .key(strike_key(member_id))
         .arg(now.timestamp())
         .arg(ALLOWANCE)
         .arg(refill_per_second())
         .arg(BLOCK_FOR.num_seconds())
+        .arg(MAX_BLOCK.num_seconds())
+        .arg(STRIKES_FOR.num_seconds())
         .invoke_async(conn)
         .await?;
     Ok(match blocked {
@@ -87,13 +109,13 @@ pub async fn block(
     conn: &mut ConnectionManager,
     member_id: i64,
 ) -> redis::RedisResult<Option<Block>> {
-    let blocked_at: Option<i64> = conn.get(block_key(member_id)).await?;
-    Ok(blocked_at
-        .and_then(|at| DateTime::from_timestamp(at, 0))
-        .map(|blocked_at| Block {
-            member_id,
-            blocked_at,
-        }))
+    let raw: Option<String> = conn.get(block_key(member_id)).await?;
+    Ok(raw.and_then(|raw| Block::parse(member_id, &raw)))
+}
+
+pub async fn strikes(conn: &mut ConnectionManager, member_id: i64) -> redis::RedisResult<i64> {
+    let strikes: Option<i64> = conn.get(strike_key(member_id)).await?;
+    Ok(strikes.unwrap_or(0))
 }
 
 pub async fn blocks(conn: &mut ConnectionManager) -> redis::RedisResult<Vec<Block>> {
@@ -101,16 +123,11 @@ pub async fn blocks(conn: &mut ConnectionManager) -> redis::RedisResult<Vec<Bloc
     if keys.is_empty() {
         return Ok(Vec::new());
     }
-    let blocked_at: Vec<Option<i64>> = conn.mget(&keys).await?;
+    let raw: Vec<Option<String>> = conn.mget(&keys).await?;
     Ok(keys
         .iter()
-        .zip(blocked_at)
-        .filter_map(|(key, at)| {
-            Some(Block {
-                member_id: key.strip_prefix(BLOCK_PREFIX)?.parse().ok()?,
-                blocked_at: DateTime::from_timestamp(at?, 0)?,
-            })
-        })
+        .zip(raw)
+        .filter_map(|(key, raw)| Block::parse(key.strip_prefix(BLOCK_PREFIX)?.parse().ok()?, &raw?))
         .collect())
 }
 
@@ -196,6 +213,10 @@ fn block_key(member_id: i64) -> String {
     format!("{BLOCK_PREFIX}{member_id}")
 }
 
+fn strike_key(member_id: i64) -> String {
+    format!("{STRIKE_PREFIX}{member_id}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,6 +238,45 @@ mod tests {
             0.0
         );
         assert_eq!(drained(None, None, start), 0.0);
+    }
+
+    #[test]
+    fn blocks_from_before_strikes_last_the_old_week() {
+        let block = Block::parse(7, "1000").unwrap();
+        assert_eq!(block.blocked_at.timestamp(), 1000);
+        assert_eq!(block.until, block.blocked_at + BLOCK_FOR);
+        let block = Block::parse(7, "1000:5000").unwrap();
+        assert_eq!(block.until.timestamp(), 5000);
+        assert_eq!(Block::parse(7, "nonsense"), None);
+    }
+
+    async fn spend_allowance(conn: &mut ConnectionManager, member: i64) -> Charge {
+        let now = Utc::now();
+        let mut last = Charge::Within;
+        for _ in 0..ALLOWANCE as i64 {
+            last = charge(conn, member, now).await.unwrap();
+        }
+        last
+    }
+
+    async fn forget_strikes(conn: &mut ConnectionManager, member: i64) {
+        let _: i64 = conn.del(strike_key(member)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn each_block_lasts_twice_as_long_as_the_last() {
+        let Some(mut conn) = test_conn().await else {
+            return;
+        };
+        let member = fresh_member();
+        for (strike, weeks) in [(1, 1), (2, 2), (3, 4), (4, 8), (5, 8)] {
+            assert_eq!(spend_allowance(&mut conn, member).await, Charge::Blocked);
+            let block = block(&mut conn, member).await.unwrap().unwrap();
+            assert_eq!(block.until - block.blocked_at, TimeDelta::weeks(weeks));
+            assert_eq!(strikes(&mut conn, member).await.unwrap(), strike);
+            assert!(lift(&mut conn, member).await.unwrap());
+        }
+        forget_strikes(&mut conn, member).await;
     }
 
     fn fresh_member() -> i64 {
@@ -256,6 +316,7 @@ mod tests {
         assert!(lift(&mut conn, member).await.unwrap());
         assert_eq!(block(&mut conn, member).await.unwrap(), None);
         assert!(!is_blocked(&mut conn, member).await.unwrap());
+        forget_strikes(&mut conn, member).await;
     }
 
     #[tokio::test]
