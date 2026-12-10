@@ -32,6 +32,7 @@ mod sync_jobs;
 mod sync_sources;
 mod tag_notices;
 mod tag_ops;
+mod tag_sources;
 mod transfer;
 mod wrapped;
 
@@ -82,5 +83,8 @@ pub use sync_jobs::{GuildSyncJob, GuildSyncJobRepository};
 pub use sync_sources::{CachedSourceValue, NewSyncSource, SyncSource, SyncSourceRepository};
 pub use tag_notices::{PendingTagNotice, TagNoticeRepository};
 pub use tag_ops::{TagOp, TagOpError};
+pub use tag_sources::{
+    AddedTag, TagSource, TagSourceRepository, UntrackedEstimate, busiest_window, median_gap,
+};
 pub use transfer::{TransferError, TransferOutcome, TransferPreview, TransferRepository};
 pub use wrapped::*;
