@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Days, TimeDelta, Utc};
 use redis::AsyncCommands;
 use redis::aio::ConnectionManager;
 
@@ -9,11 +10,13 @@ pub const REFILL_PER_DAY: f64 = 2_500.0;
 pub const BLOCK_FOR: TimeDelta = TimeDelta::days(7);
 pub const MAX_BLOCK: TimeDelta = TimeDelta::weeks(8);
 pub const STRIKES_FOR: TimeDelta = TimeDelta::days(90);
+pub const PEAK_DAYS: u64 = 30;
 
 const SECS_PER_DAY: f64 = 86_400.0;
 const ALLOWANCE_PREFIX: &str = "waste:allowance:personal:";
 const BLOCK_PREFIX: &str = "waste:block:personal:";
 const STRIKE_PREFIX: &str = "waste:strikes:personal:";
+const PEAK_PREFIX: &str = "waste:peak:personal:";
 
 static CHARGE: LazyLock<redis::Script> = LazyLock::new(|| {
     redis::Script::new(
@@ -24,6 +27,11 @@ static CHARGE: LazyLock<redis::Script> = LazyLock::new(|| {
         local spent = tonumber(redis.call('HGET', KEYS[1], 'spent')) or 0
         local at = tonumber(redis.call('HGET', KEYS[1], 'at')) or now
         spent = math.max(0, spent - (now - at) * refill) + 1
+        local peak = tonumber(redis.call('HGET', KEYS[4], ARGV[7])) or 0
+        if spent > peak then
+            redis.call('HSET', KEYS[4], ARGV[7], math.min(spent, allowance))
+            redis.call('EXPIRE', KEYS[4], ARGV[8])
+        end
         if spent < allowance then
             redis.call('HSET', KEYS[1], 'spent', spent, 'at', now)
             redis.call('EXPIRE', KEYS[1], math.ceil(spent / refill))
@@ -87,12 +95,15 @@ pub async fn charge(
         .key(allowance_key(member_id))
         .key(block_key(member_id))
         .key(strike_key(member_id))
+        .key(peak_key(now))
         .arg(now.timestamp())
         .arg(ALLOWANCE)
         .arg(refill_per_second())
         .arg(BLOCK_FOR.num_seconds())
         .arg(MAX_BLOCK.num_seconds())
         .arg(STRIKES_FOR.num_seconds())
+        .arg(member_id)
+        .arg(peak_keep_secs())
         .invoke_async(conn)
         .await?;
     Ok(match blocked {
@@ -116,6 +127,36 @@ pub async fn block(
 pub async fn strikes(conn: &mut ConnectionManager, member_id: i64) -> redis::RedisResult<i64> {
     let strikes: Option<i64> = conn.get(strike_key(member_id)).await?;
     Ok(strikes.unwrap_or(0))
+}
+
+pub async fn peak_of(
+    conn: &mut ConnectionManager,
+    member_id: i64,
+    now: DateTime<Utc>,
+) -> redis::RedisResult<f64> {
+    let mut pipe = redis::pipe();
+    for key in peak_keys(now) {
+        pipe.hget(key, member_id);
+    }
+    let days: Vec<Option<f64>> = pipe.query_async(conn).await?;
+    Ok(days.into_iter().flatten().fold(0.0, f64::max))
+}
+
+pub async fn peaks(
+    conn: &mut ConnectionManager,
+    now: DateTime<Utc>,
+) -> redis::RedisResult<HashMap<i64, f64>> {
+    let mut pipe = redis::pipe();
+    for key in peak_keys(now) {
+        pipe.hgetall(key);
+    }
+    let days: Vec<HashMap<i64, f64>> = pipe.query_async(conn).await?;
+    let mut peaks: HashMap<i64, f64> = HashMap::new();
+    for (member, spent) in days.into_iter().flatten() {
+        let peak = peaks.entry(member).or_insert(0.0);
+        *peak = peak.max(spent);
+    }
+    Ok(peaks)
 }
 
 pub async fn blocks(conn: &mut ConnectionManager) -> redis::RedisResult<Vec<Block>> {
@@ -217,6 +258,21 @@ fn strike_key(member_id: i64) -> String {
     format!("{STRIKE_PREFIX}{member_id}")
 }
 
+fn peak_key(at: DateTime<Utc>) -> String {
+    format!("{PEAK_PREFIX}{}", at.format("%Y%m%d"))
+}
+
+fn peak_keys(now: DateTime<Utc>) -> Vec<String> {
+    (0..PEAK_DAYS)
+        .filter_map(|back| now.checked_sub_days(Days::new(back)))
+        .map(peak_key)
+        .collect()
+}
+
+fn peak_keep_secs() -> i64 {
+    (PEAK_DAYS as i64 + 1) * 86_400
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,6 +317,29 @@ mod tests {
 
     async fn forget_strikes(conn: &mut ConnectionManager, member: i64) {
         let _: i64 = conn.del(strike_key(member)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_peak_spend_of_the_day_is_kept() {
+        let Some(mut conn) = test_conn().await else {
+            return;
+        };
+        let member = fresh_member();
+        let now = Utc::now();
+        for _ in 0..40 {
+            charge(&mut conn, member, now).await.unwrap();
+        }
+        let later = now + TimeDelta::hours(6);
+        charge(&mut conn, member, later).await.unwrap();
+        assert_eq!(peak_of(&mut conn, member, later).await.unwrap(), 40.0);
+        assert_eq!(
+            peaks(&mut conn, later).await.unwrap().get(&member),
+            Some(&40.0)
+        );
+        lift(&mut conn, member).await.unwrap();
+        for day in [now, later] {
+            let _: i64 = conn.hdel(peak_key(day), member).await.unwrap();
+        }
     }
 
     #[tokio::test]
