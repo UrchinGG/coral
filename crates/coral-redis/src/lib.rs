@@ -1,4 +1,5 @@
 mod events;
+pub mod hypixel_calls;
 pub mod minecraft_session;
 pub mod minute_history;
 mod pool;

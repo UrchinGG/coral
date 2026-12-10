@@ -14,6 +14,7 @@ database = { path = "../database" }
 blacklist = { path = "../blacklist" }
 coral-redis = { path = "../coral-redis" }
 reqlog.workspace = true
+moka = { version = "0.12", features = ["future"] }
 
 axum.workspace = true
 tower.workspace = true

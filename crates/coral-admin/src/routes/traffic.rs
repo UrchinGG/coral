@@ -90,6 +90,24 @@ pub fn router() -> Router<AppState> {
         .route("/routes", get(traffic_routes))
         .route("/callers", get(traffic_callers))
         .route("/upstream", get(upstream_traffic))
+        .route("/hypixel-callers", get(hypixel_callers))
+        .route("/waste-peaks", get(waste_peaks))
+}
+
+async fn hypixel_callers(
+    State(state): State<AppState>,
+) -> Result<Json<crate::waste::HypixelCallers>, AdminError> {
+    Ok(Json(
+        crate::waste::hypixel_callers(state.db.pool(), &state.redis, Utc::now()).await?,
+    ))
+}
+
+async fn waste_peaks(
+    State(state): State<AppState>,
+) -> Result<Json<crate::waste::WastePeaks>, AdminError> {
+    Ok(Json(
+        crate::waste::waste_peaks(&state.redis, Utc::now()).await?,
+    ))
 }
 
 async fn traffic_summary(

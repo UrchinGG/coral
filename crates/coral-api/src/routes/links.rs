@@ -17,7 +17,7 @@ use redis::AsyncCommands;
 use crate::auth::{AuthenticatedMember, DeveloperKeyAuth, InternalAuth};
 use crate::cache::spawn_snapshot_store;
 use crate::error::{ApiError, ErrorResponse};
-use crate::routes::player::{resolve_identifier, resolve_player_data};
+use crate::routes::player::{PlayerData, resolve_identifier, resolve_player_data};
 use crate::state::AppState;
 
 const VERIFY_HOST: &str = "link.urchin.gg";
@@ -414,10 +414,14 @@ async fn check_social(
         .await
         .ok_or_else(|| ApiError::NotFound("Discord user not found".into()))?;
     let (uuid, name_hint) = resolve_identifier(state, player).await?;
-    let (data, stale) = resolve_player_data(state, &uuid, Some(Duration::zero())).await?;
+    let PlayerData {
+        data,
+        stale,
+        fetched,
+    } = resolve_player_data(state, &uuid, Some(Duration::zero())).await?;
     let data = data.ok_or_else(|| ApiError::NotFound("player has no Hypixel profile".into()))?;
     if !stale {
-        spawn_snapshot_store(state, &uuid, &data, name_hint.clone());
+        spawn_snapshot_store(state, &uuid, &data, name_hint.clone(), fetched);
     }
     if !shows_discord(&data, &discord_name) {
         return Err(if stale {

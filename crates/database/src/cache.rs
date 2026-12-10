@@ -201,6 +201,21 @@ impl<'a> CacheRepository<'a> {
         .map(Option::flatten)
     }
 
+    pub async fn check_state(
+        &self,
+        uuid: &str,
+    ) -> Result<Option<(DateTime<Utc>, Option<DateTime<Utc>>)>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT p.checked_at,
+                    (SELECT s.timestamp FROM player_snapshots s
+                      WHERE s.uuid = p.uuid ORDER BY s.timestamp DESC LIMIT 1)
+             FROM players p WHERE p.uuid = $1 AND p.checked_at IS NOT NULL",
+        )
+        .bind(uuid)
+        .fetch_optional(self.pool)
+        .await
+    }
+
     pub async fn get_latest_non_migration_timestamp(
         &self,
         uuid: &str,

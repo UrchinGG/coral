@@ -158,7 +158,11 @@ import { page } from "@/lib/paths";
     allowance: 0,
     refill_per_day: 0,
     spent: 0,
+    peak_spent: 0,
+    peak_days: 0,
+    strikes: 0,
     blocked_until: null,
+    hypixel_calls: [],
   };
   const root = document.getElementById("member-page")!;
   const part = <T extends HTMLElement>(name: string) =>
