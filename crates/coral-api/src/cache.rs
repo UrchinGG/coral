@@ -12,7 +12,12 @@ use crate::waste::{calling_personal_key, charge_wasted_call};
 const SNAPSHOT_SOURCE: &str = "api";
 
 const GUILD_REFRESH_AGE_MINUTES: i64 = 5;
-const BACKGROUND_FRESH_MINUTES: i64 = 10;
+const MIN_FRESH: Duration = Duration::minutes(10);
+const MAX_FRESH: Duration = Duration::hours(6);
+const QUIET_SHARE: i32 = 4;
+const REFRESH_CLAIM: Duration = Duration::seconds(30);
+const NOT_ON_HYPIXEL_FRESH: Duration = Duration::hours(1);
+const REFRESH_CLAIM_PREFIX: &str = "refresh:claim:";
 
 pub fn parse_cache_age(raw: &str) -> Result<Duration, ApiError> {
     let invalid = || {
@@ -108,7 +113,7 @@ pub fn spawn_background_refresh(state: &AppState, uuid: &str) {
     let personal_key = calling_personal_key();
     let (state, uuid) = (state.clone(), uuid.to_string());
     tokio::spawn(async move {
-        if is_fresh(&state, &uuid).await {
+        if !claim_refresh(&state, &uuid).await || is_fresh(&state, &uuid).await {
             return;
         }
         let Ok(player) = hypixel.get_player(&uuid).await else {
@@ -119,7 +124,10 @@ pub fn spawn_background_refresh(state: &AppState, uuid: &str) {
                 let stored = store_player_snapshot(&state, &uuid, &data, None).await;
                 wasted_on_offline_player(&data, stored)
             }
-            None => true,
+            None => {
+                hold_refresh(&state, &uuid, NOT_ON_HYPIXEL_FRESH).await;
+                true
+            }
         };
         if wasted {
             charge_wasted_call(&state, personal_key).await;
@@ -186,13 +194,48 @@ fn belongs_to_another_player(uuid: &str, data: &Value) -> bool {
 }
 
 async fn is_fresh(state: &AppState, uuid: &str) -> bool {
-    let cutoff = Utc::now() - Duration::minutes(BACKGROUND_FRESH_MINUTES);
-    matches!(
-        CacheRepository::new(state.db.pool())
-            .last_checked(uuid)
-            .await,
-        Ok(Some(checked)) if checked > cutoff
-    )
+    match CacheRepository::new(state.db.pool())
+        .check_state(uuid)
+        .await
+    {
+        Ok(Some((checked, changed))) => Utc::now() - checked < fresh_for(checked, changed),
+        _ => false,
+    }
+}
+
+fn fresh_for(checked: DateTime<Utc>, changed: Option<DateTime<Utc>>) -> Duration {
+    changed.map_or(MIN_FRESH, |changed| {
+        ((checked - changed) / QUIET_SHARE).clamp(MIN_FRESH, MAX_FRESH)
+    })
+}
+
+async fn claim_refresh(state: &AppState, uuid: &str) -> bool {
+    redis::cmd("SET")
+        .arg(refresh_claim_key(uuid))
+        .arg(1)
+        .arg("EX")
+        .arg(REFRESH_CLAIM.num_seconds())
+        .arg("NX")
+        .query_async::<Option<String>>(&mut state.redis.connection())
+        .await
+        .map_or(true, |set| set.is_some())
+}
+
+async fn hold_refresh(state: &AppState, uuid: &str, hold: Duration) {
+    let held: redis::RedisResult<()> = redis::cmd("SET")
+        .arg(refresh_claim_key(uuid))
+        .arg(1)
+        .arg("EX")
+        .arg(hold.num_seconds())
+        .query_async(&mut state.redis.connection())
+        .await;
+    if let Err(e) = held {
+        tracing::warn!("failed to hold off refreshing {uuid}: {e}");
+    }
+}
+
+fn refresh_claim_key(uuid: &str) -> String {
+    format!("{REFRESH_CLAIM_PREFIX}{uuid}")
 }
 
 async fn count_snapshot(
@@ -263,6 +306,21 @@ mod tests {
         assert!(!wasted_on_offline_player(&online, unchanged()));
         assert!(!wasted_on_offline_player(&hidden, unchanged()));
         assert!(!wasted_on_offline_player(&offline, None));
+    }
+
+    #[test]
+    fn players_quiet_for_longer_are_refreshed_less_often() {
+        let checked = Utc::now();
+        assert_eq!(fresh_for(checked, None), MIN_FRESH);
+        assert_eq!(fresh_for(checked, Some(checked)), MIN_FRESH);
+        assert_eq!(
+            fresh_for(checked, Some(checked - Duration::hours(2))),
+            Duration::minutes(30)
+        );
+        assert_eq!(
+            fresh_for(checked, Some(checked - Duration::days(3))),
+            MAX_FRESH
+        );
     }
 
     #[test]
