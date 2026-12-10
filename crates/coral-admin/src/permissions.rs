@@ -85,6 +85,8 @@ const ROUTES: &[(Option<Method>, &str, Permission)] = &[
     ),
     (GET, "/accounts/*/limits", Permission::KeyLimitsWrite),
     (GET, "/accounts/*/waste", Permission::KeyLimitsWrite),
+    (GET, "/traffic/hypixel-callers", Permission::KeyLimitsWrite),
+    (GET, "/traffic/waste-peaks", Permission::KeyLimitsWrite),
     (POST, "/accounts/*/limits/reset", Permission::KeyLimitsWrite),
     (
         DELETE,
@@ -237,6 +239,10 @@ mod tests {
         assert_eq!(needs(Method::PUT, "/moderation/rules"), AccessRank::Admin);
         assert_eq!(
             needs(Method::DELETE, "/accounts/1/waste-block"),
+            AccessRank::Admin
+        );
+        assert_eq!(
+            needs(Method::GET, "/traffic/hypixel-callers"),
             AccessRank::Admin
         );
     }
