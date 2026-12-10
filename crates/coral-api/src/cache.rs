@@ -1,8 +1,10 @@
 use chrono::{DateTime, Duration, Utc};
 use clients::{ClientError, HypixelClient};
+use coral_redis::hypixel_calls::Caller;
 use coral_redis::minute_history::{CHANGED_SNAPSHOTS, FIRST_SNAPSHOTS, SNAPSHOT_HISTORY};
 use database::{CacheRepository, GuildCacheRepository, GuildCurrentRepository, SnapshotResult};
 use redis::aio::ConnectionManager;
+use reqlog::current_caller;
 use serde_json::Value;
 
 use crate::error::ApiError;
@@ -116,10 +118,13 @@ pub fn spawn_background_refresh(state: &AppState, uuid: &str) {
         if !claim_refresh(&state, &uuid).await || is_fresh(&state, &uuid).await {
             return;
         }
-        let Ok(player) = hypixel.get_player(&uuid).await else {
+        let Ok(fetched) = hypixel.fetch_player(&uuid).await else {
             return;
         };
-        let wasted = match player {
+        if fetched.cached {
+            return;
+        }
+        let wasted = match fetched.value {
             Some(data) => {
                 let stored = store_player_snapshot(&state, &uuid, &data, None).await;
                 wasted_on_offline_player(&data, stored)
@@ -135,8 +140,14 @@ pub fn spawn_background_refresh(state: &AppState, uuid: &str) {
     });
 }
 
-pub fn spawn_snapshot_store(state: &AppState, uuid: &str, data: &Value, username: Option<String>) {
-    let personal_key = calling_personal_key();
+pub fn spawn_snapshot_store(
+    state: &AppState,
+    uuid: &str,
+    data: &Value,
+    username: Option<String>,
+    fetched: bool,
+) {
+    let personal_key = calling_personal_key().filter(|_| fetched);
     let (state, uuid, data) = (state.clone(), uuid.to_string(), data.clone());
     tokio::spawn(async move {
         let stored = store_player_snapshot(&state, &uuid, &data, username.as_deref()).await;
@@ -151,7 +162,10 @@ pub async fn refresh_player_cache(
     uuid: &str,
     username: Option<&str>,
 ) -> Option<Value> {
-    let data = state.hypixel.as_deref()?.get_player(uuid).await.ok()??;
+    let data = attributed(state.hypixel.as_deref()?)
+        .get_player(uuid)
+        .await
+        .ok()??;
     store_player_snapshot(state, uuid, &data, username).await;
     Some(data)
 }
@@ -258,7 +272,19 @@ fn snapshot_counter(stored: &SnapshotResult) -> Option<&'static str> {
 }
 
 fn background_hypixel(state: &AppState) -> Option<HypixelClient> {
-    state.hypixel.as_deref().map(HypixelClient::in_background)
+    state
+        .hypixel
+        .as_deref()
+        .map(|hypixel| attributed(&hypixel.in_background()))
+}
+
+pub fn attributed(hypixel: &HypixelClient) -> HypixelClient {
+    hypixel.on_behalf_of(current_caller().and_then(|caller| {
+        Some(Caller {
+            kind: caller.key_kind.label(),
+            member_id: caller.member_id?,
+        })
+    }))
 }
 
 #[cfg(test)]

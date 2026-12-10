@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use coral_redis::hypixel_calls::{self, Caller};
 use coral_redis::minute_history::{
     HYPIXEL_BACKGROUND, HYPIXEL_ERRORS, HYPIXEL_HISTORY, HYPIXEL_REQUESTS,
 };
@@ -34,6 +35,13 @@ pub struct HypixelClient {
     redis: ConnectionManager,
     budget: RateBudget,
     lane: Lane,
+    caller: Option<Caller>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fetched<T> {
+    pub value: T,
+    pub cached: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +74,7 @@ impl HypixelClient {
             redis,
             budget,
             lane: Lane::Live,
+            caller: None,
         })
     }
 
@@ -76,10 +85,24 @@ impl HypixelClient {
         }
     }
 
+    pub fn on_behalf_of(&self, caller: Option<Caller>) -> Self {
+        Self {
+            caller,
+            ..self.clone()
+        }
+    }
+
     pub async fn get_player(&self, uuid: &str) -> Result<Option<Value>, ClientError> {
+        Ok(self.fetch_player(uuid).await?.value)
+    }
+
+    pub async fn fetch_player(&self, uuid: &str) -> Result<Fetched<Option<Value>>, ClientError> {
         let cache_key = format!("cache:hp:{}", uuid.to_lowercase());
-        if let Some(cached) = self.cache_get(&cache_key).await {
-            return Ok(cached);
+        if let Some(value) = self.cache_get(&cache_key).await {
+            return Ok(Fetched {
+                value,
+                cached: true,
+            });
         }
 
         let response = self
@@ -87,7 +110,10 @@ impl HypixelClient {
             .await?;
         self.check_cause(&response)?;
         self.cache_set(&cache_key, &response.player).await;
-        Ok(response.player)
+        Ok(Fetched {
+            value: response.player,
+            cached: false,
+        })
     }
 
     pub async fn get_guild_by_player(&self, uuid: &str) -> Result<Option<Value>, ClientError> {
@@ -189,6 +215,14 @@ impl HypixelClient {
         .await;
         if let Err(e) = recorded {
             tracing::warn!("failed to record a Hypixel request: {e}");
+        }
+        if let Some(caller) = self.caller
+            && let Err(e) = hypixel_calls::record(&mut redis, caller, Utc::now()).await
+        {
+            tracing::warn!(
+                "failed to count a Hypixel request for member {}: {e}",
+                caller.member_id
+            );
         }
     }
 

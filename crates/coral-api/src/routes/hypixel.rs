@@ -10,13 +10,13 @@ use database::{GuildCurrentRepository, permissions};
 
 use crate::{
     auth::DeveloperKeyAuth,
-    cache::{parse_cache_age, spawn_snapshot_store},
+    cache::{attributed, parse_cache_age, spawn_snapshot_store},
     error::ApiError,
     player_uuid::player_uuid,
     state::AppState,
 };
 
-use super::player::{pick_identifier, resolve_identifier, resolve_player_data};
+use super::player::{PlayerData, pick_identifier, resolve_identifier, resolve_player_data};
 
 #[derive(Deserialize)]
 pub(crate) struct PlayerQuery {
@@ -100,10 +100,14 @@ pub async fn player(
         query.name.as_deref(),
     )?;
     let (uuid, username_hint) = resolve_identifier(&state, identifier).await?;
-    let (data, stale) = resolve_player_data(&state, &uuid, max_cache_age).await?;
+    let PlayerData {
+        data,
+        stale,
+        fetched,
+    } = resolve_player_data(&state, &uuid, max_cache_age).await?;
 
     if !stale && let Some(ref player) = data {
-        spawn_snapshot_store(&state, &uuid, player, username_hint);
+        spawn_snapshot_store(&state, &uuid, player, username_hint, fetched);
     }
 
     Ok(Json(
@@ -143,7 +147,7 @@ pub async fn guild(
         .as_deref()
         .map(parse_cache_age)
         .transpose()?;
-    let hypixel = state.require_hypixel()?;
+    let hypixel = attributed(state.require_hypixel()?);
     let current = GuildCurrentRepository::new(state.db.pool());
 
     let (data, stale) = match (

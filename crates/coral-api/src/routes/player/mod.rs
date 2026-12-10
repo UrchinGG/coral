@@ -18,7 +18,8 @@ use hypixel::extract_rank_prefix;
 use crate::{
     auth::{AuthenticatedMember, DeveloperKeyAuth},
     cache::{
-        parse_cache_age, refresh_player_cache, spawn_background_refresh, spawn_snapshot_store,
+        attributed, parse_cache_age, refresh_player_cache, spawn_background_refresh,
+        spawn_snapshot_store,
     },
     error::{ApiError, ErrorResponse},
     player_uuid::player_uuid,
@@ -35,11 +36,27 @@ pub(crate) struct PlayerQuery {
     pub max_cache_age: Option<String>,
 }
 
+pub(crate) struct PlayerData {
+    pub data: Option<Value>,
+    pub stale: bool,
+    pub fetched: bool,
+}
+
+impl PlayerData {
+    fn stored(snapshot: Value) -> Self {
+        Self {
+            data: Some(snapshot),
+            stale: true,
+            fetched: false,
+        }
+    }
+}
+
 pub(crate) async fn resolve_player_data(
     state: &AppState,
     uuid: &str,
     max_cache_age: Option<Duration>,
-) -> Result<(Option<Value>, bool), ApiError> {
+) -> Result<PlayerData, ApiError> {
     crate::cache::spawn_guild_refresh(state, uuid);
     let cache = CacheRepository::new(state.db.pool());
 
@@ -47,16 +64,23 @@ pub(crate) async fn resolve_player_data(
         if let Some(checked) = cache.last_checked(uuid).await? {
             if Utc::now() - checked <= max_age {
                 if let Some(snapshot) = cache.get_latest_snapshot(uuid).await? {
-                    return Ok((Some(snapshot), true));
+                    return Ok(PlayerData::stored(snapshot));
                 }
             }
         }
     }
 
-    match state.require_hypixel()?.get_player(uuid).await {
-        Ok(data) => Ok((data, false)),
+    match attributed(state.require_hypixel()?)
+        .fetch_player(uuid)
+        .await
+    {
+        Ok(fetched) => Ok(PlayerData {
+            data: fetched.value,
+            stale: false,
+            fetched: !fetched.cached,
+        }),
         Err(err) if max_cache_age.is_some() => match cache.get_latest_snapshot(uuid).await? {
-            Some(snapshot) => Ok((Some(snapshot), true)),
+            Some(snapshot) => Ok(PlayerData::stored(snapshot)),
             None => Err(err.into()),
         },
         Err(err) => Err(err.into()),
@@ -266,7 +290,11 @@ pub async fn player_stats(
         repo.get_active_tags(&uuid),
         state.mojang.get_profile_metadata(&uuid),
     );
-    let (player_data, stale) = player_result?;
+    let PlayerData {
+        data: player_data,
+        stale,
+        fetched,
+    } = player_result?;
     let tags = tags?;
     let profile = profile.ok();
     let (skin_url, slim) = profile
@@ -278,7 +306,7 @@ pub async fn player_stats(
 
     if !stale {
         if let Some(ref data) = player_data {
-            spawn_snapshot_store(&state, &uuid, data, mojang_name);
+            spawn_snapshot_store(&state, &uuid, data, mojang_name, fetched);
         }
     }
 
