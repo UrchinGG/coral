@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use sqlx::migrate::MigrateError;
-use sqlx::postgres::{PgListener, PgPoolOptions};
+use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
 use sqlx::{Executor, PgConnection, PgPool};
 
 const NO_STATEMENT_TIMEOUT: &str = "SET statement_timeout = 0";
@@ -35,15 +35,25 @@ impl PoolSettings {
     }
 }
 
+fn service_pool() -> PgPoolOptions {
+    PgPoolOptions::new()
+        .max_connections(50)
+        .min_connections(5)
+        .acquire_timeout(Duration::from_secs(10))
+        .idle_timeout(IDLE_TIMEOUT)
+}
+
 impl Database {
     pub async fn connect(url: &str) -> Result<Self, sqlx::Error> {
-        let pool = PgPoolOptions::new()
-            .max_connections(50)
-            .min_connections(5)
-            .acquire_timeout(Duration::from_secs(10))
-            .idle_timeout(IDLE_TIMEOUT)
-            .connect(url)
-            .await?;
+        let pool = service_pool().connect(url).await?;
+        Ok(Self { pool })
+    }
+
+    pub async fn connect_as(url: &str, application_name: &str) -> Result<Self, sqlx::Error> {
+        let options = url
+            .parse::<PgConnectOptions>()?
+            .application_name(application_name);
+        let pool = service_pool().connect_with(options).await?;
         Ok(Self { pool })
     }
 

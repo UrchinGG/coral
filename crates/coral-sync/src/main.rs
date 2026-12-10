@@ -48,7 +48,7 @@ async fn init_data() -> Result<Data> {
     let api_url = std::env::var("CORAL_API_URL").expect("CORAL_API_URL required");
     let api_key = std::env::var("INTERNAL_API_KEY").expect("INTERNAL_API_KEY required");
 
-    let db = Database::connect(&database_url).await?;
+    let db = Database::connect_as(&database_url, "coral-sync").await?;
     if let Err(e) = db.migrate().await {
         tracing::warn!("Migration skipped: {e}");
     }
