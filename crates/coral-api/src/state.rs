@@ -6,6 +6,7 @@ use database::Database;
 
 use crate::discord::DiscordResolver;
 use crate::error::ApiError;
+use crate::waste::{BlockedKeys, blocked_keys};
 
 pub struct StarfishConfig {
     pub hmac_secret: [u8; 32],
@@ -38,6 +39,7 @@ pub struct AppState {
     pub discord: Arc<DiscordResolver>,
     pub starfish: Option<Arc<StarfishConfig>>,
     pub home_guild_id: Option<u64>,
+    pub blocked_keys: BlockedKeys,
 }
 
 impl AppState {
@@ -68,6 +70,7 @@ impl AppState {
             redis,
             starfish: starfish.map(Arc::new),
             home_guild_id,
+            blocked_keys: blocked_keys(),
         }
     }
 

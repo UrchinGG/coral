@@ -17,7 +17,7 @@ use crate::routes::starfish::auth::validate_hwid;
 use crate::routes::starfish::session_auth::resolve_verified_session;
 use crate::routes::starfish::{is_owner, require_starfish};
 use crate::state::AppState;
-use crate::waste::is_blocked;
+use crate::waste::{is_blocked, remembered_block};
 
 const ELEVATED_CANONICAL_PATH: &str = "/v3/hypixel/player";
 const ELEVATED_STRIPPED_PATH: &str = "/hypixel/player";
@@ -526,6 +526,11 @@ fn session_header(request: &Request, name: &str) -> Option<String> {
 }
 
 async fn authenticate_key(state: &AppState, api_key: &str) -> Result<AuthResult, StatusCode> {
+    if let Some(member) = remembered_block(state, api_key).await {
+        record_caller(Caller::member(KeyKind::Personal, member));
+        record_outcome(WASTING_HYPIXEL_CALLS);
+        return Err(StatusCode::FORBIDDEN);
+    }
     if let Some(member) = MemberRepository::new(state.db.pool())
         .get_by_api_key(api_key)
         .await
@@ -535,7 +540,7 @@ async fn authenticate_key(state: &AppState, api_key: &str) -> Result<AuthResult,
         if member.key_locked {
             return Err(StatusCode::FORBIDDEN);
         }
-        refuse_wasteful_key(state, member.id).await?;
+        refuse_wasteful_key(state, api_key, member.id).await?;
         check_rate_limit(
             state,
             &personal_bucket(member.discord_id),
@@ -581,8 +586,12 @@ async fn authenticate_key(state: &AppState, api_key: &str) -> Result<AuthResult,
     Err(StatusCode::UNAUTHORIZED)
 }
 
-async fn refuse_wasteful_key(state: &AppState, member: i64) -> Result<(), StatusCode> {
-    if !is_blocked(state, member).await {
+async fn refuse_wasteful_key(
+    state: &AppState,
+    api_key: &str,
+    member: i64,
+) -> Result<(), StatusCode> {
+    if !is_blocked(state, api_key, member).await {
         return Ok(());
     }
     record_outcome(WASTING_HYPIXEL_CALLS);

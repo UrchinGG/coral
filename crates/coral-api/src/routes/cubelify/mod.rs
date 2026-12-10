@@ -17,7 +17,7 @@ use crate::error::report_server_error;
 use crate::player_uuid::is_player_uuid;
 use crate::responses::{CubelifyResponse, CubelifyScore, CubelifyTag};
 use crate::state::AppState;
-use crate::waste::is_blocked;
+use crate::waste::{is_blocked, remembered_block};
 
 struct Rejection {
     outcome: Outcome,
@@ -140,6 +140,10 @@ async fn run_cubelify(
 }
 
 async fn validate_api_key(state: &AppState, api_key: &str) -> Result<i64, Rejected> {
+    if let Some(member) = remembered_block(state, api_key).await {
+        record_caller(Caller::member(KeyKind::Personal, member));
+        return Err(reject(&WASTING_HYPIXEL_CALLS));
+    }
     let Some(member) = MemberRepository::new(state.db.pool())
         .get_by_api_key(api_key)
         .await
@@ -153,7 +157,7 @@ async fn validate_api_key(state: &AppState, api_key: &str) -> Result<i64, Reject
     if member.key_locked {
         return Err(reject(&KEY_LOCKED));
     }
-    if is_blocked(state, member.id).await {
+    if is_blocked(state, api_key, member.id).await {
         return Err(reject(&WASTING_HYPIXEL_CALLS));
     }
     Ok(member.discord_id)
