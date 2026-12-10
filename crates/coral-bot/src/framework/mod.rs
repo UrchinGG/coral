@@ -172,6 +172,7 @@ impl Handler {
             commands::user::wrapped::register(),
             commands::admin::manage::register(),
             commands::admin::strike::register(),
+            commands::admin::tag_sources::register(),
             commands::blacklist::evidence_post::confirm::register(),
             commands::blacklist::guild::register(),
             commands::blacklist::watch::register(),
@@ -251,6 +252,9 @@ impl Handler {
             "wrapped" => commands::user::wrapped::run(ctx, command, &self.data).await,
             "manage" => commands::admin::manage::run(ctx, command, &self.data).await,
             "strike" => commands::admin::strike::run(ctx, command, &self.data).await,
+            commands::admin::tag_sources::COMMAND_NAME => {
+                commands::admin::tag_sources::run(ctx, command, &self.data).await
+            }
             "confirm" => {
                 commands::blacklist::evidence_post::confirm::run(ctx, command, &self.data).await
             }

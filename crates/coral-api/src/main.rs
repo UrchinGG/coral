@@ -70,7 +70,11 @@ fn init_logging() {
 }
 
 async fn init_state() -> Result<AppState> {
-    let db = Database::connect(&env::var("DATABASE_URL").expect("DATABASE_URL required")).await?;
+    let db = Database::connect_as(
+        &env::var("DATABASE_URL").expect("DATABASE_URL required"),
+        "coral-api",
+    )
+    .await?;
     db.migrate_tolerating_newer_schema().await?;
     let redis = RedisPool::connect(&env::var("REDIS_URL").expect("REDIS_URL required")).await?;
     let hypixel = env::var("HYPIXEL_API_KEY")
