@@ -17,7 +17,7 @@ use crate::routes::starfish::auth::validate_hwid;
 use crate::routes::starfish::session_auth::resolve_verified_session;
 use crate::routes::starfish::{is_owner, require_starfish};
 use crate::state::AppState;
-use crate::waste::{is_blocked, remembered_block};
+use crate::waste::{blocked_response, is_blocked, remembered_block};
 
 const ELEVATED_CANONICAL_PATH: &str = "/v3/hypixel/player";
 const ELEVATED_STRIPPED_PATH: &str = "/hypixel/player";
@@ -70,6 +70,26 @@ enum AuthResult {
     Developer(Member, i64),
 }
 
+pub enum KeyRefusal {
+    Status(StatusCode),
+    Wasting,
+}
+
+impl From<StatusCode> for KeyRefusal {
+    fn from(status: StatusCode) -> Self {
+        Self::Status(status)
+    }
+}
+
+impl IntoResponse for KeyRefusal {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Status(status) => status.into_response(),
+            Self::Wasting => blocked_response(),
+        }
+    }
+}
+
 pub async fn require_internal_or_developer(
     State(state): State<AppState>,
     mut request: Request,
@@ -95,14 +115,14 @@ async fn authorize_developer_or_internal(
     state: &AppState,
     api_key: &str,
     request: &mut Request,
-) -> Result<(), StatusCode> {
+) -> Result<(), KeyRefusal> {
     if is_internal_key(state, api_key) {
         grant_internal(request);
         return Ok(());
     }
 
     match authenticate_key(state, api_key).await? {
-        AuthResult::Personal(_) => Err(StatusCode::FORBIDDEN),
+        AuthResult::Personal(_) => Err(StatusCode::FORBIDDEN.into()),
         AuthResult::Developer(member, permissions) => {
             request.extensions_mut().insert(AuthenticatedMember(member));
             request
@@ -149,7 +169,7 @@ pub async fn require_moderator(
     State(state): State<AppState>,
     mut request: Request,
     next: Next,
-) -> Result<Response, StatusCode> {
+) -> Result<Response, KeyRefusal> {
     let api_key = extract_api_key(&request).ok_or(StatusCode::UNAUTHORIZED)?;
     let member = match authenticate_key(&state, &api_key).await? {
         AuthResult::Personal(member) => member,
@@ -159,7 +179,7 @@ pub async fn require_moderator(
         }
     };
     if AccessRank::from_level(member.access_level) < AccessRank::Moderator {
-        return Err(StatusCode::FORBIDDEN);
+        return Err(StatusCode::FORBIDDEN.into());
     }
     request.extensions_mut().insert(AuthenticatedMember(member));
     Ok(next.run(request).await)
@@ -210,7 +230,7 @@ async fn authorize_with_key(
     state: &AppState,
     api_key: &str,
     request: &mut Request,
-) -> Result<(), StatusCode> {
+) -> Result<(), KeyRefusal> {
     if is_internal_key(state, api_key) {
         grant_internal(request);
         return Ok(());
@@ -525,11 +545,11 @@ fn session_header(request: &Request, name: &str) -> Option<String> {
     request.headers().get(name)?.to_str().ok().map(String::from)
 }
 
-async fn authenticate_key(state: &AppState, api_key: &str) -> Result<AuthResult, StatusCode> {
+async fn authenticate_key(state: &AppState, api_key: &str) -> Result<AuthResult, KeyRefusal> {
     if let Some(member) = remembered_block(state, api_key).await {
         record_caller(Caller::member(KeyKind::Personal, member));
         record_outcome(WASTING_HYPIXEL_CALLS);
-        return Err(StatusCode::FORBIDDEN);
+        return Err(KeyRefusal::Wasting);
     }
     if let Some(member) = MemberRepository::new(state.db.pool())
         .get_by_api_key(api_key)
@@ -538,7 +558,7 @@ async fn authenticate_key(state: &AppState, api_key: &str) -> Result<AuthResult,
     {
         record_caller(Caller::member(KeyKind::Personal, member.id));
         if member.key_locked {
-            return Err(StatusCode::FORBIDDEN);
+            return Err(StatusCode::FORBIDDEN.into());
         }
         refuse_wasteful_key(state, api_key, member.id).await?;
         check_rate_limit(
@@ -563,7 +583,7 @@ async fn authenticate_key(state: &AppState, api_key: &str) -> Result<AuthResult,
     {
         record_caller(Caller::member(KeyKind::Developer, dev_key.member_id));
         if dev_key.locked {
-            return Err(StatusCode::FORBIDDEN);
+            return Err(StatusCode::FORBIDDEN.into());
         }
         let member = MemberRepository::new(state.db.pool())
             .get_by_id(dev_key.member_id)
@@ -583,19 +603,19 @@ async fn authenticate_key(state: &AppState, api_key: &str) -> Result<AuthResult,
     }
 
     record_caller(Caller::anonymous(KeyKind::Invalid));
-    Err(StatusCode::UNAUTHORIZED)
+    Err(StatusCode::UNAUTHORIZED.into())
 }
 
 async fn refuse_wasteful_key(
     state: &AppState,
     api_key: &str,
     member: i64,
-) -> Result<(), StatusCode> {
+) -> Result<(), KeyRefusal> {
     if !is_blocked(state, api_key, member).await {
         return Ok(());
     }
     record_outcome(WASTING_HYPIXEL_CALLS);
-    Err(StatusCode::FORBIDDEN)
+    Err(KeyRefusal::Wasting)
 }
 
 async fn check_rate_limit(state: &AppState, api_key: &str, limit: i64) -> Result<(), StatusCode> {

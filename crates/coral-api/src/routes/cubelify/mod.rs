@@ -17,7 +17,7 @@ use crate::error::report_server_error;
 use crate::player_uuid::is_player_uuid;
 use crate::responses::{CubelifyResponse, CubelifyScore, CubelifyTag};
 use crate::state::AppState;
-use crate::waste::{is_blocked, remembered_block};
+use crate::waste::{BLOCKED_MESSAGE, is_blocked, remembered_block};
 
 struct Rejection {
     outcome: Outcome,
@@ -57,7 +57,7 @@ const WASTING_HYPIXEL_CALLS: Rejection = Rejection {
         reason: "wasting_hypixel_calls",
     },
     response_status: StatusCode::OK,
-    message: "Key blocked for wasting Hypixel requests",
+    message: BLOCKED_MESSAGE,
     icon: "mdi-key-alert",
 };
 
