@@ -172,7 +172,7 @@ impl Handler {
             commands::user::wrapped::register(),
             commands::admin::manage::register(),
             commands::admin::strike::register(),
-            commands::admin::tag_sources::register(),
+            commands::admin::staff::register(),
             commands::blacklist::evidence_post::confirm::register(),
             commands::blacklist::guild::register(),
             commands::blacklist::watch::register(),
@@ -252,8 +252,8 @@ impl Handler {
             "wrapped" => commands::user::wrapped::run(ctx, command, &self.data).await,
             "manage" => commands::admin::manage::run(ctx, command, &self.data).await,
             "strike" => commands::admin::strike::run(ctx, command, &self.data).await,
-            commands::admin::tag_sources::COMMAND_NAME => {
-                commands::admin::tag_sources::run(ctx, command, &self.data).await
+            commands::admin::staff::COMMAND_NAME => {
+                commands::admin::staff::run(ctx, command, &self.data).await
             }
             "confirm" => {
                 commands::blacklist::evidence_post::confirm::run(ctx, command, &self.data).await
@@ -374,6 +374,9 @@ impl Handler {
             }
             "prestige_color_codes" => {
                 commands::stats::prestiges::handle_color_codes(ctx, component, &self.data).await
+            }
+            _ if id.starts_with(commands::admin::staff::tag_history::PAGE_PREFIX) => {
+                commands::admin::staff::tag_history::handle_page(ctx, component, &self.data).await
             }
             _ if id.starts_with("guild_pg:") => {
                 commands::blacklist::guild::handle_page(ctx, component, &self.data).await

@@ -3,15 +3,15 @@ use chrono::{TimeDelta, Utc};
 use serenity::all::*;
 
 use database::{
-    AddedTag, MemberRepository, TagSource, TagSourceRepository, UntrackedEstimate, busiest_window,
-    median_gap,
+    AddedTag, TagSource, TagSourceRepository, UntrackedEstimate, busiest_window, median_gap,
 };
 
-use crate::framework::{AccessRank, AccessRankExt, Data};
+use super::{integer_option, invoker_rank, user_option};
+use crate::framework::{AccessRank, Data};
 use crate::interact;
 use crate::utils::{separator, text};
 
-pub const COMMAND_NAME: &str = "tagsources";
+pub const SUBCOMMAND_NAME: &str = "tagsources";
 const DEFAULT_DAYS: i64 = 30;
 const MAX_DAYS: i64 = 400;
 const BURST_WINDOW_MINUTES: i64 = 10;
@@ -23,36 +23,38 @@ const ALL_SOURCES: [TagSource; 5] = [
     TagSource::Untracked,
 ];
 
-pub fn register() -> CreateCommand<'static> {
-    CreateCommand::new(COMMAND_NAME)
-        .description("Show how a member's tags were added")
-        .add_option(
-            CreateCommandOption::new(
-                CommandOptionType::User,
-                "user",
-                "Member whose tags to check",
-            )
-            .required(true),
+pub fn register() -> CreateCommandOption<'static> {
+    CreateCommandOption::new(
+        CommandOptionType::SubCommand,
+        SUBCOMMAND_NAME,
+        "Show how a member's tags were added",
+    )
+    .add_sub_option(
+        CreateCommandOption::new(
+            CommandOptionType::User,
+            "user",
+            "Member whose tags to check",
         )
-        .add_option(
-            CreateCommandOption::new(
-                CommandOptionType::Integer,
-                "days",
-                "How many days back to look (default 30)",
-            )
-            .min_int_value(1)
-            .max_int_value(MAX_DAYS),
+        .required(true),
+    )
+    .add_sub_option(
+        CreateCommandOption::new(
+            CommandOptionType::Integer,
+            "days",
+            "How many days back to look (default 30)",
         )
+        .min_int_value(1)
+        .max_int_value(MAX_DAYS),
+    )
 }
 
-pub async fn run(ctx: &Context, command: &CommandInteraction, data: &Data) -> Result<()> {
-    let invoker_id = command.user.id.get();
-    let invoker = MemberRepository::new(data.db.pool())
-        .get_by_discord_id(invoker_id as i64)
-        .await?;
-    if AccessRank::of(data, invoker_id, invoker.as_ref()) < AccessRank::Admin
-        && !data.is_owner(invoker_id)
-    {
+pub async fn run(
+    ctx: &Context,
+    command: &CommandInteraction,
+    data: &Data,
+    options: &[CommandDataOption],
+) -> Result<()> {
+    if invoker_rank(data, command.user.id.get()).await? < AccessRank::Admin {
         return interact::send_error(
             ctx,
             command,
@@ -61,10 +63,12 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, data: &Data) -> Re
         )
         .await;
     }
-    let Some(target_id) = user_option(command) else {
+    let Some(target_id) = user_option(options) else {
         return interact::send_error(ctx, command, "Missing user", "Pick a member to check").await;
     };
-    let days = days_option(command);
+    let days = integer_option(options, "days")
+        .unwrap_or(DEFAULT_DAYS)
+        .clamp(1, MAX_DAYS);
 
     command.defer_ephemeral(&ctx.http).await?;
     let repo = TagSourceRepository::new(data.db.pool());
@@ -88,29 +92,6 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, data: &Data) -> Re
         )
         .await?;
     Ok(())
-}
-
-fn user_option(command: &CommandInteraction) -> Option<u64> {
-    command
-        .data
-        .options
-        .iter()
-        .find(|o| o.name == "user")
-        .and_then(|o| match &o.value {
-            CommandDataOptionValue::User(id) => Some(id.get()),
-            _ => None,
-        })
-}
-
-fn days_option(command: &CommandInteraction) -> i64 {
-    command
-        .data
-        .options
-        .iter()
-        .find(|o| o.name == "days")
-        .and_then(|o| o.value.as_i64())
-        .unwrap_or(DEFAULT_DAYS)
-        .clamp(1, MAX_DAYS)
 }
 
 fn timestamps(tags: &[AddedTag], source: TagSource) -> Vec<chrono::DateTime<Utc>> {
