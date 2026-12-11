@@ -1,3 +1,4 @@
+use axum::Json;
 use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
@@ -12,12 +13,14 @@ use database::{
 use reqlog::{Caller, Cause, KeyKind, Outcome, record_caller, record_cause, record_outcome};
 use uuid::Uuid;
 
-use crate::error::{ApiError, report_server_error};
+use crate::error::{ApiError, ErrorResponse, report_server_error};
 use crate::routes::starfish::auth::validate_hwid;
 use crate::routes::starfish::session_auth::resolve_verified_session;
 use crate::routes::starfish::{is_owner, require_starfish};
 use crate::state::AppState;
-use crate::waste::{blocked_response, is_blocked, remembered_block};
+use crate::waste::{BLOCKED_MESSAGE, is_blocked, remembered_block};
+
+pub const LOCKED_MESSAGE: &str = "Your key has been locked. If you believe this is a mistake, open a ticket in the Urchin Discord server: discord.gg/urchin";
 
 const ELEVATED_CANONICAL_PATH: &str = "/v3/hypixel/player";
 const ELEVATED_STRIPPED_PATH: &str = "/hypixel/player";
@@ -73,6 +76,7 @@ enum AuthResult {
 pub enum KeyRefusal {
     Status(StatusCode),
     Wasting,
+    Locked,
 }
 
 impl From<StatusCode> for KeyRefusal {
@@ -85,9 +89,20 @@ impl IntoResponse for KeyRefusal {
     fn into_response(self) -> Response {
         match self {
             Self::Status(status) => status.into_response(),
-            Self::Wasting => blocked_response(),
+            Self::Wasting => forbidden(BLOCKED_MESSAGE),
+            Self::Locked => forbidden(LOCKED_MESSAGE),
         }
     }
+}
+
+fn forbidden(message: &str) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(ErrorResponse {
+            error: message.to_owned(),
+        }),
+    )
+        .into_response()
 }
 
 pub async fn require_internal_or_developer(
@@ -558,7 +573,7 @@ async fn authenticate_key(state: &AppState, api_key: &str) -> Result<AuthResult,
     {
         record_caller(Caller::member(KeyKind::Personal, member.id));
         if member.key_locked {
-            return Err(StatusCode::FORBIDDEN.into());
+            return Err(KeyRefusal::Locked);
         }
         refuse_wasteful_key(state, api_key, member.id).await?;
         check_rate_limit(
@@ -583,7 +598,7 @@ async fn authenticate_key(state: &AppState, api_key: &str) -> Result<AuthResult,
     {
         record_caller(Caller::member(KeyKind::Developer, dev_key.member_id));
         if dev_key.locked {
-            return Err(StatusCode::FORBIDDEN.into());
+            return Err(KeyRefusal::Locked);
         }
         let member = MemberRepository::new(state.db.pool())
             .get_by_id(dev_key.member_id)

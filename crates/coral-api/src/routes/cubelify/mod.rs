@@ -12,6 +12,7 @@ use clients::normalize_uuid;
 use database::{BlacklistRepository, MemberRepository, PlayerEvent};
 use reqlog::{Caller, Cause, KeyKind, Outcome, record_caller, record_outcome};
 
+use crate::auth::LOCKED_MESSAGE;
 use crate::cache::spawn_background_refresh;
 use crate::error::report_server_error;
 use crate::player_uuid::is_player_uuid;
@@ -46,7 +47,7 @@ const KEY_LOCKED: Rejection = Rejection {
         reason: "key_locked",
     },
     response_status: StatusCode::OK,
-    message: "Your key has been locked",
+    message: LOCKED_MESSAGE,
     icon: "mdi-account-lock-outline",
 };
 

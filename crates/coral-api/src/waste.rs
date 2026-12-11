@@ -1,14 +1,10 @@
 use std::time::Duration;
 
-use axum::Json;
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
 use chrono::Utc;
 use coral_redis::waste::{self, Charge};
 use moka::future::Cache;
 use reqlog::{KeyKind, current_caller};
 
-use crate::error::ErrorResponse;
 use crate::state::AppState;
 
 pub const BLOCKED_MESSAGE: &str = "Key blocked for wasting Hypixel requests. If you believe this is a mistake, open a ticket in the Urchin Discord server: discord.gg/urchin";
@@ -63,14 +59,4 @@ pub async fn is_blocked(state: &AppState, api_key: &str, member: i64) -> bool {
         state.blocked_keys.insert(api_key.to_owned(), member).await;
     }
     blocked
-}
-
-pub fn blocked_response() -> Response {
-    (
-        StatusCode::FORBIDDEN,
-        Json(ErrorResponse {
-            error: BLOCKED_MESSAGE.to_owned(),
-        }),
-    )
-        .into_response()
 }
