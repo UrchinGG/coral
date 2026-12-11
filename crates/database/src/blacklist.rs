@@ -126,7 +126,12 @@ const AUTHORED_TAGS: &str = "SELECT e.id, e.uuid, e.tag_type, e.reason, e.expire
           AND l.kind IN ('tag_set', 'tag_clear') AND (l.ts, l.id) > (e.ts, e.id)
         ORDER BY l.ts, l.id LIMIT 1
     ) later ON true
-    WHERE e.author = $1 AND e.kind = 'tag_set' AND e.tag_type IS NOT NULL";
+    WHERE e.author = $1 AND e.kind = 'tag_set' AND e.tag_type IS NOT NULL
+      AND NOT EXISTS (
+          SELECT 1 FROM player_events edit
+          WHERE later.kind = 'tag_clear' AND edit.uuid = e.uuid AND edit.kind = 'tag_set'
+            AND edit.ts = later.ts AND edit.id > later.id
+            AND edit.author = e.author AND edit.displaced_author IS NULL)";
 
 #[derive(Debug)]
 pub enum OverwriteOutcome {
@@ -843,7 +848,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn authored_tags_list_every_set_with_its_end_state() {
+    async fn authored_tags_fold_edits_into_one_tag_with_its_end_state() {
         let Some(pool) = test_pool().await else {
             return;
         };
@@ -855,28 +860,30 @@ mod tests {
                 Utc::now().timestamp_nanos_opt().unwrap() % (1 << 60)
             )
         };
-        let (kept, edited, removed) = (player(1), player(2), player(3));
-        for uuid in [&kept, &edited, &removed] {
+        let (kept, edited, taken, removed) = (player(1), player(2), player(3), player(4));
+        for uuid in [&kept, &edited, &taken, &removed] {
             repo.add_event(uuid, "sniper", "r", false, None, None, Some(author), &[])
                 .await
                 .unwrap();
         }
-        repo.overwrite_event(
-            &edited,
-            "sniper",
-            "replays_needed",
-            "r",
-            false,
-            None,
-            None,
-            None,
-            Some(author),
-            None,
-            &[],
-            None,
-        )
-        .await
-        .unwrap();
+        for (uuid, new_author) in [(&edited, author), (&taken, author - 1)] {
+            repo.overwrite_event(
+                uuid,
+                "sniper",
+                "replays_needed",
+                "r",
+                false,
+                None,
+                None,
+                None,
+                Some(new_author),
+                None,
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+        }
         repo.remove_event(&removed, "sniper", Some(author))
             .await
             .unwrap();
@@ -889,12 +896,14 @@ mod tests {
         };
         assert_eq!(tags.len(), 4);
         assert_eq!(state(&kept, "sniper"), Some(TagState::Active));
-        assert_eq!(state(&edited, "sniper"), Some(TagState::Replaced));
+        assert_eq!(state(&edited, "sniper"), None);
         assert_eq!(state(&edited, "replays_needed"), Some(TagState::Active));
+        assert_eq!(state(&taken, "sniper"), Some(TagState::Replaced));
         assert_eq!(state(&removed, "sniper"), Some(TagState::Removed));
         assert!(tags.windows(2).all(|pair| pair[0].ts >= pair[1].ts));
+        let counts = repo.authored_tag_counts(author).await.unwrap();
         assert_eq!(
-            repo.authored_tag_counts(author).await.unwrap(),
+            counts,
             TagOutcomes {
                 active: 2,
                 expired: 0,
@@ -902,6 +911,7 @@ mod tests {
                 replaced: 1,
             }
         );
+        assert_eq!(counts, repo.tag_outcomes(author, None).await.unwrap());
         assert_eq!(repo.authored_tags(author, 10, 4).await.unwrap().len(), 0);
     }
 
