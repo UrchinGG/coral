@@ -39,6 +39,95 @@ pub struct TagOutcomes {
     pub replaced: i64,
 }
 
+impl TagOutcomes {
+    pub fn total(&self) -> i64 {
+        self.active + self.expired + self.removed + self.replaced
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagState {
+    Active,
+    Expired,
+    Removed,
+    Replaced,
+}
+
+impl TagState {
+    fn from_column(state: &str) -> Self {
+        match state {
+            "expired" => Self::Expired,
+            "removed" => Self::Removed,
+            "replaced" => Self::Replaced,
+            _ => Self::Active,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Active => "Active",
+            Self::Expired => "Expired",
+            Self::Removed => "Removed",
+            Self::Replaced => "Replaced",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthoredTag {
+    pub id: i64,
+    pub uuid: String,
+    pub tag_type: String,
+    pub reason: Option<String>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub ts: DateTime<Utc>,
+    pub state: TagState,
+}
+
+#[derive(FromRow)]
+struct AuthoredTagRow {
+    id: i64,
+    uuid: String,
+    tag_type: String,
+    reason: Option<String>,
+    expires_at: Option<DateTime<Utc>>,
+    ts: DateTime<Utc>,
+    state: String,
+}
+
+impl From<AuthoredTagRow> for AuthoredTag {
+    fn from(row: AuthoredTagRow) -> Self {
+        Self {
+            id: row.id,
+            uuid: row.uuid,
+            tag_type: row.tag_type,
+            reason: row.reason,
+            expires_at: row.expires_at,
+            ts: row.ts,
+            state: TagState::from_column(&row.state),
+        }
+    }
+}
+
+const AUTHORED_TAGS: &str = "SELECT e.id, e.uuid, e.tag_type, e.reason, e.expires_at, e.ts,
+        CASE
+            WHEN e.expires_at <= COALESCE(later.ts, NOW()) THEN 'expired'
+            WHEN later.id IS NULL THEN 'active'
+            WHEN later.kind = 'tag_set' OR EXISTS (
+                SELECT 1 FROM player_events paired
+                WHERE paired.uuid = e.uuid AND paired.kind = 'tag_set'
+                  AND paired.ts = later.ts AND paired.id > later.id) THEN 'replaced'
+            ELSE 'removed'
+        END AS state
+    FROM player_events e
+    LEFT JOIN LATERAL (
+        SELECT l.id, l.kind, l.ts FROM player_events l
+        WHERE l.uuid = e.uuid AND l.tag_type = e.tag_type
+          AND l.kind IN ('tag_set', 'tag_clear') AND (l.ts, l.id) > (e.ts, e.id)
+        ORDER BY l.ts, l.id LIMIT 1
+    ) later ON true
+    WHERE e.author = $1 AND e.kind = 'tag_set' AND e.tag_type IS NOT NULL";
+
 #[derive(Debug)]
 pub enum OverwriteOutcome {
     Inserted { old: PlayerEvent, new: PlayerEvent },
@@ -455,6 +544,36 @@ impl<'a> BlacklistRepository<'a> {
         .await
     }
 
+    pub async fn authored_tags(
+        &self,
+        author: i64,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<AuthoredTag>, sqlx::Error> {
+        let rows: Vec<AuthoredTagRow> = sqlx::query_as(&format!(
+            "{AUTHORED_TAGS} ORDER BY e.ts DESC, e.id DESC LIMIT $2 OFFSET $3"
+        ))
+        .bind(author)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(self.pool)
+        .await?;
+        Ok(rows.into_iter().map(AuthoredTag::from).collect())
+    }
+
+    pub async fn authored_tag_counts(&self, author: i64) -> Result<TagOutcomes, sqlx::Error> {
+        sqlx::query_as(&format!(
+            "SELECT COUNT(*) FILTER (WHERE state = 'active') AS active,
+                    COUNT(*) FILTER (WHERE state = 'expired') AS expired,
+                    COUNT(*) FILTER (WHERE state = 'removed') AS removed,
+                    COUNT(*) FILTER (WHERE state = 'replaced') AS replaced
+             FROM ({AUTHORED_TAGS}) authored"
+        ))
+        .bind(author)
+        .fetch_one(self.pool)
+        .await
+    }
+
     pub async fn get_players_batch(
         &self,
         uuids: &[String],
@@ -721,6 +840,69 @@ mod tests {
                 .unwrap(),
             TagOutcomes::default()
         );
+    }
+
+    #[tokio::test]
+    async fn authored_tags_list_every_set_with_its_end_state() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let repo = BlacklistRepository::new(&pool);
+        let author = fresh_author();
+        let player = |n: u8| {
+            format!(
+                "at{n}{:029x}",
+                Utc::now().timestamp_nanos_opt().unwrap() % (1 << 60)
+            )
+        };
+        let (kept, edited, removed) = (player(1), player(2), player(3));
+        for uuid in [&kept, &edited, &removed] {
+            repo.add_event(uuid, "sniper", "r", false, None, None, Some(author), &[])
+                .await
+                .unwrap();
+        }
+        repo.overwrite_event(
+            &edited,
+            "sniper",
+            "replays_needed",
+            "r",
+            false,
+            None,
+            None,
+            None,
+            Some(author),
+            None,
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        repo.remove_event(&removed, "sniper", Some(author))
+            .await
+            .unwrap();
+
+        let tags = repo.authored_tags(author, 10, 0).await.unwrap();
+        let state = |uuid: &str, tag_type: &str| {
+            tags.iter()
+                .find(|tag| tag.uuid == uuid && tag.tag_type == tag_type)
+                .map(|tag| tag.state)
+        };
+        assert_eq!(tags.len(), 4);
+        assert_eq!(state(&kept, "sniper"), Some(TagState::Active));
+        assert_eq!(state(&edited, "sniper"), Some(TagState::Replaced));
+        assert_eq!(state(&edited, "replays_needed"), Some(TagState::Active));
+        assert_eq!(state(&removed, "sniper"), Some(TagState::Removed));
+        assert!(tags.windows(2).all(|pair| pair[0].ts >= pair[1].ts));
+        assert_eq!(
+            repo.authored_tag_counts(author).await.unwrap(),
+            TagOutcomes {
+                active: 2,
+                expired: 0,
+                removed: 1,
+                replaced: 1,
+            }
+        );
+        assert_eq!(repo.authored_tags(author, 10, 4).await.unwrap().len(), 0);
     }
 
     #[tokio::test]
