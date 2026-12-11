@@ -16,11 +16,14 @@ use crate::waste::discord_ids;
 const UNTIL_FORMAT: &str = "%b %-d, %H:%M UTC";
 const LOOKBACK: TimeDelta = TimeDelta::hours(24);
 const BUCKET: TimeDelta = TimeDelta::minutes(15);
+const BLOCK_PRECISION: TimeDelta = TimeDelta::seconds(1);
 
 const SUMMARY_SQL: &str = "SELECT count(*) AS lookups,
         count(DISTINCT coalesce(player::text, lower(name))) AS players,
-        (SELECT user_agent FROM api_member_agents
-          WHERE member_id = $1 AND first_seen <= $3 ORDER BY last_seen DESC LIMIT 1) AS client
+        (SELECT l.user_agent FROM api_request_subject s
+           JOIN api_request_log l ON l.ts = s.ts AND l.request_id = s.request_id
+          WHERE s.member_id = $1 AND s.key_kind = $4 AND s.ts >= $2 AND s.ts < $5
+          ORDER BY s.ts DESC LIMIT 1) AS client
      FROM api_request_subject
      WHERE member_id = $1 AND key_kind = $4 AND ts >= $2 AND ts < $3";
 
@@ -199,6 +202,7 @@ async fn lookup_summary(
         .bind(blocked_at - LOOKBACK)
         .bind(blocked_at)
         .bind(KeyKind::Personal.code())
+        .bind(blocked_at + BLOCK_PRECISION)
         .fetch_one(pool)
         .await
         .context("summarize the lookups before a waste block")
