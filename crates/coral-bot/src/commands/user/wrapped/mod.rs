@@ -19,7 +19,7 @@ use stats::{Slide, WrappedStats, slides};
 pub const ID_PREFIX: &str = "wr:";
 pub const YEAR: i32 = 2026;
 
-const STAFF_ONLY: bool = true;
+const STAFF_ONLY: bool = false;
 const OPENS_AT: &str = "2026-12-01T00:00:00Z";
 const CLOSES_AT: &str = "2027-01-08T00:00:00Z";
 
@@ -520,9 +520,10 @@ mod tests {
     fn gate_rules() {
         let open = at("2026-12-06T12:00:00Z");
         assert_eq!(gate(open, AccessRank::Helper, true), Ok(()));
+        assert_eq!(gate(open, AccessRank::Default, true), Ok(()));
         assert_eq!(
-            gate(open, AccessRank::Default, true),
-            Err("Wrapped isn't available right now.")
+            gate(open, AccessRank::Default, false),
+            Err("Wrapped is only available to members of the Urchin Discord: discord.gg/urchin")
         );
         assert_eq!(
             gate(open, AccessRank::Helper, false),
