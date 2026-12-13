@@ -94,6 +94,24 @@ impl Leaderboard {
                    AND $1::timestamptz IS NOT NULL"
                     .into()
             }
+            Self::Voters if !windowed => {
+                "SELECT discord_id, SUM(votes)::bigint FROM (
+                     SELECT discord_id, accurate_verdicts + incorrect_verdicts AS votes
+                     FROM members
+                     UNION ALL
+                     SELECT v.voter_id, COUNT(DISTINCT v.review_id) FROM review_vote v
+                     JOIN review r ON r.id = v.review_id
+                     WHERE v.disposition <> 'voided'
+                       AND NOT (r.status IN ('accepted', 'rejected') AND EXISTS (
+                           SELECT 1 FROM review_vote s
+                           WHERE s.review_id = v.review_id AND s.voter_id = v.voter_id
+                             AND s.disposition = 'active' AND s.kind IN ('accept', 'reject')))
+                     GROUP BY v.voter_id
+                 ) cast_votes
+                 WHERE $1::timestamptz IS NOT NULL
+                 GROUP BY discord_id HAVING SUM(votes) > 0"
+                    .into()
+            }
             Self::Voters => format!(
                 "SELECT voter_id, COUNT(DISTINCT review_id) FROM review_vote
                  WHERE disposition <> 'voided' AND cast_at >= $1 AND cast_at < {until}
@@ -370,6 +388,63 @@ mod tests {
             .find(|row| row.discord_id == discord_id)
             .map(|row| row.total);
         assert_eq!(total, Some(12));
+    }
+
+    #[tokio::test]
+    async fn all_time_voters_include_scored_votes_from_before_the_vote_table() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let voter = 960_000_000_000_000_000 + Utc::now().timestamp_subsec_nanos() as i64;
+        sqlx::query(
+            "INSERT INTO members (discord_id, accurate_verdicts, incorrect_verdicts)
+             VALUES ($1, 10, 2)",
+        )
+        .bind(voter)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let votes = [
+            ("accepted", "accept", "active"),
+            ("open", "accept", "active"),
+            ("accepted", "revise", "active"),
+            ("open", "reject", "voided"),
+        ];
+        for (i, (status, kind, disposition)) in votes.into_iter().enumerate() {
+            let (review_id,): (i64,) = sqlx::query_as(
+                "INSERT INTO review (player_uuid, submitter_id, status)
+                 VALUES ($1, 1, $2) RETURNING id",
+            )
+            .bind(format!("lbv{voter:x}{i}"))
+            .bind(status)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO review_vote (review_id, voter_id, revision, kind, reason, disposition)
+                 VALUES ($1, $2, 1, $3, CASE WHEN $3 = 'revise' THEN 'r' END, $4)",
+            )
+            .bind(review_id)
+            .bind(voter)
+            .bind(kind)
+            .bind(disposition)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let repo = LeaderboardRepository::new(&pool);
+        let total = async |since: Option<DateTime<Utc>>| {
+            repo.top(Leaderboard::Voters, since, None, 100_000)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|row| row.discord_id == voter)
+                .map(|row| row.total)
+        };
+
+        assert_eq!(total(None).await, Some(14));
+        assert_eq!(total(Some(Utc::now() - Duration::days(7))).await, Some(3));
     }
 
     #[test]

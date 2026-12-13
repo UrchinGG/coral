@@ -130,6 +130,24 @@ fn scored_votes_sql(bonus_weight: i64) -> String {
     )
 }
 
+const VOTE_TABLE_SINCE: &str = "'2026-10-13T00:00:00Z'::timestamptz";
+
+fn legacy_votes_sql(bonus_weight: i64, start: &str, end: &str) -> String {
+    format!(
+        "{}, legacy AS (
+             SELECT m.discord_id AS voter_id,
+                    GREATEST(m.accurate_verdicts - COUNT(s.review_id) FILTER (WHERE s.correct), 0)
+                        AS correct,
+                    GREATEST(m.incorrect_verdicts - COUNT(s.review_id) FILTER (WHERE s.wrong), 0)
+                        AS wrong
+             FROM members m LEFT JOIN scored s ON s.voter_id = m.discord_id
+             WHERE {start} < {VOTE_TABLE_SINCE} AND {end} >= {VOTE_TABLE_SINCE}
+             GROUP BY m.discord_id, m.accurate_verdicts, m.incorrect_verdicts
+         )",
+        scored_votes_sql(bonus_weight),
+    )
+}
+
 fn placed_filter(author: &str) -> String {
     format!("{author} AND e.kind = 'tag_set' AND {COUNTS_AS_NEW_TAG}")
 }
@@ -364,10 +382,15 @@ impl<'a> WrappedRepository<'a> {
         .fetch_one(self.pool);
 
         let scored_fut = async {
-            sqlx::query_as::<_, (i64, i64)>(&format!(
-                "{} SELECT COUNT(*) FILTER (WHERE correct), COUNT(*) FILTER (WHERE wrong)
-                 FROM scored WHERE voter_id = $1 AND resolved_at >= $2 AND resolved_at < $3",
-                scored_votes_sql(rules.bonus_weight),
+            sqlx::query_as::<_, (i64, i64, i64, i64)>(&format!(
+                "{} SELECT
+                     (SELECT COUNT(*) FILTER (WHERE correct) FROM scored
+                      WHERE voter_id = $1 AND resolved_at >= $2 AND resolved_at < $3),
+                     (SELECT COUNT(*) FILTER (WHERE wrong) FROM scored
+                      WHERE voter_id = $1 AND resolved_at >= $2 AND resolved_at < $3),
+                     COALESCE((SELECT correct FROM legacy WHERE voter_id = $1), 0),
+                     COALESCE((SELECT wrong FROM legacy WHERE voter_id = $1), 0)",
+                legacy_votes_sql(rules.bonus_weight, "$2", "$3"),
             ))
             .bind(discord_id)
             .bind(w.start)
@@ -402,7 +425,7 @@ impl<'a> WrappedRepository<'a> {
         let (
             (submitted, accepted, rejected, first_review_at),
             (votes_cast, first_vote_at),
-            (correct, incorrect),
+            (correct, incorrect, legacy_correct, legacy_wrong),
             monthly,
             (evidence_added,),
         ) = tokio::try_join!(
@@ -418,16 +441,17 @@ impl<'a> WrappedRepository<'a> {
             votes_by_month[(month - 1) as usize] += votes;
         }
 
+        let legacy = legacy_correct + legacy_wrong;
         Ok(ReviewYear {
             submitted,
             accepted,
             rejected,
-            votes_cast,
-            correct,
-            incorrect,
+            votes_cast: votes_cast + legacy,
+            correct: correct + legacy_correct,
+            incorrect: incorrect + legacy_wrong,
             evidence_added,
             first_review_at,
-            first_vote_at,
+            first_vote_at: first_vote_at.filter(|_| legacy == 0),
             votes_by_month,
         })
     }
@@ -498,14 +522,18 @@ impl<'a> WrappedRepository<'a> {
 
         let trusted_fut = async {
             sqlx::query_scalar::<_, DateTime<Utc>>(&format!(
-                "{} , running AS (
+                "{}, base AS (
+                     SELECT COALESCE((SELECT correct FROM legacy WHERE voter_id = $1), 0) AS points
+                 ),
+                 running AS (
                      SELECT resolved_at,
                             SUM(points) OVER (ORDER BY resolved_at, review_id) AS total
                      FROM scored WHERE voter_id = $1
                  )
-                 SELECT resolved_at FROM running WHERE total >= $2
-                 ORDER BY resolved_at LIMIT 1",
-                scored_votes_sql(rules.bonus_weight),
+                 SELECT r.resolved_at FROM running r, base b
+                 WHERE b.points + r.total >= $2 AND b.points < $2
+                 ORDER BY r.resolved_at LIMIT 1",
+                legacy_votes_sql(rules.bonus_weight, "'-infinity'", "'infinity'"),
             ))
             .bind(discord_id)
             .bind(rules.tag_grant_correct)
@@ -527,10 +555,33 @@ impl<'a> WrappedRepository<'a> {
         rules: &ReviewRules,
     ) -> Result<Vec<(i64, i64)>, sqlx::Error> {
         sqlx::query_as(&format!(
-            "{} SELECT voter_id, COUNT(*) FROM scored
-             WHERE correct AND resolved_at >= $1 AND resolved_at < $2
-             GROUP BY voter_id ORDER BY 2 DESC",
-            scored_votes_sql(rules.bonus_weight),
+            "{} SELECT voter_id, SUM(n)::bigint FROM (
+                 SELECT voter_id, COUNT(*) AS n FROM scored
+                 WHERE correct AND resolved_at >= $1 AND resolved_at < $2
+                 GROUP BY voter_id
+                 UNION ALL
+                 SELECT voter_id, correct FROM legacy
+             ) t
+             GROUP BY voter_id HAVING SUM(n) > 0 ORDER BY 2 DESC",
+            legacy_votes_sql(rules.bonus_weight, "$1", "$2"),
+        ))
+        .bind(w.start)
+        .bind(w.end)
+        .fetch_all(self.pool)
+        .await
+    }
+
+    pub async fn voter_ranking(&self, w: YearWindow) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+        sqlx::query_as(&format!(
+            "{} SELECT voter_id, SUM(n)::bigint FROM (
+                 SELECT voter_id, COUNT(DISTINCT review_id) AS n FROM review_vote
+                 WHERE disposition <> 'voided' AND cast_at >= $1 AND cast_at < $2
+                 GROUP BY voter_id
+                 UNION ALL
+                 SELECT voter_id, correct + wrong FROM legacy
+             ) t
+             GROUP BY voter_id HAVING SUM(n) > 0 ORDER BY 2 DESC",
+            legacy_votes_sql(0, "$1", "$2"),
         ))
         .bind(w.start)
         .bind(w.end)
@@ -554,13 +605,15 @@ impl<'a> WrappedRepository<'a> {
 
         let totals_fut = async {
             sqlx::query_as::<_, (i64, i64, i64)>(&format!(
-                "SELECT
+                "{} SELECT
                      (SELECT COUNT(*) FROM review WHERE status IN ('accepted', 'rejected')
                         AND resolved_at >= $1 AND resolved_at < $2),
                      (SELECT COUNT(*) FROM (SELECT DISTINCT review_id, voter_id FROM review_vote
-                        WHERE disposition <> 'voided' AND cast_at >= $1 AND cast_at < $2) d),
+                        WHERE disposition <> 'voided' AND cast_at >= $1 AND cast_at < $2) d)
+                     + (SELECT COALESCE(SUM(correct + wrong), 0) FROM legacy)::bigint,
                      (SELECT COALESCE(SUM(requests), 0)::bigint FROM api_caller_hour
-                        WHERE hour >= $1 AND hour < $2 AND cause NOT IN ({CALLER_LIMIT}, {AUTH}))"
+                        WHERE hour >= $1 AND hour < $2 AND cause NOT IN ({CALLER_LIMIT}, {AUTH}))",
+                legacy_votes_sql(0, "$1", "$2"),
             ))
             .bind(w.start)
             .bind(w.end)
@@ -1020,6 +1073,77 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reached.trusted_at, Some(at("2026-06-02T12:00:00Z")));
+    }
+
+    #[tokio::test]
+    async fn votes_scored_before_the_vote_table_count_in_its_year() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let voter = unique(969_000_000_000_000_000);
+        sqlx::query(
+            "INSERT INTO members (discord_id, accurate_verdicts, incorrect_verdicts)
+             VALUES ($1, 10, 2)",
+        )
+        .bind(voter)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let scored = review(
+            &pool,
+            voter + 1,
+            "accepted",
+            "2026-11-01T00:00:00Z",
+            Some("2026-11-02T00:00:00Z"),
+        )
+        .await;
+        vote(&pool, scored, voter, "accept", "active", "2026-11-01T10:00:00Z").await;
+        let open = review(&pool, voter + 1, "open", "2026-11-01T00:00:00Z", None).await;
+        vote(&pool, open, voter, "reject", "active", "2026-11-03T10:00:00Z").await;
+
+        let repo = WrappedRepository::new(&pool);
+        let rules = ReviewRules::DEFAULT;
+        let this_year = YearWindow::year(2026);
+        let year = repo.reviews(voter, this_year, &rules).await.unwrap();
+        assert_eq!(year.votes_cast, 13);
+        assert_eq!(year.correct, 10);
+        assert_eq!(year.incorrect, 2);
+        assert_eq!(year.first_vote_at, None);
+        let next_year = repo
+            .reviews(voter, YearWindow::year(2027), &rules)
+            .await
+            .unwrap();
+        assert_eq!(next_year.votes_cast, 0);
+        assert_eq!(next_year.correct, 0);
+
+        let find = |rows: Vec<(i64, i64)>| rows.into_iter().find(|r| r.0 == voter).map(|r| r.1);
+        assert_eq!(find(repo.voter_ranking(this_year).await.unwrap()), Some(13));
+        assert_eq!(
+            find(repo.correct_vote_ranking(this_year, &rules).await.unwrap()),
+            Some(10)
+        );
+        assert_eq!(
+            find(
+                repo.voter_ranking(YearWindow::year(2027))
+                    .await
+                    .unwrap()
+            ),
+            None
+        );
+
+        let trusted_at = async |needed: i64| {
+            let rules = ReviewRules {
+                tag_grant_correct: needed,
+                ..ReviewRules::DEFAULT
+            };
+            repo.standing_reached(voter, this_year, &rules)
+                .await
+                .unwrap()
+                .trusted_at
+        };
+        assert_eq!(trusted_at(5).await, None);
+        assert_eq!(trusted_at(10).await, Some(at("2026-11-02T00:00:00Z")));
+        assert_eq!(trusted_at(11).await, None);
     }
 
     #[tokio::test]
