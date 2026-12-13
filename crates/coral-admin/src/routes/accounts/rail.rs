@@ -1,12 +1,13 @@
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{Path, Query, State};
 use chrono::{DateTime, Utc};
 use coral_redis::{
     KEY_DISTINCT_UUID_BUDGET, PERSONAL_RATE_LIMIT, RateLimiter, SESSION_UUID_BUDGET,
     personal_bucket, tag_limit_for_access,
 };
 use database::{AccountRepository, MemberRepository, ReviewRulesRepository, standing};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 use uuid::Uuid;
 
@@ -14,6 +15,7 @@ use super::AccountTarget;
 use crate::error::{AdminError, Context};
 use crate::state::AppState;
 use crate::waste::{self, WasteStanding};
+use crate::waste_requests::WasteRequests;
 use crate::{serde_id, serde_ts};
 
 pub const LIMIT_WINDOW_SECS: i64 = 300;
@@ -125,6 +127,41 @@ pub async fn waste(
     let target = AccountTarget::resolve(&state, &raw).await?;
     Ok(Json(
         waste::standing(&state.redis, target.member_id, Utc::now()).await?,
+    ))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WastePage {
+    before: Option<i64>,
+}
+
+pub async fn waste_requests(
+    State(state): State<AppState>,
+    Path(raw): Path<String>,
+    page: Result<Query<WastePage>, QueryRejection>,
+) -> Result<Json<WasteRequests>, AdminError> {
+    let Query(page) = page?;
+    let target = AccountTarget::resolve(&state, &raw).await?;
+    let member_id = target
+        .member_id
+        .ok_or_else(|| AdminError::NotFound("This account has no API key".into()))?;
+    let before = page
+        .before
+        .map(|micros| {
+            DateTime::from_timestamp_micros(micros)
+                .ok_or_else(|| AdminError::BadRequest(format!("{micros} is not a time")))
+        })
+        .transpose()?;
+    Ok(Json(
+        crate::waste_requests::waste_requests(
+            state.db.pool(),
+            &state.redis,
+            member_id,
+            before,
+            Utc::now(),
+        )
+        .await?,
     ))
 }
 

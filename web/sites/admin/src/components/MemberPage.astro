@@ -89,6 +89,7 @@ import { page } from "@/lib/paths";
     timelineTab,
   } from "@/lib/tabs/member";
   import { refLink, type Ref as EntityRef } from "@/lib/refs";
+  import { NO_CHARGES } from "@/lib/waste";
   import {
     blocksPanel,
     developerPanel,
@@ -163,6 +164,7 @@ import { page } from "@/lib/paths";
     strikes: 0,
     blocked_until: null,
     hypixel_calls: [],
+    charges: NO_CHARGES,
   };
   const root = document.getElementById("member-page")!;
   const part = <T extends HTMLElement>(name: string) =>

@@ -13,7 +13,7 @@ use crate::perimeter::MOUNT;
 use crate::security::json_error;
 use crate::state::AppState;
 
-mod accounts;
+pub(crate) mod accounts;
 mod actions;
 mod extensions;
 mod flags;

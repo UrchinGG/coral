@@ -1,11 +1,13 @@
 use axum::extract::{Path, State};
 use axum::routing::get;
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use chrono::Utc;
 use serde::Serialize;
 
+use crate::auth::AdminActor;
 use crate::error::{AdminError, Context};
 use crate::flags::{self, BlockedKeys};
+use crate::permissions::Permission;
 use crate::refs::Labels;
 use crate::serde_id;
 use crate::state::AppState;
@@ -68,6 +70,7 @@ pub fn router() -> Router<AppState> {
         .route("/{discord_id}/keys", get(rail::keys))
         .route("/{discord_id}/limits", get(rail::limits))
         .route("/{discord_id}/waste", get(rail::waste))
+        .route("/{discord_id}/waste-requests", get(rail::waste_requests))
         .route("/{discord_id}/starfish", get(starfish::starfish))
         .merge(mutations::router())
 }
@@ -109,9 +112,13 @@ async fn by_member(
     Ok(Json(DiscordIdOf { discord_id }))
 }
 
-async fn blocked_keys(State(state): State<AppState>) -> Result<Json<BlockedKeys>, AdminError> {
+async fn blocked_keys(
+    State(state): State<AppState>,
+    Extension(actor): Extension<AdminActor>,
+) -> Result<Json<BlockedKeys>, AdminError> {
+    let with_charges = actor.can(Permission::KeyLimitsWrite);
     Ok(Json(
-        flags::blocked_keys(state.db.pool(), &state.redis, Utc::now()).await?,
+        flags::blocked_keys(state.db.pool(), &state.redis, with_charges, Utc::now()).await?,
     ))
 }
 

@@ -85,8 +85,15 @@ const ROUTES: &[(Option<Method>, &str, Permission)] = &[
     ),
     (GET, "/accounts/*/limits", Permission::KeyLimitsWrite),
     (GET, "/accounts/*/waste", Permission::KeyLimitsWrite),
+    (
+        GET,
+        "/accounts/*/waste-requests",
+        Permission::KeyLimitsWrite,
+    ),
     (GET, "/traffic/hypixel-callers", Permission::KeyLimitsWrite),
     (GET, "/traffic/waste-peaks", Permission::KeyLimitsWrite),
+    (GET, "/traffic/waste-charges", Permission::KeyLimitsWrite),
+    (GET, "/traffic/waste-at-risk", Permission::KeyLimitsWrite),
     (POST, "/accounts/*/limits/reset", Permission::KeyLimitsWrite),
     (
         DELETE,
@@ -245,6 +252,13 @@ mod tests {
             needs(Method::GET, "/traffic/hypixel-callers"),
             AccessRank::Admin
         );
+        for path in [
+            "/accounts/1/waste-requests",
+            "/traffic/waste-charges",
+            "/traffic/waste-at-risk",
+        ] {
+            assert_eq!(needs(Method::GET, path), AccessRank::Admin, "{path}");
+        }
     }
 
     #[test]

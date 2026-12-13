@@ -26,9 +26,24 @@
     gap: 8px;
     font-size: var(--text-sm);
 
-    & :global(.button) {
+    & :global(.blocked-actions) {
+      display: flex;
+      gap: 6px;
       margin-left: auto;
     }
+  }
+
+  .blocked-cards :global(.blocked-charges) {
+    font-size: var(--text-xs);
+  }
+
+  .blocked-cards :global(.blocked-charges .mono) {
+    display: inline-block;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    vertical-align: bottom;
   }
 
   .blocked-cards :global(.facts) {
@@ -51,6 +66,8 @@
   import { can, session } from "@/lib/session";
   import { load, send } from "@/lib/api";
   import { el } from "@/lib/dom";
+  import { page } from "@/lib/paths";
+  import { chargeRows, type Charges } from "@/lib/waste";
   import { FORMATS } from "@/lib/format";
   import type { Labels } from "@/lib/members";
   import { refLink, type Ref } from "@/lib/refs";
@@ -65,6 +82,7 @@
     players: number;
     client: string | null;
     series: number[];
+    charges?: Charges;
   }
 
   interface BlockedKeys {
@@ -153,6 +171,29 @@
     );
   }
 
+  function charged(block: BlockedKey) {
+    if (!block.charges) return [];
+    return [
+      el(
+        "div",
+        { className: "blocked-charges" },
+        ...chargeRows(block.charges, "on the block day and the day before"),
+      ),
+    ];
+  }
+
+  function requestsLink(block: BlockedKey) {
+    if (block.account.kind !== "account") return [];
+    return [
+      el("a", {
+        className: "button small",
+        href: page(`/urchin/waste?id=${block.account.discord_id}`),
+        textContent: "Requests",
+        title: "Every request this account made in the last 14 days",
+      }),
+    ];
+  }
+
   function dismissButton(block: BlockedKey, card: HTMLElement) {
     const dismiss = el("button", {
       type: "button",
@@ -185,10 +226,16 @@
           { className: "dim", title: `Unblocks ${moment(block.until)}` },
           remaining(block.until),
         ),
-        ...(can(viewer, "owner") ? [dismissButton(block, box)] : []),
+        el(
+          "span",
+          { className: "blocked-actions" },
+          ...(can(viewer, "key_limits_write") ? requestsLink(block) : []),
+          ...(can(viewer, "owner") ? [dismissButton(block, box)] : []),
+        ),
       ),
       chart(block, blocked.step_s),
       facts(block),
+      ...charged(block),
     );
     return box;
   }
