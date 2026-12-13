@@ -4,15 +4,16 @@ use chrono::{DateTime, TimeDelta, Utc};
 use coral_redis::RedisPool;
 use coral_redis::waste;
 use reqlog::LOG_RETENTION_DAYS;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{FromRow, PgPool};
+use sqlx::{FromRow, PgPool, Postgres, QueryBuilder};
 
 use crate::error::{AdminError, Context};
 use crate::serde_ts;
+use crate::traffic::class::StatusClass;
 
 const PAGE_SIZE: i64 = 50;
-const TOP_ENDPOINTS: i64 = 50;
+const TOP_CLIENTS: i64 = 50;
 const HIDDEN: &str = "[hidden]";
 const SHORTEST_SECRET: usize = 8;
 const SECRET_NAME_PARTS: [&str; 11] = [
@@ -35,44 +36,47 @@ const KEYS_SQL: &str = "SELECT api_key FROM member_api_keys WHERE member_id = $1
      UNION SELECT api_key FROM developer_keys WHERE member_id = $1
      UNION SELECT api_key FROM members WHERE id = $1 AND api_key IS NOT NULL";
 
-const ENDPOINTS_SQL: &str = "SELECT method, coalesce(route, path) AS route, key_kind, user_agent,
-        count(*) FILTER (WHERE ts < $3) AS before_block,
-        count(*) FILTER (WHERE ts >= $3) AS after_block
-     FROM api_request_log
-     WHERE member_id = $1 AND ts >= $2
-     GROUP BY 1, 2, 3, 4
-     ORDER BY count(*) DESC
-     LIMIT $4";
-
-const REQUESTS_SQL: &str = "SELECT l.ts, l.method, l.route, l.path, l.query, l.status,
-        l.outcome_status, l.key_kind, l.user_agent, l.latency_ms,
-        d.headers, d.body, d.body_bytes
-     FROM api_request_log l
-     LEFT JOIN api_request_detail d ON d.ts = l.ts AND d.request_id = l.request_id
-     WHERE l.member_id = $1 AND l.ts >= $2 AND l.ts < $3
-     ORDER BY l.ts DESC
-     LIMIT $4";
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WasteFilter {
+    pub cursor: Option<String>,
+    pub from: Option<DateTime<Utc>>,
+    pub q: Option<String>,
+    pub route: Option<String>,
+    pub method: Option<String>,
+    pub class: Option<StatusClass>,
+    pub key_kind: Option<String>,
+    pub agent: Option<String>,
+}
 
 #[derive(Serialize)]
 pub struct WasteRequests {
+    block: Option<Block>,
+    retention_days: u64,
+    clients: Option<Vec<Client>>,
+    items: Vec<WasteRequest>,
+    next_cursor: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Block {
     #[serde(serialize_with = "serde_ts::micros")]
     blocked_at: DateTime<Utc>,
     #[serde(serialize_with = "serde_ts::micros")]
     until: DateTime<Utc>,
-    retention_days: u64,
-    endpoints: Vec<Endpoint>,
-    items: Vec<WasteRequest>,
-    next_before: Option<i64>,
 }
 
 #[derive(Serialize, FromRow)]
-struct Endpoint {
+struct Client {
     method: Option<String>,
     route: Option<String>,
     key_kind: Option<String>,
     user_agent: Option<String>,
-    before_block: i64,
-    after_block: i64,
+    requests: i64,
+    failed: i64,
+    since_block: Option<i64>,
+    #[serde(serialize_with = "serde_ts::micros")]
+    last_seen: DateTime<Utc>,
 }
 
 #[derive(Serialize)]
@@ -115,71 +119,170 @@ pub async fn waste_requests(
     pool: &PgPool,
     redis: &RedisPool,
     member_id: i64,
-    before: Option<DateTime<Utc>>,
+    filter: WasteFilter,
     now: DateTime<Utc>,
 ) -> Result<WasteRequests, AdminError> {
     let block = waste::block(&mut redis.connection(), member_id)
         .await
         .context("read the key's waste block")?
-        .ok_or_else(|| {
-            AdminError::Forbidden(
-                "Requests are shown only for accounts blocked for wasting Hypixel calls".into(),
-            )
-        })?;
-    let since = now - TimeDelta::days(LOG_RETENTION_DAYS as i64);
+        .map(|block| Block {
+            blocked_at: block.blocked_at,
+            until: block.until,
+        });
+    let before = filter
+        .cursor
+        .as_deref()
+        .map(|raw| {
+            raw.parse::<i64>()
+                .ok()
+                .and_then(DateTime::from_timestamp_micros)
+                .ok_or_else(|| AdminError::BadRequest(format!("{raw} is not a cursor")))
+        })
+        .transpose()?;
+    let oldest = now - TimeDelta::days(LOG_RETENTION_DAYS as i64);
+    let since = filter.from.map_or(oldest, |from| from.max(oldest));
     let secrets: Vec<String> = sqlx::query_scalar(KEYS_SQL)
         .bind(member_id)
         .fetch_all(pool)
         .await
         .context("read the account's keys to hide them")?;
-    let endpoints = match before {
-        Some(_) => Vec::new(),
-        None => endpoints(pool, member_id, since, block.blocked_at, &secrets).await?,
+    let scope = Scope {
+        member_id,
+        since,
+        filter: &filter,
     };
-    let records: Vec<RequestRecord> = sqlx::query_as(REQUESTS_SQL)
-        .bind(member_id)
-        .bind(since)
-        .bind(before.unwrap_or(now))
-        .bind(PAGE_SIZE)
+    let clients = match before {
+        Some(_) => None,
+        None => Some(
+            clients(
+                pool,
+                &scope,
+                block.as_ref().map(|block| block.blocked_at),
+                &secrets,
+            )
+            .await?,
+        ),
+    };
+    let mut query = QueryBuilder::<Postgres>::new(
+        "SELECT l.ts, l.method, l.route, l.path, l.query, l.status,
+            l.outcome_status, l.key_kind, l.user_agent, l.latency_ms,
+            d.headers, d.body, d.body_bytes
+         FROM api_request_log l
+         LEFT JOIN api_request_detail d ON d.ts = l.ts AND d.request_id = l.request_id",
+    );
+    scope.push_where(&mut query);
+    query.push(" AND l.ts < ").push_bind(before.unwrap_or(now));
+    query
+        .push(" ORDER BY l.ts DESC LIMIT ")
+        .push_bind(PAGE_SIZE);
+    let records: Vec<RequestRecord> = query
+        .build_query_as()
         .fetch_all(pool)
         .await
-        .context("read the requests of a key blocked for waste")?;
-    let next_before = (records.len() as i64 == PAGE_SIZE)
-        .then(|| records.last().map(|record| record.ts.timestamp_micros()))
+        .context("read an account's requests")?;
+    let next_cursor = (records.len() as i64 == PAGE_SIZE)
+        .then(|| {
+            records
+                .last()
+                .map(|record| record.ts.timestamp_micros().to_string())
+        })
         .flatten();
     Ok(WasteRequests {
-        blocked_at: block.blocked_at,
-        until: block.until,
+        block,
         retention_days: LOG_RETENTION_DAYS,
-        endpoints,
+        clients,
         items: records
             .into_iter()
             .map(|record| scrubbed(record, &secrets))
             .collect(),
-        next_before,
+        next_cursor,
     })
 }
 
-async fn endpoints(
-    pool: &PgPool,
+struct Scope<'a> {
     member_id: i64,
     since: DateTime<Utc>,
-    blocked_at: DateTime<Utc>,
+    filter: &'a WasteFilter,
+}
+
+impl Scope<'_> {
+    fn push_where(&self, query: &mut QueryBuilder<'_, Postgres>) {
+        let filter = self.filter;
+        query
+            .push(" WHERE l.member_id = ")
+            .push_bind(self.member_id)
+            .push(" AND l.ts >= ")
+            .push_bind(self.since);
+        if let Some(route) = &filter.route {
+            query
+                .push(" AND coalesce(l.route, l.path) = ")
+                .push_bind(route.clone());
+        }
+        if let Some(method) = &filter.method {
+            query.push(" AND l.method = ").push_bind(method.clone());
+        }
+        if let Some(class) = filter.class {
+            query.push(" AND ").push(class.predicate());
+        }
+        if let Some(kind) = &filter.key_kind {
+            query.push(" AND l.key_kind = ").push_bind(kind.clone());
+        }
+        match filter.agent.as_deref() {
+            Some("") => {
+                query.push(" AND l.user_agent IS NULL");
+            }
+            Some(agent) => {
+                query
+                    .push(" AND l.user_agent = ")
+                    .push_bind(agent.to_owned());
+            }
+            None => {}
+        }
+        if let Some(text) = filter.q.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+            let text = text.to_lowercase();
+            query
+                .push(" AND (strpos(lower(l.path), ")
+                .push_bind(text.clone())
+                .push(") > 0 OR strpos(lower(coalesce(l.query, '')), ")
+                .push_bind(text.clone())
+                .push(") > 0 OR strpos(lower(coalesce(l.user_agent, '')), ")
+                .push_bind(text)
+                .push(") > 0)");
+        }
+    }
+}
+
+async fn clients(
+    pool: &PgPool,
+    scope: &Scope<'_>,
+    blocked_at: Option<DateTime<Utc>>,
     secrets: &[String],
-) -> Result<Vec<Endpoint>, AdminError> {
-    let endpoints: Vec<Endpoint> = sqlx::query_as(ENDPOINTS_SQL)
-        .bind(member_id)
-        .bind(since)
-        .bind(blocked_at)
-        .bind(TOP_ENDPOINTS)
+) -> Result<Vec<Client>, AdminError> {
+    let mut query = QueryBuilder::<Postgres>::new(
+        "SELECT l.method, coalesce(l.route, l.path) AS route, l.key_kind, l.user_agent,
+            count(*) AS requests,
+            count(*) FILTER (WHERE l.status >= 400) AS failed,
+            CASE WHEN ",
+    );
+    query
+        .push_bind(blocked_at)
+        .push("::timestamptz IS NULL THEN NULL ELSE count(*) FILTER (WHERE l.ts >= ")
+        .push_bind(blocked_at)
+        .push(") END AS since_block, max(l.ts) AS last_seen FROM api_request_log l");
+    scope.push_where(&mut query);
+    query
+        .push(" GROUP BY 1, 2, 3, 4 ORDER BY count(*) DESC LIMIT ")
+        .push_bind(TOP_CLIENTS);
+    let clients: Vec<Client> = query
+        .build_query_as()
         .fetch_all(pool)
         .await
-        .context("count the endpoints a key blocked for waste called")?;
-    Ok(endpoints
+        .context("count the endpoints and user agents an account called")?;
+    Ok(clients
         .into_iter()
-        .map(|endpoint| Endpoint {
-            route: endpoint.route.map(|route| hide_secrets(&route, secrets)),
-            ..endpoint
+        .map(|client| Client {
+            route: client.route.map(|route| hide_secrets(&route, secrets)),
+            ..client
         })
         .collect())
 }
@@ -491,7 +594,7 @@ mod tests {
             &pool,
             &redis,
             member_id,
-            None,
+            WasteFilter::default(),
             after + TimeDelta::seconds(1),
         )
         .await;
@@ -507,19 +610,15 @@ mod tests {
         assert_eq!(first.headers.keys().collect::<Vec<_>>(), vec!["accept"]);
         assert_eq!(first.hidden_headers.len(), 2);
         assert_eq!(first.body.as_deref(), Some("{\"key\":\"[hidden]\"}"));
-        assert_eq!(answer.endpoints.len(), 1);
-        assert_eq!(
-            (
-                answer.endpoints[0].before_block,
-                answer.endpoints[0].after_block
-            ),
-            (1, 1)
-        );
-        assert_eq!(answer.next_before, None);
+        let clients = answer.clients.as_ref().unwrap();
+        assert_eq!(clients.len(), 1);
+        assert_eq!((clients[0].requests, clients[0].since_block), (2, Some(1)));
+        assert!(answer.block.is_some());
+        assert_eq!(answer.next_cursor, None);
     }
 
     #[tokio::test]
-    async fn a_key_that_is_not_blocked_shows_nothing() {
+    async fn a_key_that_is_not_blocked_shows_its_requests_filtered() {
         let Some(pool) = crate::routes::accounts::test_db::pool().await else {
             return;
         };
@@ -532,8 +631,56 @@ mod tests {
             .await
             .member_id
             .unwrap();
-        let refused = waste_requests(&pool, &redis, member_id, None, Utc::now()).await;
-        assert!(matches!(refused, Err(AdminError::Forbidden(_))));
+        let now = Utc::now();
+        logged(&pool, member_id, now - TimeDelta::seconds(20), "uuid=first").await;
+        logged(
+            &pool,
+            member_id,
+            now - TimeDelta::seconds(10),
+            "uuid=second",
+        )
+        .await;
+        let ask = |filter: WasteFilter| waste_requests(&pool, &redis, member_id, filter, now);
+
+        let all = ask(WasteFilter::default()).await.unwrap();
+        assert!(all.block.is_none());
+        assert_eq!(all.items.len(), 2);
+        let clients = all.clients.unwrap();
+        assert_eq!((clients[0].requests, clients[0].since_block), (2, None));
+
+        let searched = ask(WasteFilter {
+            q: Some("SECOND".into()),
+            ..WasteFilter::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(searched.items.len(), 1);
+        assert_eq!(searched.items[0].query.as_deref(), Some("uuid=second"));
+
+        let no_agent = ask(WasteFilter {
+            agent: Some(String::new()),
+            ..WasteFilter::default()
+        })
+        .await
+        .unwrap();
+        assert!(no_agent.items.is_empty());
+
+        let failed = ask(WasteFilter {
+            class: Some(StatusClass::Error),
+            ..WasteFilter::default()
+        })
+        .await
+        .unwrap();
+        assert!(failed.items.is_empty());
+
+        let older = ask(WasteFilter {
+            cursor: Some(all.items[0].ts.timestamp_micros().to_string()),
+            ..WasteFilter::default()
+        })
+        .await
+        .unwrap();
+        assert!(older.clients.is_none());
+        assert_eq!(older.items[0].query.as_deref(), Some("uuid=first"));
     }
 
     #[test]

@@ -7,7 +7,7 @@ use coral_redis::{
     personal_bucket, tag_limit_for_access,
 };
 use database::{AccountRepository, MemberRepository, ReviewRulesRepository, standing};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sqlx::FromRow;
 use uuid::Uuid;
 
@@ -15,7 +15,7 @@ use super::AccountTarget;
 use crate::error::{AdminError, Context};
 use crate::state::AppState;
 use crate::waste::{self, WasteStanding};
-use crate::waste_requests::WasteRequests;
+use crate::waste_requests::{WasteFilter, WasteRequests};
 use crate::{serde_id, serde_ts};
 
 pub const LIMIT_WINDOW_SECS: i64 = 300;
@@ -130,35 +130,22 @@ pub async fn waste(
     ))
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WastePage {
-    before: Option<i64>,
-}
-
 pub async fn waste_requests(
     State(state): State<AppState>,
     Path(raw): Path<String>,
-    page: Result<Query<WastePage>, QueryRejection>,
+    filter: Result<Query<WasteFilter>, QueryRejection>,
 ) -> Result<Json<WasteRequests>, AdminError> {
-    let Query(page) = page?;
+    let Query(filter) = filter?;
     let target = AccountTarget::resolve(&state, &raw).await?;
     let member_id = target
         .member_id
         .ok_or_else(|| AdminError::NotFound("This account has no API key".into()))?;
-    let before = page
-        .before
-        .map(|micros| {
-            DateTime::from_timestamp_micros(micros)
-                .ok_or_else(|| AdminError::BadRequest(format!("{micros} is not a time")))
-        })
-        .transpose()?;
     Ok(Json(
         crate::waste_requests::waste_requests(
             state.db.pool(),
             &state.redis,
             member_id,
-            before,
+            filter,
             Utc::now(),
         )
         .await?,
