@@ -68,6 +68,15 @@ const STATUS_CLASSES: Pick[] = [
   { value: "5xx", label: "5xx" },
 ];
 
+const DATE_KEYS = ["from", "to"];
+
+function parseDate(raw: string): Pick | null {
+  const at = new Date(raw);
+  if (Number.isNaN(at.getTime())) return null;
+  const value = at.toISOString();
+  return { value, label: moment(value) };
+}
+
 const agentLabel = (agent: string | null) => agent || "No user agent";
 
 const callTarget = (call: Call) =>
@@ -99,9 +108,82 @@ export function wasteTab(id: string) {
   const agents = new Map<string, Pick>();
   const state: FilterState = { q: "", picks: {}, range: "all" };
   const summary = el("p", { className: "muted", textContent: "Loading…" });
+  const windows = el("div", { className: "seg", hidden: true });
+  windows.setAttribute("role", "group");
+  windows.setAttribute("aria-label", "Requests around the block");
   const clients = el("div", { className: "table" });
   const calls = el("div", { className: "table" });
   let generation = 0;
+  let lastRange = state.range;
+  let lastDates = "";
+
+  const datesOf = () =>
+    DATE_KEYS.map((key) => state.picks[key]?.value ?? "").join("|");
+
+  function reconcile() {
+    const dates = datesOf();
+    if (state.range !== lastRange && dates === lastDates)
+      DATE_KEYS.forEach((key) => delete state.picks[key]);
+    else if (dates !== lastDates && (state.picks.from || state.picks.to))
+      state.range = "all";
+    lastRange = state.range;
+    lastDates = datesOf();
+    bar.render();
+  }
+
+  function aroundBlock(block: Block) {
+    const at = {
+      value: block.blocked_at,
+      label: `${moment(block.blocked_at)} (block)`,
+    };
+    const choices: [string, string, () => void][] = [
+      [
+        "all",
+        "Both sides",
+        () => DATE_KEYS.forEach((key) => delete state.picks[key]),
+      ],
+      [
+        "before",
+        "Before block",
+        () => {
+          delete state.picks.from;
+          state.picks.to = at;
+        },
+      ],
+      [
+        "since",
+        "Since block",
+        () => {
+          delete state.picks.to;
+          state.picks.from = at;
+        },
+      ],
+    ];
+    const chosen =
+      !state.picks.from && !state.picks.to
+        ? "all"
+        : state.picks.to?.value === block.blocked_at && !state.picks.from
+          ? "before"
+          : state.picks.from?.value === block.blocked_at && !state.picks.to
+            ? "since"
+            : null;
+    windows.hidden = false;
+    windows.replaceChildren(
+      ...choices.map(([key, label, apply]) => {
+        const button = el("button", {
+          type: "button",
+          textContent: label,
+          className: key === chosen ? "on" : "",
+        });
+        button.setAttribute("aria-pressed", String(key === chosen));
+        button.addEventListener("click", () => {
+          apply();
+          show();
+        });
+        return button;
+      }),
+    );
+  }
 
   const remember = (client: Client) => {
     if (client.route)
@@ -131,19 +213,25 @@ export function wasteTab(id: string) {
   const firstPage = (page: CallPage) => {
     summary.className = "muted";
     summary.textContent = summaryText(page);
+    if (page.block) aroundBlock(page.block);
+    else windows.hidden = true;
     page.clients!.forEach(remember);
+    const to = state.picks.to && Date.parse(state.picks.to.value);
+    const sinceBlock =
+      page.block !== null && !(to && to <= Date.parse(page.block.blocked_at));
     clients.replaceChildren(
-      ...clientTable(page.clients!, page.block !== null, narrowTo),
+      ...clientTable(page.clients!, sinceBlock, narrowTo),
     );
   };
 
   function show() {
+    reconcile();
     const current = ++generation;
     const query = new URLSearchParams(
       Object.entries(state.picks).map(([key, pick]) => [key, pick.value]),
     );
     const from = rangeStart(state.range);
-    if (from) query.set("from", from);
+    if (from && !state.picks.from) query.set("from", from);
     if (state.q) query.set("q", state.q);
     const path = `/accounts/${encodeURIComponent(id)}/waste-requests?${query}`;
     clients.replaceChildren(
@@ -192,6 +280,8 @@ export function wasteTab(id: string) {
           VIA_KINDS.map((kind) => ({ value: kind, label: viaLabel(kind) })),
       },
       { key: "agent", label: "User agent", values: () => [...agents.values()] },
+      { key: "from", label: "From", input: "datetime-local", parse: parseDate },
+      { key: "to", label: "To", input: "datetime-local", parse: parseDate },
     ],
     onChange: show,
   });
@@ -200,7 +290,7 @@ export function wasteTab(id: string) {
   return el(
     "div",
     { className: "stack waste-tab" },
-    summary,
+    el("div", { className: "waste-summary" }, summary, windows),
     bar.element,
     el("h2", {
       className: "group-title",

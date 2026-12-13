@@ -13,6 +13,7 @@ export interface FilterField {
   label: string;
   values?: () => Pick[] | Promise<Pick[]>;
   parse?: (raw: string) => Pick | null;
+  input?: "datetime-local" | "date";
 }
 
 export interface FilterState {
@@ -145,7 +146,11 @@ export function filterBar(options: FilterBarOptions) {
       el("span", { className: "label", textContent: "Filter By" }),
       ...open.map((field) =>
         menuItem(field.label, "›", () =>
-          field.values ? showValues(field) : typeField(field),
+          field.values
+            ? showValues(field)
+            : field.input
+              ? showInput(field)
+              : typeField(field),
         ),
       ),
     );
@@ -168,6 +173,31 @@ export function filterBar(options: FilterBarOptions) {
           )
         : [el("span", { className: "muted", textContent: "Nothing to pick" })]),
     );
+  }
+
+  function showInput(field: FilterField) {
+    const entry = el("input", { className: "field", type: field.input });
+    entry.setAttribute("aria-label", field.label);
+    const apply = el("button", {
+      type: "button",
+      className: "button small",
+      textContent: "Apply",
+    });
+    const pick = () => {
+      const chosen = parseTerm(field, entry.value);
+      if (!entry.value || !chosen) return;
+      openMenu(false);
+      set(field.key, chosen);
+    };
+    apply.addEventListener("click", pick);
+    entry.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") pick();
+    });
+    menu.replaceChildren(
+      el("span", { className: "label", textContent: field.label }),
+      el("div", { className: "fbar-input" }, entry, apply),
+    );
+    entry.focus();
   }
 
   function typeField(field: FilterField) {

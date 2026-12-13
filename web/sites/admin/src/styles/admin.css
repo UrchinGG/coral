@@ -1004,6 +1004,18 @@ dialog {
   }
 }
 
+.waste-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+
+  & .seg {
+    align-self: center;
+  }
+}
+
 .waste-tab .route {
   min-width: 0;
 }
