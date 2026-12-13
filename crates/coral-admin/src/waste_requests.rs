@@ -41,6 +41,7 @@ const KEYS_SQL: &str = "SELECT api_key FROM member_api_keys WHERE member_id = $1
 pub struct WasteFilter {
     pub cursor: Option<String>,
     pub from: Option<DateTime<Utc>>,
+    pub to: Option<DateTime<Utc>>,
     pub q: Option<String>,
     pub route: Option<String>,
     pub method: Option<String>,
@@ -149,6 +150,7 @@ pub async fn waste_requests(
     let scope = Scope {
         member_id,
         since,
+        until: filter.to.map_or(now, |to| to.min(now)),
         filter: &filter,
     };
     let clients = match before {
@@ -171,7 +173,9 @@ pub async fn waste_requests(
          LEFT JOIN api_request_detail d ON d.ts = l.ts AND d.request_id = l.request_id",
     );
     scope.push_where(&mut query);
-    query.push(" AND l.ts < ").push_bind(before.unwrap_or(now));
+    if let Some(before) = before {
+        query.push(" AND l.ts < ").push_bind(before);
+    }
     query
         .push(" ORDER BY l.ts DESC LIMIT ")
         .push_bind(PAGE_SIZE);
@@ -202,6 +206,7 @@ pub async fn waste_requests(
 struct Scope<'a> {
     member_id: i64,
     since: DateTime<Utc>,
+    until: DateTime<Utc>,
     filter: &'a WasteFilter,
 }
 
@@ -212,7 +217,9 @@ impl Scope<'_> {
             .push(" WHERE l.member_id = ")
             .push_bind(self.member_id)
             .push(" AND l.ts >= ")
-            .push_bind(self.since);
+            .push_bind(self.since)
+            .push(" AND l.ts < ")
+            .push_bind(self.until);
         if let Some(route) = &filter.route {
             query
                 .push(" AND coalesce(l.route, l.path) = ")
@@ -672,6 +679,16 @@ mod tests {
         .await
         .unwrap();
         assert!(failed.items.is_empty());
+
+        let earlier = ask(WasteFilter {
+            to: Some(now - TimeDelta::seconds(15)),
+            ..WasteFilter::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(earlier.items.len(), 1);
+        assert_eq!(earlier.items[0].query.as_deref(), Some("uuid=first"));
+        assert_eq!(earlier.clients.unwrap()[0].requests, 1);
 
         let older = ask(WasteFilter {
             cursor: Some(all.items[0].ts.timestamp_micros().to_string()),
