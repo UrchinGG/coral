@@ -66,10 +66,9 @@
   import { can, session } from "@/lib/session";
   import { load, send } from "@/lib/api";
   import { el } from "@/lib/dom";
-  import { page } from "@/lib/paths";
   import { chargeRows, type Charges } from "@/lib/waste";
   import { FORMATS } from "@/lib/format";
-  import type { Labels } from "@/lib/members";
+  import { memberUrl, type Labels } from "@/lib/members";
   import { refLink, type Ref } from "@/lib/refs";
   import { moment } from "@/lib/time";
 
@@ -187,7 +186,7 @@
     return [
       el("a", {
         className: "button small",
-        href: page(`/urchin/waste?id=${block.account.discord_id}`),
+        href: `${memberUrl(block.account.discord_id)}&tab=waste`,
         textContent: "Requests",
         title: "Every request this account made in the last 14 days",
       }),

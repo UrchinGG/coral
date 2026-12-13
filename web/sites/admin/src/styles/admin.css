@@ -969,6 +969,56 @@ dialog {
   height: 96px;
 }
 
+.table-row.request.waste-call {
+  grid-template-columns: 104px minmax(240px, 3fr) 52px 84px minmax(160px, 1.4fr);
+  min-width: 720px;
+}
+
+.table-row.waste-client {
+  grid-template-columns:
+    minmax(220px, 1.6fr) 84px minmax(180px, 1.6fr)
+    72px 64px 84px;
+  min-width: 760px;
+  width: 100%;
+  border: 0;
+  border-top: 1px solid var(--color-divider);
+  background: none;
+  font: inherit;
+  font-size: var(--text-sm);
+  text-align: left;
+
+  &.blocked {
+    grid-template-columns:
+      minmax(220px, 1.6fr) 84px minmax(180px, 1.6fr)
+      72px 64px 84px 84px;
+    min-width: 840px;
+  }
+
+  &.head {
+    border-top: 0;
+    font-size: var(--text-2xs);
+  }
+
+  &:not(.head) {
+    cursor: pointer;
+  }
+}
+
+.waste-tab .route {
+  min-width: 0;
+}
+
+.waste-tab .target {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.table-note {
+  margin: 10px 14px;
+}
+
 .table-row.requesters {
   grid-template-columns: minmax(140px, 1.4fr) 90px 80px 60px 60px 110px 100px;
   min-width: 700px;
