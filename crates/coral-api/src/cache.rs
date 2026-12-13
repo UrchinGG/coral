@@ -2,6 +2,7 @@ use chrono::{DateTime, Duration, Utc};
 use clients::{ClientError, HypixelClient};
 use coral_redis::hypixel_calls::Caller;
 use coral_redis::minute_history::{CHANGED_SNAPSHOTS, FIRST_SNAPSHOTS, SNAPSHOT_HISTORY};
+use coral_redis::waste::Reason;
 use database::{CacheRepository, GuildCacheRepository, GuildCurrentRepository, SnapshotResult};
 use redis::aio::ConnectionManager;
 use reqlog::current_caller;
@@ -127,15 +128,15 @@ pub fn spawn_background_refresh(state: &AppState, uuid: &str) {
         let wasted = match fetched.value {
             Some(data) => {
                 let stored = store_player_snapshot(&state, &uuid, &data, None).await;
-                wasted_on_offline_player(&data, stored)
+                wasted_on_offline_player(&data, stored).then_some(Reason::Refresh)
             }
             None => {
                 hold_refresh(&state, &uuid, NOT_ON_HYPIXEL_FRESH).await;
-                true
+                Some(Reason::Unknown)
             }
         };
-        if wasted {
-            charge_wasted_call(&state, personal_key).await;
+        if let Some(reason) = wasted {
+            charge_wasted_call(&state, personal_key, reason, &uuid).await;
         }
     });
 }
@@ -152,7 +153,7 @@ pub fn spawn_snapshot_store(
     tokio::spawn(async move {
         let stored = store_player_snapshot(&state, &uuid, &data, username.as_deref()).await;
         if wasted_on_offline_player(&data, stored) {
-            charge_wasted_call(&state, personal_key).await;
+            charge_wasted_call(&state, personal_key, Reason::Lookup, &uuid).await;
         }
     });
 }
