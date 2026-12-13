@@ -7,6 +7,7 @@ use crate::framework::{AccessRank, AccessRankExt, Data};
 
 pub mod tag_history;
 pub mod tag_sources;
+pub mod waste;
 
 pub const COMMAND_NAME: &str = "staff";
 
@@ -15,6 +16,7 @@ pub fn register() -> CreateCommand<'static> {
         .description("Staff tools")
         .add_option(tag_history::register())
         .add_option(tag_sources::register())
+        .add_option(waste::register())
 }
 
 pub async fn run(ctx: &Context, command: &CommandInteraction, data: &Data) -> Result<()> {
@@ -24,6 +26,7 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, data: &Data) -> Re
     match name {
         tag_history::SUBCOMMAND_NAME => tag_history::run(ctx, command, data, options).await,
         tag_sources::SUBCOMMAND_NAME => tag_sources::run(ctx, command, data, options).await,
+        waste::SUBCOMMAND_NAME => waste::run(ctx, command, data, options).await,
         _ => Ok(()),
     }
 }
