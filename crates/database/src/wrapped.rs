@@ -1097,9 +1097,25 @@ mod tests {
             Some("2026-11-02T00:00:00Z"),
         )
         .await;
-        vote(&pool, scored, voter, "accept", "active", "2026-11-01T10:00:00Z").await;
+        vote(
+            &pool,
+            scored,
+            voter,
+            "accept",
+            "active",
+            "2026-11-01T10:00:00Z",
+        )
+        .await;
         let open = review(&pool, voter + 1, "open", "2026-11-01T00:00:00Z", None).await;
-        vote(&pool, open, voter, "reject", "active", "2026-11-03T10:00:00Z").await;
+        vote(
+            &pool,
+            open,
+            voter,
+            "reject",
+            "active",
+            "2026-11-03T10:00:00Z",
+        )
+        .await;
 
         let repo = WrappedRepository::new(&pool);
         let rules = ReviewRules::DEFAULT;
@@ -1123,11 +1139,7 @@ mod tests {
             Some(10)
         );
         assert_eq!(
-            find(
-                repo.voter_ranking(YearWindow::year(2027))
-                    .await
-                    .unwrap()
-            ),
+            find(repo.voter_ranking(YearWindow::year(2027)).await.unwrap()),
             None
         );
 
