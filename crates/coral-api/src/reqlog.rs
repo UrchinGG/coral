@@ -14,8 +14,8 @@ use serde_json::{Map, Value};
 use tokio::task::JoinHandle;
 
 use reqlog::{
-    Caller, Cause, Client, Detail, KEY_PREFIX_CHARS, KeyKind, LogEntry, MAX_REQUEST_BODY, Recorded,
-    RequestContext, SHUTDOWN_DRAIN, STORED_BODY_BYTES, SUBJECT_SOURCES_ENV, StoredText,
+    Caller, Cause, Client, Detail, KEY_PREFIX_CHARS, KeyKind, LogEntry, MAX_REQUEST_BODY, Origin,
+    Recorded, RequestContext, SHUTDOWN_DRAIN, STORED_BODY_BYTES, SUBJECT_SOURCES_ENV, StoredText,
     SubjectSources, WriterConfig,
 };
 
@@ -94,7 +94,7 @@ pub async fn log_requests(State(log): State<RequestLog>, request: Request, next:
     let facts = RequestFacts::capture(&request);
     let (parts, body) = request.into_parts();
     let body = ReceivedBody::read(body).await;
-    let context = Arc::new(RequestContext::default());
+    let context = Arc::new(RequestContext::new(facts.origin()));
     let response = match &body {
         ReceivedBody::Complete(bytes) => {
             let request = Request::from_parts(parts, Body::from(bytes.clone()));
@@ -125,6 +125,13 @@ pub async fn log_requests(State(log): State<RequestLog>, request: Request, next:
 }
 
 impl RequestFacts {
+    fn origin(&self) -> Origin {
+        Origin {
+            route: self.route.clone(),
+            user_agent: self.client.user_agent.clone(),
+        }
+    }
+
     fn capture(request: &Request) -> Self {
         let headers = request.headers();
         let key = api_key(request);

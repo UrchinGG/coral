@@ -10,6 +10,13 @@ tokio::task_local! {
 #[derive(Debug, Default)]
 pub struct RequestContext {
     recorded: Mutex<Recorded>,
+    origin: Origin,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Origin {
+    pub route: Option<String>,
+    pub user_agent: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -21,6 +28,13 @@ pub struct Recorded {
 }
 
 impl RequestContext {
+    pub fn new(origin: Origin) -> Self {
+        Self {
+            recorded: Mutex::default(),
+            origin,
+        }
+    }
+
     pub fn take(&self) -> Recorded {
         std::mem::take(&mut *self.lock())
     }
@@ -43,6 +57,10 @@ pub fn current_caller() -> Option<Caller> {
         .try_with(|context| context.lock().caller)
         .ok()
         .flatten()
+}
+
+pub fn current_origin() -> Option<Origin> {
+    CONTEXT.try_with(|context| context.origin.clone()).ok()
 }
 
 pub fn record_cause(cause: Cause) {
@@ -106,6 +124,20 @@ mod tests {
         .await;
         assert_eq!(caller, Some(Caller::member(KeyKind::Developer, 3)));
         assert_eq!(current_caller(), None);
+    }
+
+    #[tokio::test]
+    async fn the_origin_is_read_inside_the_request() {
+        let origin = Origin {
+            route: Some("/v3/player".into()),
+            user_agent: Some("overlay/2".into()),
+        };
+        let context = Arc::new(RequestContext::new(origin.clone()));
+        assert_eq!(
+            scope(context, async { current_origin() }).await,
+            Some(origin)
+        );
+        assert_eq!(current_origin(), None);
     }
 
     #[test]
