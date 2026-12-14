@@ -378,6 +378,9 @@ impl Handler {
             _ if id.starts_with(commands::admin::staff::tag_history::PAGE_PREFIX) => {
                 commands::admin::staff::tag_history::handle_page(ctx, component, &self.data).await
             }
+            _ if id.starts_with(commands::admin::staff::mc_clients::PAGE_PREFIX) => {
+                commands::admin::staff::mc_clients::handle_page(ctx, component, &self.data).await
+            }
             _ if id.starts_with("guild_pg:") => {
                 commands::blacklist::guild::handle_page(ctx, component, &self.data).await
             }

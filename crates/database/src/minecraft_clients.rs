@@ -28,6 +28,7 @@ impl<'a> MinecraftClientRepository<'a> {
         &self,
         since: DateTime<Utc>,
         limit: i64,
+        offset: i64,
     ) -> Result<Vec<MinecraftClient>, sqlx::Error> {
         sqlx::query_as(
             "SELECT user_agent,
@@ -40,12 +41,13 @@ impl<'a> MinecraftClientRepository<'a> {
              WHERE ts >= $1 AND (actor_uuid IS NOT NULL OR route = $2 OR route = $3)
              GROUP BY user_agent
              ORDER BY players DESC, requests DESC, sign_ins DESC, user_agent
-             LIMIT $4",
+             LIMIT $4 OFFSET $5",
         )
         .bind(since)
         .bind(SIGN_IN_ROUTE)
         .bind(CHALLENGE_ROUTE)
         .bind(limit)
+        .bind(offset)
         .fetch_all(self.pool)
         .await
     }
