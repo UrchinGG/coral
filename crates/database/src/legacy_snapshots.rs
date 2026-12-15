@@ -80,10 +80,10 @@ async fn convert_player(conn: &mut PgConnection, uuid: &str) -> Result<(), sqlx:
                 let first_state = state_at(conn, uuid, first_new, id).await?;
                 let joined = calculate_delta(&first_state, &last_seen)
                     .unwrap_or_else(|| Value::Object(Map::new()));
-                sqlx::query("UPDATE player_history SET data = $3 WHERE uuid = $1 AND id = $2")
+                sqlx::query("UPDATE player_history SET data = $3::json WHERE uuid = $1 AND id = $2")
                     .bind(uuid)
                     .bind(id)
-                    .bind(joined)
+                    .bind(joined.to_string())
                     .execute(&mut *conn)
                     .await?;
             }
@@ -101,13 +101,13 @@ async fn convert_player(conn: &mut PgConnection, uuid: &str) -> Result<(), sqlx:
         for o in &observations {
             sqlx::query(
                 "INSERT INTO player_history (uuid, timestamp, source, username, data)
-                 VALUES ($1, $2, $3, $4, $5)",
+                 VALUES ($1, $2, $3, $4, $5::json)",
             )
             .bind(uuid)
             .bind(o.timestamp)
             .bind(&o.source)
             .bind(&o.username)
-            .bind(&o.undo)
+            .bind(o.undo.to_string())
             .execute(&mut *conn)
             .await?;
         }

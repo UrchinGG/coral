@@ -335,12 +335,12 @@ async fn insert_change(
     username: Option<&str>,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO player_history (uuid, source, username, data) VALUES ($1, $2, $3, $4)",
+        "INSERT INTO player_history (uuid, source, username, data) VALUES ($1, $2, $3, $4::json)",
     )
     .bind(uuid)
     .bind(source)
     .bind(username)
-    .bind(undo)
+    .bind(undo.to_string())
     .execute(conn)
     .await?;
     Ok(())

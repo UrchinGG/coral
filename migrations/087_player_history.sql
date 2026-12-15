@@ -14,7 +14,9 @@ CREATE TABLE IF NOT EXISTS player_history (
     id BIGINT GENERATED ALWAYS AS IDENTITY,
     source VARCHAR(32),
     username VARCHAR(16),
-    data JSONB NOT NULL,
+    -- Plain json: undos are small and only ever read whole, where jsonb's
+    -- per-key offsets and numeric encoding cost about a fifth more space.
+    data JSON NOT NULL,
     PRIMARY KEY (uuid, timestamp, id)
 );
 
