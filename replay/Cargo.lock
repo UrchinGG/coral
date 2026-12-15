@@ -214,10 +214,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "brotli-decompressor"
-version = "6.1.1"
+name = "brotli"
+version = "9.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28a996bd762f99a48a3aebaa662ff203cc4fb388706eff2e88e7cb459d013a62"
+checksum = "8aa80dae1bf2461007e6b64308edc7c59b1aca84e5b0fc59dc0a22606d897a86"
+dependencies = [
+ "alloc-no-stdlib",
+ "alloc-stdlib",
+ "brotli-decompressor",
+]
+
+[[package]]
+name = "brotli-decompressor"
+version = "6.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "968e28b51837a735d00f25c8d10cca6ab376cec4813a65bb8eab1bbce97502c2"
 dependencies = [
  "alloc-no-stdlib",
  "alloc-stdlib",
@@ -1994,10 +2005,12 @@ version = "0.1.0"
 name = "replay-file"
 version = "0.1.0"
 dependencies = [
+ "brotli",
  "brotli-decompressor",
  "replay-protocol",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
  "zip 9.1.0",
 ]
@@ -2040,7 +2053,6 @@ dependencies = [
  "tokio-socks",
  "ureq",
  "uuid",
- "zip 9.1.0",
 ]
 
 [[package]]
