@@ -2,6 +2,8 @@ use chrono::{DateTime, Utc};
 use futures_util::{StreamExt, TryStreamExt};
 use serde_json::{Map, Value};
 use sqlx::{PgExecutor, PgPool};
+use std::sync::LazyLock;
+use zstd_safe::{CCtx, CDict, DCtx, DDict};
 
 pub enum SnapshotResult {
     Stored { first: bool },
@@ -381,12 +383,22 @@ const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 // millisecond, and it saves about 5% over the default.
 const ZSTD_LEVEL: i32 = 19;
 
+/// Undos repeat the same key names, so a dictionary of them halves what zstd
+/// alone leaves. Trained on undos of 200 Hypixel leaderboard players. Frames
+/// record its id: a retrained dictionary must be added beside this one, since
+/// existing frames only decompress with the dictionary they were written with.
+static UNDO_DICTIONARY: &[u8] = include_bytes!("undo_dictionary.zstd");
+static COMPRESSION_DICTIONARY: LazyLock<CDict<'static>> =
+    LazyLock::new(|| CDict::create(UNDO_DICTIONARY, ZSTD_LEVEL));
+static DECOMPRESSION_DICTIONARY: LazyLock<DDict<'static>> =
+    LazyLock::new(|| DDict::create(UNDO_DICTIONARY));
+
 /// An undo as stored: a zstd frame of its JSON, or the JSON itself when that
 /// is shorter. JSON text never starts with the zstd magic number.
 pub(crate) fn pack_undo(undo: &Value) -> Vec<u8> {
     let json = undo.to_string().into_bytes();
     let mut packed = Vec::with_capacity(zstd_safe::compress_bound(json.len()));
-    match zstd_safe::compress(&mut packed, &json, ZSTD_LEVEL) {
+    match CCtx::create().compress_using_cdict(&mut packed, &json, &COMPRESSION_DICTIONARY) {
         Ok(_) if packed.len() < json.len() => packed,
         _ => json,
     }
@@ -402,7 +414,8 @@ pub(crate) fn unpack_undo(stored: &[u8]) -> Result<Value, sqlx::Error> {
         .flatten()
         .ok_or_else(|| decode_error("an undo's zstd frame has no content size".into()))?;
     let mut json = Vec::with_capacity(size as usize);
-    zstd_safe::decompress(&mut json, stored)
+    DCtx::create()
+        .decompress_using_ddict(&mut json, stored, &DECOMPRESSION_DICTIONARY)
         .map_err(|code| decode_error(zstd_safe::get_error_name(code).to_string()))?;
     serde_json::from_slice(&json).map_err(|e| decode_error(e.to_string()))
 }
