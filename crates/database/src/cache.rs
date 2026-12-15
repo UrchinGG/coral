@@ -100,7 +100,7 @@ impl<'a> CacheRepository<'a> {
         let first = current.is_none();
         let undo = match current {
             None => Value::Object(Map::new()),
-            Some(current) => match calculate_delta(data, &current) {
+            Some(current) => match calculate_undo(data, &current) {
                 Some(undo) => undo,
                 None => {
                     tx.commit().await?;
@@ -256,7 +256,14 @@ impl<'a> CacheRepository<'a> {
         if self.get_username(uuid).await?.as_deref() == Some(username) {
             return Ok(());
         }
-        insert_change(self.pool, uuid, &Value::Object(Map::new()), None, Some(username)).await
+        insert_change(
+            self.pool,
+            uuid,
+            &Value::Object(Map::new()),
+            None,
+            Some(username),
+        )
+        .await
     }
 
     /// `map` of the player at each snapshot, oldest first.
@@ -308,7 +315,10 @@ impl<'a> CacheRepository<'a> {
                 first_seen = Some(timestamp);
                 next = changes.try_next().await?;
             }
-            let seen_at = next.as_ref().map(|(timestamp, _)| *timestamp).or(first_seen);
+            let seen_at = next
+                .as_ref()
+                .map(|(timestamp, _)| *timestamp)
+                .or(first_seen);
             results[index] = seen_at.map(|timestamp| (timestamp, current.clone()));
         }
         Ok(results)
@@ -350,10 +360,24 @@ pub(crate) fn with_millis_tolerance(at: DateTime<Utc>) -> DateTime<Utc> {
     at + chrono::Duration::milliseconds(1)
 }
 
+/// The delta that turns `old` into `new`, for showing what changed.
 pub fn calculate_delta(old: &Value, new: &Value) -> Option<Value> {
+    delta(old, new, false)
+}
+
+/// Like `calculate_delta`, but for storing: a changed array that keeps some of
+/// its items is written as a splice when that is shorter than the whole array.
+pub fn calculate_undo(newer: &Value, older: &Value) -> Option<Value> {
+    delta(newer, older, true)
+}
+
+const DELTA_REMOVED: &str = "$removed";
+const DELTA_SPLICE: &str = "$splice";
+
+fn delta(old: &Value, new: &Value, splice_arrays: bool) -> Option<Value> {
     match (old, new) {
         (Value::Object(old_map), Value::Object(new_map)) => {
-            let delta = calculate_object_delta(old_map, new_map);
+            let delta = object_delta(old_map, new_map, splice_arrays);
             if delta.is_empty() {
                 None
             } else {
@@ -361,26 +385,28 @@ pub fn calculate_delta(old: &Value, new: &Value) -> Option<Value> {
             }
         }
         _ if old == new => None,
+        (Value::Array(old_items), Value::Array(new_items)) if splice_arrays => {
+            Some(array_delta(old_items, new_items))
+        }
         _ => Some(new.clone()),
     }
 }
 
-const DELTA_REMOVED: &str = "$removed";
-
-fn calculate_object_delta(
+fn object_delta(
     old: &Map<String, Value>,
     new: &Map<String, Value>,
+    splice_arrays: bool,
 ) -> Map<String, Value> {
-    let mut delta = Map::new();
+    let mut delta_map = Map::new();
     for (key, new_value) in new {
         match old.get(key) {
             Some(old_value) => {
-                if let Some(field_delta) = calculate_delta(old_value, new_value) {
-                    delta.insert(key.clone(), field_delta);
+                if let Some(field_delta) = delta(old_value, new_value, splice_arrays) {
+                    delta_map.insert(key.clone(), field_delta);
                 }
             }
             None => {
-                delta.insert(key.clone(), new_value.clone());
+                delta_map.insert(key.clone(), new_value.clone());
             }
         }
     }
@@ -390,9 +416,39 @@ fn calculate_object_delta(
         .map(|key| Value::String(key.clone()))
         .collect();
     if !removed.is_empty() {
-        delta.insert(DELTA_REMOVED.to_string(), Value::Array(removed));
+        delta_map.insert(DELTA_REMOVED.to_string(), Value::Array(removed));
     }
-    delta
+    delta_map
+}
+
+/// `{"$splice": [head, tail, middle]}` keeps the base's first `head` and last
+/// `tail` items with `middle` between them. Arrays mostly grow at one end
+/// (achievements, quest completions), so this is usually a few bytes instead
+/// of the whole array.
+fn array_delta(old: &[Value], new: &[Value]) -> Value {
+    let head = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let tail = old[head..]
+        .iter()
+        .rev()
+        .zip(new[head..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let whole = Value::Array(new.to_vec());
+    let splice = serde_json::json!({ DELTA_SPLICE: [head, tail, &new[head..new.len() - tail]] });
+    if splice.to_string().len() < whole.to_string().len() {
+        splice
+    } else {
+        whole
+    }
+}
+
+fn apply_splice(items: &mut Vec<Value>, splice: &Value) {
+    if let Some([head, tail, Value::Array(middle)]) = splice.as_array().map(Vec::as_slice)
+        && let (Some(head), Some(tail)) = (head.as_u64(), tail.as_u64())
+    {
+        let end = items.len() - tail as usize;
+        items.splice(head as usize..end, middle.iter().cloned());
+    }
 }
 
 pub fn deep_merge_mut(base: &mut Value, delta: &Value) {
@@ -416,6 +472,9 @@ pub fn deep_merge_mut(base: &mut Value, delta: &Value) {
                     }
                 }
             }
+        }
+        (Value::Array(items), Value::Object(delta_map)) if delta_map.contains_key(DELTA_SPLICE) => {
+            apply_splice(items, &delta_map[DELTA_SPLICE]);
         }
         (base, delta) => *base = delta.clone(),
     }
@@ -533,7 +592,10 @@ mod tests {
         }
         let seen = [&states[0], &states[1], &states[1], &states[2], &states[3]];
 
-        let times = repo.list_snapshot_timestamps(&uuid, None, None).await.unwrap();
+        let times = repo
+            .list_snapshot_timestamps(&uuid, None, None)
+            .await
+            .unwrap();
         let mut at = Vec::new();
         for time in &times {
             at.push(repo.get_snapshot_at(&uuid, *time).await.unwrap().unwrap());
@@ -557,7 +619,11 @@ mod tests {
         assert_eq!(earliest.as_ref(), Some(&states[0]));
         assert_eq!(
             mapped,
-            times.iter().copied().zip(seen.map(Value::clone)).collect::<Vec<_>>()
+            times
+                .iter()
+                .copied()
+                .zip(seen.map(Value::clone))
+                .collect::<Vec<_>>()
         );
         assert_eq!(
             picked,
@@ -637,6 +703,29 @@ mod tests {
         let mut reconstructed = old.clone();
         deep_merge_mut(&mut reconstructed, &delta);
         assert_eq!(reconstructed, new);
+    }
+
+    #[test]
+    fn an_array_undo_stores_only_what_the_newer_array_changed() {
+        let older =
+            json!({"done": ["first_quest", "second_quest"], "recent": [3, 2, 1], "small": [1]});
+        let newer = json!({
+            "done": ["first_quest", "second_quest", "third_quest"],
+            "recent": [5, 4, 3, 2],
+            "small": [2],
+        });
+        let undo = calculate_undo(&newer, &older).unwrap();
+        let mut restored = newer.clone();
+        deep_merge_mut(&mut restored, &undo);
+
+        assert_eq!(restored, older);
+        assert_eq!(undo["done"], json!({"$splice": [2, 0, []]}));
+        assert_eq!(undo["recent"], json!([3, 2, 1]));
+        assert_eq!(undo["small"], json!([1]));
+        assert_eq!(
+            calculate_delta(&older, &newer).unwrap()["done"],
+            newer["done"]
+        );
     }
 
     #[test]

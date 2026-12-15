@@ -1,8 +1,8 @@
 //! Moves the old forward-delta `player_snapshots` into `player_current` and the
 //! undo-delta `player_history`. Delete this with the old table once it is empty.
 
+use crate::cache::{calculate_undo, deep_merge_mut};
 use chrono::{DateTime, Utc};
-use crate::cache::{calculate_delta, deep_merge_mut};
 use serde_json::{Map, Value};
 use sqlx::{FromRow, PgConnection, PgPool};
 
@@ -78,14 +78,16 @@ async fn convert_player(conn: &mut PgConnection, uuid: &str) -> Result<(), sqlx:
         match first_new {
             Some((first_new, id)) => {
                 let first_state = state_at(conn, uuid, first_new, id).await?;
-                let joined = calculate_delta(&first_state, &last_seen)
+                let joined = calculate_undo(&first_state, &last_seen)
                     .unwrap_or_else(|| Value::Object(Map::new()));
-                sqlx::query("UPDATE player_history SET data = $3::json WHERE uuid = $1 AND id = $2")
-                    .bind(uuid)
-                    .bind(id)
-                    .bind(joined.to_string())
-                    .execute(&mut *conn)
-                    .await?;
+                sqlx::query(
+                    "UPDATE player_history SET data = $3::json WHERE uuid = $1 AND id = $2",
+                )
+                .bind(uuid)
+                .bind(id)
+                .bind(joined.to_string())
+                .execute(&mut *conn)
+                .await?;
             }
             None => {
                 sqlx::query(
@@ -126,11 +128,10 @@ async fn state_at(
     timestamp: DateTime<Utc>,
     id: i64,
 ) -> Result<Value, sqlx::Error> {
-    let mut state: Value =
-        sqlx::query_scalar("SELECT data FROM player_current WHERE uuid = $1")
-            .bind(uuid)
-            .fetch_one(&mut *conn)
-            .await?;
+    let mut state: Value = sqlx::query_scalar("SELECT data FROM player_current WHERE uuid = $1")
+        .bind(uuid)
+        .fetch_one(&mut *conn)
+        .await?;
     let undos: Vec<Value> = sqlx::query_scalar(
         "SELECT data FROM player_history WHERE uuid = $1 AND (timestamp, id) > ($2, $3)
          ORDER BY timestamp DESC, id DESC",
@@ -164,7 +165,7 @@ fn replay(rows: Vec<OldRow>) -> Option<(Value, Vec<Observation>)> {
         };
         let undo = state
             .as_ref()
-            .and_then(|previous| calculate_delta(&next, previous))
+            .and_then(|previous| calculate_undo(&next, previous))
             .unwrap_or_else(|| Value::Object(Map::new()));
         observations.push(Observation {
             timestamp: row.timestamp,
@@ -207,7 +208,13 @@ mod tests {
         for (at, source, username, is_baseline, data) in [
             (day(1), "api", "Old", true, first.clone()),
             (day(2), "api", "Old", false, json!({"stats": {"wins": 2}})),
-            (day(2) + chrono::Duration::seconds(1), "promotion", "Old", true, second.clone()),
+            (
+                day(2) + chrono::Duration::seconds(1),
+                "promotion",
+                "Old",
+                true,
+                second.clone(),
+            ),
             (day(3), "api", "Old", false, json!({"$removed": ["karma"]})),
             (day(4), "api", "Renamed", false, json!({})),
         ] {
@@ -227,11 +234,17 @@ mod tests {
         }
         let cache = CacheRepository::new(&pool);
         let since = json!({"stats": {"wins": 7}});
-        cache.store_snapshot(&uuid, &since, None, None).await.unwrap();
+        cache
+            .store_snapshot(&uuid, &since, None, None)
+            .await
+            .unwrap();
 
         convert_legacy_snapshots(&pool).await.unwrap();
         let again = convert_legacy_snapshots(&pool).await.unwrap();
-        let times = cache.list_snapshot_timestamps(&uuid, None, None).await.unwrap();
+        let times = cache
+            .list_snapshot_timestamps(&uuid, None, None)
+            .await
+            .unwrap();
         let mut states = Vec::new();
         for time in &times {
             states.push(cache.get_snapshot_at(&uuid, *time).await.unwrap().unwrap());
