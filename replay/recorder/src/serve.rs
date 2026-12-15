@@ -13,7 +13,7 @@ use database::{
 use replay_recorder::{
     Bot, BotState, Coverage, Endpoint, Error, Failure as RecordingFailure, FailureCode,
     FailureKind, Http, HypixelRank, Identity, Job, MIN_NETWORK_LEVEL, Profile, Proxy, Recording,
-    await_approval, merge, request_device_code, sign_in, write_mcpr,
+    await_approval, merge, request_device_code, sign_in, write_recording,
 };
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -42,7 +42,7 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const RESTART_DELAY: Duration = Duration::from_secs(60);
 const RECORDINGS_DIRECTORY: &str = "RECORDINGS_DIR";
 const DEFAULT_RECORDINGS_DIRECTORY: &str = "/recordings";
-const RECORDING_EXTENSION: &str = "mcpr";
+const RECORDING_EXTENSION: &str = "urp";
 const SWEEP_EVERY_TICKS: u32 = 15;
 const REVIEW_WINDOW_DAYS: i32 = 3;
 const WAITING_PER_SUBMITTER: i64 = 5;
@@ -592,7 +592,7 @@ impl Service {
         let partial = finished.with_extension("partial");
         let server = self.server.clone();
         tokio::task::spawn_blocking(move || {
-            write_mcpr(&partial, &recording.packets, &server)?;
+            write_recording(&partial, &recording.packets, &server)?;
             std::fs::rename(&partial, &finished)?;
             Ok(std::fs::metadata(&finished)?.len())
         })
