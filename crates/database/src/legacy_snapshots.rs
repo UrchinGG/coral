@@ -1,7 +1,9 @@
 //! Moves the old forward-delta `player_snapshots` into `player_current` and the
 //! undo-delta `player_history`. Delete this with the old table once it is empty.
 
-use crate::cache::{calculate_undo, deep_merge_mut, pack_undo, unpack_undo};
+use crate::cache::{
+    calculate_undo, deep_merge_mut, pack_undo, read_current, split_quests, unpack_undo,
+};
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
 use sqlx::{FromRow, PgConnection, PgPool};
@@ -88,12 +90,15 @@ async fn convert_player(conn: &mut PgConnection, uuid: &str) -> Result<(), sqlx:
                     .await?;
             }
             None => {
+                let (rest, quests) = split_quests(&last_seen);
                 sqlx::query(
-                    "INSERT INTO player_current (uuid, updated_at, data) VALUES ($1, $2, $3)",
+                    "INSERT INTO player_current (uuid, updated_at, data, quests)
+                     VALUES ($1, $2, $3, $4)",
                 )
                 .bind(uuid)
                 .bind(observations.last().map(|o| o.timestamp))
-                .bind(&last_seen)
+                .bind(rest)
+                .bind(quests)
                 .execute(&mut *conn)
                 .await?;
             }
@@ -126,10 +131,9 @@ async fn state_at(
     timestamp: DateTime<Utc>,
     id: i64,
 ) -> Result<Value, sqlx::Error> {
-    let mut state: Value = sqlx::query_scalar("SELECT data FROM player_current WHERE uuid = $1")
-        .bind(uuid)
-        .fetch_one(&mut *conn)
-        .await?;
+    let mut state = read_current(&mut *conn, uuid)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)?;
     let undos: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT data FROM player_history WHERE uuid = $1 AND (timestamp, id) > ($2, $3)
          ORDER BY timestamp DESC, id DESC",

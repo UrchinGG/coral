@@ -93,11 +93,7 @@ impl<'a> CacheRepository<'a> {
         .bind(uuid)
         .execute(&mut *tx)
         .await?;
-        let current: Option<Value> =
-            sqlx::query_scalar("SELECT data FROM player_current WHERE uuid = $1")
-                .bind(uuid)
-                .fetch_optional(&mut *tx)
-                .await?;
+        let current = read_current(&mut *tx, uuid).await?;
 
         let first = current.is_none();
         let undo = match current {
@@ -114,12 +110,16 @@ impl<'a> CacheRepository<'a> {
             },
         };
         insert_change(&mut *tx, uuid, &undo, source, username).await?;
+        let (rest, quests) = split_quests(data);
         sqlx::query(
-            "INSERT INTO player_current (uuid, updated_at, data) VALUES ($1, clock_timestamp(), $2)
-             ON CONFLICT (uuid) DO UPDATE SET updated_at = EXCLUDED.updated_at, data = EXCLUDED.data",
+            "INSERT INTO player_current (uuid, updated_at, data, quests)
+             VALUES ($1, clock_timestamp(), $2, $3)
+             ON CONFLICT (uuid) DO UPDATE SET updated_at = EXCLUDED.updated_at,
+                 data = EXCLUDED.data, quests = EXCLUDED.quests",
         )
         .bind(uuid)
-        .bind(data)
+        .bind(rest)
+        .bind(quests)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -127,10 +127,7 @@ impl<'a> CacheRepository<'a> {
     }
 
     pub async fn get_latest_snapshot(&self, uuid: &str) -> Result<Option<Value>, sqlx::Error> {
-        sqlx::query_scalar("SELECT data FROM player_current WHERE uuid = $1")
-            .bind(uuid)
-            .fetch_optional(self.pool)
-            .await
+        read_current(self.pool, uuid).await
     }
 
     /// The player as last seen at `timestamp`, or as first seen when that is
@@ -381,7 +378,7 @@ async fn insert_change(
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 // Undos are a few hundred bytes, so even the slowest level takes well under a
 // millisecond, and it saves about 5% over the default.
-const ZSTD_LEVEL: i32 = 19;
+const UNDO_ZSTD_LEVEL: i32 = 19;
 
 /// Undos repeat the same key names, so a dictionary of them halves what zstd
 /// alone leaves. Trained on undos of 200 Hypixel leaderboard players. Frames
@@ -389,22 +386,83 @@ const ZSTD_LEVEL: i32 = 19;
 /// existing frames only decompress with the dictionary they were written with.
 static UNDO_DICTIONARY: &[u8] = include_bytes!("undo_dictionary.zstd");
 static COMPRESSION_DICTIONARY: LazyLock<CDict<'static>> =
-    LazyLock::new(|| CDict::create(UNDO_DICTIONARY, ZSTD_LEVEL));
+    LazyLock::new(|| CDict::create(UNDO_DICTIONARY, UNDO_ZSTD_LEVEL));
 static DECOMPRESSION_DICTIONARY: LazyLock<DDict<'static>> =
     LazyLock::new(|| DDict::create(UNDO_DICTIONARY));
 
 /// An undo as stored: a zstd frame of its JSON, or the JSON itself when that
-/// is shorter. JSON text never starts with the zstd magic number.
+/// is shorter.
 pub(crate) fn pack_undo(undo: &Value) -> Vec<u8> {
-    let json = undo.to_string().into_bytes();
+    zstd_or_json(undo, |packed, json| {
+        CCtx::create().compress_using_cdict(packed, json, &COMPRESSION_DICTIONARY)
+    })
+}
+
+pub(crate) fn unpack_undo(stored: &[u8]) -> Result<Value, sqlx::Error> {
+    read_zstd_or_json(stored, |json, frame| {
+        DCtx::create().decompress_using_ddict(json, frame, &DECOMPRESSION_DICTIONARY)
+    })
+}
+
+const QUESTS: &str = "quests";
+// The knee of size against time on 60 KB of quests: about 5 ms, where level 19
+// takes 15 ms to save another 6% and level 3 leaves a third more.
+const QUESTS_ZSTD_LEVEL: i32 = 15;
+
+/// `player` without its quests, and the quests packed for `player_current`.
+pub(crate) fn split_quests(player: &Value) -> (Value, Option<Vec<u8>>) {
+    let mut rest = player.clone();
+    let quests = rest
+        .as_object_mut()
+        .and_then(|fields| fields.remove(QUESTS));
+    let packed = quests.map(|quests| {
+        zstd_or_json(&quests, |packed, json| {
+            zstd_safe::compress(packed, json, QUESTS_ZSTD_LEVEL)
+        })
+    });
+    (rest, packed)
+}
+
+pub(crate) fn join_quests(mut data: Value, quests: Option<&[u8]>) -> Result<Value, sqlx::Error> {
+    if let (Some(fields), Some(quests)) = (data.as_object_mut(), quests) {
+        let quests = read_zstd_or_json(quests, zstd_safe::decompress)?;
+        fields.insert(QUESTS.to_string(), quests);
+    }
+    Ok(data)
+}
+
+/// A player's latest object, with their quests put back.
+pub(crate) async fn read_current(
+    conn: impl PgExecutor<'_>,
+    uuid: &str,
+) -> Result<Option<Value>, sqlx::Error> {
+    let row: Option<(Value, Option<Vec<u8>>)> =
+        sqlx::query_as("SELECT data, quests FROM player_current WHERE uuid = $1")
+            .bind(uuid)
+            .fetch_optional(conn)
+            .await?;
+    row.map(|(data, quests)| join_quests(data, quests.as_deref()))
+        .transpose()
+}
+
+/// JSON text never starts with the zstd magic number, so a column can hold
+/// either, and keeps the plain JSON when compressing would not shrink it.
+fn zstd_or_json(
+    value: &Value,
+    compress: impl FnOnce(&mut Vec<u8>, &[u8]) -> zstd_safe::SafeResult,
+) -> Vec<u8> {
+    let json = value.to_string().into_bytes();
     let mut packed = Vec::with_capacity(zstd_safe::compress_bound(json.len()));
-    match CCtx::create().compress_using_cdict(&mut packed, &json, &COMPRESSION_DICTIONARY) {
+    match compress(&mut packed, &json) {
         Ok(_) if packed.len() < json.len() => packed,
         _ => json,
     }
 }
 
-pub(crate) fn unpack_undo(stored: &[u8]) -> Result<Value, sqlx::Error> {
+fn read_zstd_or_json(
+    stored: &[u8],
+    decompress: impl FnOnce(&mut Vec<u8>, &[u8]) -> zstd_safe::SafeResult,
+) -> Result<Value, sqlx::Error> {
     let decode_error = |message: String| sqlx::Error::Decode(message.into());
     if !stored.starts_with(&ZSTD_MAGIC) {
         return serde_json::from_slice(stored).map_err(|e| decode_error(e.to_string()));
@@ -412,10 +470,9 @@ pub(crate) fn unpack_undo(stored: &[u8]) -> Result<Value, sqlx::Error> {
     let size = zstd_safe::get_frame_content_size(stored)
         .ok()
         .flatten()
-        .ok_or_else(|| decode_error("an undo's zstd frame has no content size".into()))?;
+        .ok_or_else(|| decode_error("a zstd frame has no content size".into()))?;
     let mut json = Vec::with_capacity(size as usize);
-    DCtx::create()
-        .decompress_using_ddict(&mut json, stored, &DECOMPRESSION_DICTIONARY)
+    decompress(&mut json, stored)
         .map_err(|code| decode_error(zstd_safe::get_error_name(code).to_string()))?;
     serde_json::from_slice(&json).map_err(|e| decode_error(e.to_string()))
 }
@@ -702,6 +759,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quests_stored_apart_come_back_in_every_read() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let uuid = format!("{:032x}", Utc::now().timestamp_nanos_opt().unwrap());
+        let repo = CacheRepository::new(&pool);
+        let quests = |done: u64| {
+            let completions: Vec<Value> = (0..done).map(|time| json!({"time": time})).collect();
+            json!({"bedwars_daily_win": {"completions": completions}})
+        };
+        let states = [
+            json!({"stats": {"wins": 1}, "quests": quests(40)}),
+            json!({"stats": {"wins": 2}, "quests": quests(41)}),
+            json!({"stats": {"wins": 2}}),
+        ];
+        for state in &states {
+            repo.store_snapshot(&uuid, state, Some(TEST_SOURCE), None)
+                .await
+                .unwrap();
+        }
+        let times = repo
+            .list_snapshot_timestamps(&uuid, None, None)
+            .await
+            .unwrap();
+        let mut seen = Vec::new();
+        for time in &times {
+            seen.push(repo.get_snapshot_at(&uuid, *time).await.unwrap().unwrap());
+        }
+        let stored_quests: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT quests FROM player_current WHERE uuid = $1")
+                .bind(&uuid)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        forget_player(&pool, &uuid).await;
+
+        assert_eq!(seen, states);
+        assert_eq!(stored_quests, None);
+    }
+
+    #[tokio::test]
     async fn only_a_players_first_snapshot_is_reported_as_first() {
         let Some(pool) = test_pool().await else {
             return;
@@ -783,6 +881,20 @@ mod tests {
         for undo in [small, large] {
             assert_eq!(unpack_undo(&pack_undo(&undo)).unwrap(), undo);
         }
+    }
+
+    #[test]
+    fn a_player_split_from_its_quests_joins_back_whole() {
+        let completions: Vec<Value> = (0..200).map(|time| json!({"time": time})).collect();
+        let player =
+            json!({"stats": {"wins": 1}, "quests": {"daily": {"completions": completions}}});
+
+        let (rest, quests) = split_quests(&player);
+
+        assert_eq!(rest, json!({"stats": {"wins": 1}}));
+        assert!(quests.as_deref().unwrap().starts_with(&ZSTD_MAGIC));
+        assert_eq!(join_quests(rest, quests.as_deref()).unwrap(), player);
+        assert_eq!(split_quests(&json!({"stats": {}})).1, None);
     }
 
     #[test]

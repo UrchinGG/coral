@@ -1,7 +1,11 @@
 CREATE TABLE IF NOT EXISTS player_current (
     uuid VARCHAR(32) PRIMARY KEY REFERENCES players (uuid) ON DELETE CASCADE,
     updated_at TIMESTAMPTZ NOT NULL,
-    data JSONB NOT NULL
+    data JSONB NOT NULL,
+    -- data's "quests", as a zstd frame of their JSON. They are a quarter of a
+    -- player, nothing filters on them, and compressed apart they take half
+    -- the space they do in jsonb.
+    quests BYTEA
 );
 
 CREATE INDEX IF NOT EXISTS idx_player_current_discord
