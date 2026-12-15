@@ -14,9 +14,10 @@ CREATE TABLE IF NOT EXISTS player_history (
     id BIGINT GENERATED ALWAYS AS IDENTITY,
     source VARCHAR(32),
     username VARCHAR(16),
-    -- Plain json: undos are small and only ever read whole, where jsonb's
-    -- per-key offsets and numeric encoding cost about a fifth more space.
-    data JSON NOT NULL,
+    -- The undo's JSON as a zstd frame, or as plain UTF-8 JSON when that is
+    -- shorter. Undos are only ever read whole, and are mostly key names that
+    -- zstd shrinks well while Postgres leaves rows this small uncompressed.
+    data BYTEA NOT NULL,
     PRIMARY KEY (uuid, timestamp, id)
 );
 

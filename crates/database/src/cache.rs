@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use serde_json::{Map, Value};
 use sqlx::{PgExecutor, PgPool};
 
@@ -141,7 +141,7 @@ impl<'a> CacheRepository<'a> {
         let Some(mut current) = self.get_latest_snapshot(uuid).await? else {
             return Ok(None);
         };
-        let mut undos = sqlx::query_scalar::<_, Value>(
+        let mut undos = sqlx::query_scalar::<_, Vec<u8>>(
             "SELECT data FROM player_history
              WHERE uuid = $1 AND timestamp > $2
              ORDER BY timestamp DESC, id DESC",
@@ -150,7 +150,7 @@ impl<'a> CacheRepository<'a> {
         .bind(with_millis_tolerance(timestamp))
         .fetch(self.pool);
         while let Some(undo) = undos.try_next().await? {
-            deep_merge_mut(&mut current, &undo);
+            deep_merge_mut(&mut current, &unpack_undo(&undo)?);
         }
         Ok(Some(current))
     }
@@ -324,16 +324,36 @@ impl<'a> CacheRepository<'a> {
         Ok(results)
     }
 
+    /// The undo stored for the change at `timestamp`, the newest when several
+    /// share it.
+    pub async fn undo_at(
+        &self,
+        uuid: &str,
+        timestamp: DateTime<Utc>,
+    ) -> Result<Option<Value>, sqlx::Error> {
+        let undo: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT data FROM player_history
+             WHERE uuid = $1 AND timestamp = $2
+             ORDER BY id DESC LIMIT 1",
+        )
+        .bind(uuid)
+        .bind(timestamp)
+        .fetch_optional(self.pool)
+        .await?;
+        undo.map(|undo| unpack_undo(&undo)).transpose()
+    }
+
     fn changes_newest_first(
         &self,
         uuid: &str,
     ) -> impl futures_util::Stream<Item = Result<(DateTime<Utc>, Value), sqlx::Error>> + '_ {
-        sqlx::query_as::<_, (DateTime<Utc>, Value)>(
+        sqlx::query_as::<_, (DateTime<Utc>, Vec<u8>)>(
             "SELECT timestamp, data FROM player_history
              WHERE uuid = $1 ORDER BY timestamp DESC, id DESC",
         )
         .bind(uuid.to_owned())
         .fetch(self.pool)
+        .map(|row| row.and_then(|(timestamp, undo)| Ok((timestamp, unpack_undo(&undo)?))))
     }
 }
 
@@ -345,15 +365,46 @@ async fn insert_change(
     username: Option<&str>,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO player_history (uuid, source, username, data) VALUES ($1, $2, $3, $4::json)",
+        "INSERT INTO player_history (uuid, source, username, data) VALUES ($1, $2, $3, $4)",
     )
     .bind(uuid)
     .bind(source)
     .bind(username)
-    .bind(undo.to_string())
+    .bind(pack_undo(undo))
     .execute(conn)
     .await?;
     Ok(())
+}
+
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+// Undos are a few hundred bytes, so even the slowest level takes well under a
+// millisecond, and it saves about 5% over the default.
+const ZSTD_LEVEL: i32 = 19;
+
+/// An undo as stored: a zstd frame of its JSON, or the JSON itself when that
+/// is shorter. JSON text never starts with the zstd magic number.
+pub(crate) fn pack_undo(undo: &Value) -> Vec<u8> {
+    let json = undo.to_string().into_bytes();
+    let mut packed = Vec::with_capacity(zstd_safe::compress_bound(json.len()));
+    match zstd_safe::compress(&mut packed, &json, ZSTD_LEVEL) {
+        Ok(_) if packed.len() < json.len() => packed,
+        _ => json,
+    }
+}
+
+pub(crate) fn unpack_undo(stored: &[u8]) -> Result<Value, sqlx::Error> {
+    let decode_error = |message: String| sqlx::Error::Decode(message.into());
+    if !stored.starts_with(&ZSTD_MAGIC) {
+        return serde_json::from_slice(stored).map_err(|e| decode_error(e.to_string()));
+    }
+    let size = zstd_safe::get_frame_content_size(stored)
+        .ok()
+        .flatten()
+        .ok_or_else(|| decode_error("an undo's zstd frame has no content size".into()))?;
+    let mut json = Vec::with_capacity(size as usize);
+    zstd_safe::decompress(&mut json, stored)
+        .map_err(|code| decode_error(zstd_safe::get_error_name(code).to_string()))?;
+    serde_json::from_slice(&json).map_err(|e| decode_error(e.to_string()))
 }
 
 pub(crate) fn with_millis_tolerance(at: DateTime<Utc>) -> DateTime<Utc> {
@@ -703,6 +754,22 @@ mod tests {
         let mut reconstructed = old.clone();
         deep_merge_mut(&mut reconstructed, &delta);
         assert_eq!(reconstructed, new);
+    }
+
+    #[test]
+    fn a_packed_undo_reads_back_whether_or_not_it_was_compressed() {
+        let small = json!({"kills": 1});
+        let wins: Map<String, Value> = (0..50)
+            .map(|mode| (format!("mode_{mode}_wins_bedwars"), json!(mode)))
+            .collect();
+        let large = json!({"stats": {"Bedwars": wins}});
+
+        assert_eq!(pack_undo(&small), small.to_string().into_bytes());
+        assert!(pack_undo(&large).starts_with(&ZSTD_MAGIC));
+        assert!(pack_undo(&large).len() < large.to_string().len() / 2);
+        for undo in [small, large] {
+            assert_eq!(unpack_undo(&pack_undo(&undo)).unwrap(), undo);
+        }
     }
 
     #[test]

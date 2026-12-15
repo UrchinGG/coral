@@ -167,16 +167,10 @@ async fn changes_at(
     ts: DateTime<Utc>,
     data: &Value,
 ) -> Result<Option<Value>, AdminError> {
-    let undo: Option<Value> = sqlx::query_scalar(
-        "SELECT data FROM player_history
-         WHERE uuid = $1 AND timestamp = $2
-         ORDER BY id DESC LIMIT 1",
-    )
-    .bind(uuid)
-    .bind(ts)
-    .fetch_optional(db.pool())
-    .await
-    .context("read the snapshot's stored changes")?;
+    let undo = CacheRepository::new(db.pool())
+        .undo_at(uuid, ts)
+        .await
+        .context("read the snapshot's stored changes")?;
     Ok(undo.and_then(|undo| {
         let mut before = data.clone();
         deep_merge_mut(&mut before, &undo);
@@ -288,11 +282,11 @@ mod tests {
         sqlx::query(
             "INSERT INTO player_history (uuid, timestamp, source, username, data)
              SELECT $1, $2 + make_interval(mins => n), 'test', 'Snap',
-                    CASE WHEN n = 0 THEN '{}'::jsonb
-                         ELSE jsonb_build_object('stats', jsonb_build_object('wins', n - 1)) END
+                    CASE WHEN n = 0 THEN '{}'::bytea
+                         ELSE convert_to(jsonb_build_object('stats', jsonb_build_object('wins', n - 1))::text, 'UTF8') END
              FROM generate_series(0, $4 - 1) AS n
              UNION ALL
-             SELECT $1, $3, 'test', 'Snap', jsonb_build_object('stats', jsonb_build_object('wins', $4 - 1))",
+             SELECT $1, $3, 'test', 'Snap', convert_to(jsonb_build_object('stats', jsonb_build_object('wins', $4 - 1))::text, 'UTF8')",
         )
         .bind(&uuid)
         .bind(first_day)

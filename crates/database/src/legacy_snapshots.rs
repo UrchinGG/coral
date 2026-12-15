@@ -1,7 +1,7 @@
 //! Moves the old forward-delta `player_snapshots` into `player_current` and the
 //! undo-delta `player_history`. Delete this with the old table once it is empty.
 
-use crate::cache::{calculate_undo, deep_merge_mut};
+use crate::cache::{calculate_undo, deep_merge_mut, pack_undo, unpack_undo};
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
 use sqlx::{FromRow, PgConnection, PgPool};
@@ -80,14 +80,12 @@ async fn convert_player(conn: &mut PgConnection, uuid: &str) -> Result<(), sqlx:
                 let first_state = state_at(conn, uuid, first_new, id).await?;
                 let joined = calculate_undo(&first_state, &last_seen)
                     .unwrap_or_else(|| Value::Object(Map::new()));
-                sqlx::query(
-                    "UPDATE player_history SET data = $3::json WHERE uuid = $1 AND id = $2",
-                )
-                .bind(uuid)
-                .bind(id)
-                .bind(joined.to_string())
-                .execute(&mut *conn)
-                .await?;
+                sqlx::query("UPDATE player_history SET data = $3 WHERE uuid = $1 AND id = $2")
+                    .bind(uuid)
+                    .bind(id)
+                    .bind(pack_undo(&joined))
+                    .execute(&mut *conn)
+                    .await?;
             }
             None => {
                 sqlx::query(
@@ -103,13 +101,13 @@ async fn convert_player(conn: &mut PgConnection, uuid: &str) -> Result<(), sqlx:
         for o in &observations {
             sqlx::query(
                 "INSERT INTO player_history (uuid, timestamp, source, username, data)
-                 VALUES ($1, $2, $3, $4, $5::json)",
+                 VALUES ($1, $2, $3, $4, $5)",
             )
             .bind(uuid)
             .bind(o.timestamp)
             .bind(&o.source)
             .bind(&o.username)
-            .bind(o.undo.to_string())
+            .bind(pack_undo(&o.undo))
             .execute(&mut *conn)
             .await?;
         }
@@ -132,7 +130,7 @@ async fn state_at(
         .bind(uuid)
         .fetch_one(&mut *conn)
         .await?;
-    let undos: Vec<Value> = sqlx::query_scalar(
+    let undos: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT data FROM player_history WHERE uuid = $1 AND (timestamp, id) > ($2, $3)
          ORDER BY timestamp DESC, id DESC",
     )
@@ -142,7 +140,7 @@ async fn state_at(
     .fetch_all(&mut *conn)
     .await?;
     for undo in &undos {
-        deep_merge_mut(&mut state, undo);
+        deep_merge_mut(&mut state, &unpack_undo(undo)?);
     }
     Ok(state)
 }
