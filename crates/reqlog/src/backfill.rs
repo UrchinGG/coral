@@ -329,7 +329,7 @@ async fn snapshot_holders(
 ) -> Result<HashMap<String, Uuid>, sqlx::Error> {
     let holders: Vec<SnapshotName> = sqlx::query_as(
         "SELECT DISTINCT ON (lower(username)) lower(username) AS name, uuid
-         FROM player_snapshots
+         FROM player_history
          WHERE lower(username) = ANY($1)
          ORDER BY lower(username), timestamp DESC",
     )
@@ -408,7 +408,7 @@ mod tests {
         .unwrap();
         let name = format!("bf{}", &Uuid::new_v4().simple().to_string()[..10]);
         let holder = Uuid::new_v4();
-        sqlx::query("INSERT INTO player_snapshots (uuid, username, is_baseline, data) VALUES ($1, $2, true, '{}')")
+        sqlx::query("INSERT INTO player_history (uuid, username, data) VALUES ($1, $2, '{}')")
             .bind(holder.simple().to_string())
             .bind(&name)
             .execute(&pool)

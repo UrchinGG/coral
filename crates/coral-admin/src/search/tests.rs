@@ -240,7 +240,7 @@ async fn clear(db: &Database) {
             .unwrap();
     }
     for statement in [
-        "DELETE FROM player_snapshots WHERE uuid = ANY($1)",
+        "DELETE FROM player_history WHERE uuid = ANY($1)",
         "DELETE FROM players WHERE uuid = ANY($1)",
     ] {
         sqlx::query(statement)
@@ -335,7 +335,7 @@ async fn seed_players(db: &Database) {
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO player_snapshots (uuid, timestamp, username, data)
+        "INSERT INTO player_history (uuid, timestamp, username, data)
          SELECT $1, timestamptz '2019-11-01' + make_interval(days => n), $3, '{}'::jsonb
          FROM generate_series(1, 10) AS n
          UNION ALL
@@ -353,7 +353,7 @@ async fn seed_players(db: &Database) {
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO player_snapshots (uuid, timestamp, username, data)
+        "INSERT INTO player_history (uuid, timestamp, username, data)
          SELECT $1, timestamptz '2018-03-01' + make_interval(days => n), $3, '{}'::jsonb
          FROM generate_series(1, 3) AS n
          UNION ALL

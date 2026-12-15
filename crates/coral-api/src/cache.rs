@@ -182,7 +182,7 @@ pub async fn store_player_snapshot(
         return None;
     }
     let stored = CacheRepository::new(state.db.pool())
-        .store_snapshot(uuid, data, None, Some(SNAPSHOT_SOURCE), username)
+        .store_snapshot(uuid, data, Some(SNAPSHOT_SOURCE), username)
         .await
         .inspect_err(|e| tracing::warn!("failed to store a snapshot of {uuid}: {e}"))
         .ok()?;
@@ -312,7 +312,7 @@ mod tests {
 
     async fn forget_player(pool: &PgPool, uuid: &str) {
         for statement in [
-            "DELETE FROM player_snapshots WHERE uuid = $1",
+            "DELETE FROM player_history WHERE uuid = $1",
             "DELETE FROM players WHERE uuid = $1",
         ] {
             sqlx::query(statement)
@@ -378,7 +378,7 @@ mod tests {
             json!({"kills": 2}),
         ] {
             let stored = repo
-                .store_snapshot(&uuid, &data, None, Some(SNAPSHOT_SOURCE), None)
+                .store_snapshot(&uuid, &data, Some(SNAPSHOT_SOURCE), None)
                 .await
                 .unwrap();
             count_snapshot(&mut redis, &stored, at).await.unwrap();

@@ -1,26 +1,17 @@
-use std::time::{Duration, Instant};
-
 use chrono::{DateTime, Utc};
 use futures_util::TryStreamExt;
 use serde_json::{Map, Value};
-use sqlx::{FromRow, PgPool};
-
-const RECONSTRUCTION_THRESHOLD: Duration = Duration::from_millis(10);
+use sqlx::{PgExecutor, PgPool};
 
 pub enum SnapshotResult {
-    Stored { id: i64, first: bool },
+    Stored { first: bool },
     NoChange,
 }
 
-#[derive(Debug, FromRow)]
-#[allow(dead_code)]
-struct SnapshotRow {
-    id: i64,
-    is_baseline: bool,
-    data: Value,
-    timestamp: DateTime<Utc>,
-}
-
+/// History is stored backwards: `player_current` holds each player's latest
+/// object, and every `player_history` row holds the undo for the change
+/// observed at its timestamp, so applying the undos newest-first walks back in
+/// time. A player's first row has an empty undo.
 pub struct CacheRepository<'a> {
     pool: &'a PgPool,
 }
@@ -32,7 +23,7 @@ impl<'a> CacheRepository<'a> {
 
     pub async fn count_snapshots(&self) -> Result<i64, sqlx::Error> {
         let (count,): (i64,) = sqlx::query_as(
-            "SELECT reltuples::bigint FROM pg_class WHERE relname = 'player_snapshots'",
+            "SELECT reltuples::bigint FROM pg_class WHERE relname = 'player_history'",
         )
         .fetch_one(self.pool)
         .await?;
@@ -61,7 +52,7 @@ impl<'a> CacheRepository<'a> {
         uuids: &[String],
     ) -> Result<std::collections::HashMap<String, String>, sqlx::Error> {
         let rows: Vec<(String, Option<String>)> = sqlx::query_as(
-            "SELECT DISTINCT ON (uuid) uuid, username FROM player_snapshots
+            "SELECT DISTINCT ON (uuid) uuid, username FROM player_history
              WHERE uuid = ANY($1) AND username IS NOT NULL ORDER BY uuid, timestamp DESC",
         )
         .bind(uuids)
@@ -73,22 +64,13 @@ impl<'a> CacheRepository<'a> {
             .collect())
     }
 
-    async fn record_check(&self, uuid: &str) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "INSERT INTO players (uuid, checked_at) VALUES ($1, now())
-             ON CONFLICT (uuid) DO UPDATE SET checked_at = EXCLUDED.checked_at",
-        )
-        .bind(uuid)
-        .execute(self.pool)
-        .await?;
-        Ok(())
-    }
-
     pub async fn storage_bytes(&self) -> Result<i64, sqlx::Error> {
-        let (size,): (i64,) =
-            sqlx::query_as("SELECT pg_total_relation_size('player_snapshots')::bigint")
-                .fetch_one(self.pool)
-                .await?;
+        let (size,): (i64,) = sqlx::query_as(
+            "SELECT (pg_total_relation_size('player_history')
+                     + pg_total_relation_size('player_current'))::bigint",
+        )
+        .fetch_one(self.pool)
+        .await?;
         Ok(size)
     }
 
@@ -96,78 +78,81 @@ impl<'a> CacheRepository<'a> {
         &self,
         uuid: &str,
         data: &Value,
-        discord_id: Option<i64>,
         source: Option<&str>,
         username: Option<&str>,
     ) -> Result<SnapshotResult, sqlx::Error> {
-        self.record_check(uuid).await?;
-        let latest_baseline = self.get_latest_baseline(uuid).await?;
-        let first = latest_baseline.is_none();
+        let mut tx = self.pool.begin().await?;
+        // The upsert row-locks the player until commit, so concurrent writes for
+        // one player apply in order and their clock_timestamp()s stay ascending.
+        sqlx::query(
+            "INSERT INTO players (uuid, checked_at) VALUES ($1, now())
+             ON CONFLICT (uuid) DO UPDATE SET checked_at = EXCLUDED.checked_at",
+        )
+        .bind(uuid)
+        .execute(&mut *tx)
+        .await?;
+        let current: Option<Value> =
+            sqlx::query_scalar("SELECT data FROM player_current WHERE uuid = $1")
+                .bind(uuid)
+                .fetch_optional(&mut *tx)
+                .await?;
 
-        let id = match latest_baseline {
-            None => {
-                self.insert_snapshot(uuid, data, discord_id, source, username, true)
-                    .await?
-            }
-            Some(baseline) => {
-                let current = self.reconstruct_current(uuid, &baseline).await?;
-                match calculate_delta(&current, data) {
-                    None => {
-                        if let Some(username) = username {
-                            self.cache_username(uuid, username).await?;
-                        }
-                        return Ok(SnapshotResult::NoChange);
+        let first = current.is_none();
+        let undo = match current {
+            None => Value::Object(Map::new()),
+            Some(current) => match calculate_delta(data, &current) {
+                Some(undo) => undo,
+                None => {
+                    tx.commit().await?;
+                    if let Some(username) = username {
+                        self.cache_username(uuid, username).await?;
                     }
-                    Some(delta) => {
-                        self.insert_snapshot(uuid, &delta, discord_id, source, username, false)
-                            .await?
-                    }
+                    return Ok(SnapshotResult::NoChange);
                 }
-            }
+            },
         };
-
-        self.maybe_promote_to_baseline(uuid, data, username).await?;
-        Ok(SnapshotResult::Stored { id, first })
+        insert_change(&mut *tx, uuid, &undo, source, username).await?;
+        sqlx::query(
+            "INSERT INTO player_current (uuid, updated_at, data) VALUES ($1, clock_timestamp(), $2)
+             ON CONFLICT (uuid) DO UPDATE SET updated_at = EXCLUDED.updated_at, data = EXCLUDED.data",
+        )
+        .bind(uuid)
+        .bind(data)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(SnapshotResult::Stored { first })
     }
 
+    pub async fn get_latest_snapshot(&self, uuid: &str) -> Result<Option<Value>, sqlx::Error> {
+        sqlx::query_scalar("SELECT data FROM player_current WHERE uuid = $1")
+            .bind(uuid)
+            .fetch_optional(self.pool)
+            .await
+    }
+
+    /// The player as last seen at `timestamp`, or as first seen when that is
+    /// before any snapshot.
     pub async fn get_snapshot_at(
         &self,
         uuid: &str,
         timestamp: DateTime<Utc>,
     ) -> Result<Option<Value>, sqlx::Error> {
-        let timestamp = with_millis_tolerance(timestamp);
-        let baseline: Option<SnapshotRow> = sqlx::query_as(
-            "SELECT id, is_baseline, data, timestamp FROM player_snapshots
-             WHERE uuid = $1 AND is_baseline = true AND timestamp <= $2
-             ORDER BY timestamp DESC LIMIT 1",
+        let Some(mut current) = self.get_latest_snapshot(uuid).await? else {
+            return Ok(None);
+        };
+        let mut undos = sqlx::query_scalar::<_, Value>(
+            "SELECT data FROM player_history
+             WHERE uuid = $1 AND timestamp > $2
+             ORDER BY timestamp DESC, id DESC",
         )
         .bind(uuid)
-        .bind(timestamp)
-        .fetch_optional(self.pool)
-        .await?;
-
-        if let Some(baseline) = baseline {
-            let (value, _) = self
-                .stream_reconstruct(uuid, baseline.timestamp, baseline.data, timestamp)
-                .await?;
-            return Ok(Some(value));
+        .bind(with_millis_tolerance(timestamp))
+        .fetch(self.pool);
+        while let Some(undo) = undos.try_next().await? {
+            deep_merge_mut(&mut current, &undo);
         }
-
-        let first: Option<SnapshotRow> = sqlx::query_as(
-            "SELECT id, is_baseline, data, timestamp FROM player_snapshots
-             WHERE uuid = $1 AND is_baseline = true AND timestamp > $2
-             ORDER BY timestamp ASC LIMIT 1",
-        )
-        .bind(uuid)
-        .bind(timestamp)
-        .fetch_optional(self.pool)
-        .await?;
-
-        Ok(first.map(|b| b.data))
-    }
-
-    pub async fn get_latest_snapshot(&self, uuid: &str) -> Result<Option<Value>, sqlx::Error> {
-        self.get_snapshot_at(uuid, Utc::now()).await
+        Ok(Some(current))
     }
 
     pub async fn list_snapshot_timestamps(
@@ -177,7 +162,7 @@ impl<'a> CacheRepository<'a> {
         after: Option<DateTime<Utc>>,
     ) -> Result<Vec<DateTime<Utc>>, sqlx::Error> {
         sqlx::query_as::<_, (DateTime<Utc>,)>(
-            "SELECT timestamp FROM player_snapshots
+            "SELECT timestamp FROM player_history
              WHERE uuid = $1
                AND ($2::timestamptz IS NULL OR timestamp < $2)
                AND ($3::timestamptz IS NULL OR timestamp > $3)
@@ -207,7 +192,7 @@ impl<'a> CacheRepository<'a> {
     ) -> Result<Option<(DateTime<Utc>, Option<DateTime<Utc>>)>, sqlx::Error> {
         sqlx::query_as(
             "SELECT p.checked_at,
-                    (SELECT s.timestamp FROM player_snapshots s
+                    (SELECT s.timestamp FROM player_history s
                       WHERE s.uuid = p.uuid ORDER BY s.timestamp DESC LIMIT 1)
              FROM players p WHERE p.uuid = $1 AND p.checked_at IS NOT NULL",
         )
@@ -221,7 +206,7 @@ impl<'a> CacheRepository<'a> {
         uuid: &str,
     ) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
         sqlx::query_as::<_, (DateTime<Utc>,)>(
-            "SELECT timestamp FROM player_snapshots WHERE uuid = $1 AND source != 'migration'
+            "SELECT timestamp FROM player_history WHERE uuid = $1 AND source != 'migration'
              ORDER BY timestamp DESC LIMIT 1",
         )
         .bind(uuid)
@@ -232,7 +217,7 @@ impl<'a> CacheRepository<'a> {
 
     pub async fn resolve_uuid(&self, username: &str) -> Result<Option<String>, sqlx::Error> {
         sqlx::query_as::<_, (String,)>(
-            "SELECT uuid FROM player_snapshots WHERE LOWER(username) = $1
+            "SELECT uuid FROM player_history WHERE LOWER(username) = $1
              ORDER BY timestamp DESC LIMIT 1",
         )
         .bind(username.to_lowercase())
@@ -246,10 +231,9 @@ impl<'a> CacheRepository<'a> {
         discord_username: &str,
     ) -> Result<Vec<(String, String)>, sqlx::Error> {
         sqlx::query_as(
-            "SELECT DISTINCT ON (uuid) uuid, username FROM player_snapshots
-             WHERE is_baseline = true AND username IS NOT NULL
-               AND LOWER(data->'socialMedia'->'links'->>'DISCORD') = LOWER($1)
-             ORDER BY uuid, timestamp DESC",
+            "SELECT c.uuid, c.data->>'displayname' FROM player_current c
+             WHERE LOWER(c.data->'socialMedia'->'links'->>'DISCORD') = LOWER($1)
+               AND c.data->>'displayname' IS NOT NULL",
         )
         .bind(discord_username)
         .fetch_all(self.pool)
@@ -258,7 +242,7 @@ impl<'a> CacheRepository<'a> {
 
     pub async fn get_username(&self, uuid: &str) -> Result<Option<String>, sqlx::Error> {
         sqlx::query_as::<_, (Option<String>,)>(
-            "SELECT username FROM player_snapshots
+            "SELECT username FROM player_history
              WHERE uuid = $1 AND username IS NOT NULL
              ORDER BY timestamp DESC LIMIT 1",
         )
@@ -272,224 +256,94 @@ impl<'a> CacheRepository<'a> {
         if self.get_username(uuid).await?.as_deref() == Some(username) {
             return Ok(());
         }
-        sqlx::query(
-            "INSERT INTO player_snapshots (uuid, username, is_baseline, data) VALUES ($1, $2, false, '{}'::jsonb)",
-        )
-        .bind(uuid)
-        .bind(username)
-        .execute(self.pool)
-        .await?;
-        Ok(())
+        insert_change(self.pool, uuid, &Value::Object(Map::new()), None, Some(username)).await
     }
 
+    /// `map` of the player at each snapshot, oldest first.
     pub async fn get_all_snapshots_mapped<T>(
         &self,
         uuid: &str,
         map: impl Fn(&Value) -> Option<T>,
     ) -> Result<Vec<(DateTime<Utc>, T)>, sqlx::Error> {
-        let mut stream = sqlx::query_as::<_, SnapshotRow>(
-            "SELECT id, is_baseline, data, timestamp FROM player_snapshots
-             WHERE uuid = $1 ORDER BY timestamp ASC",
-        )
-        .bind(uuid)
-        .fetch(self.pool);
-
+        let Some(mut current) = self.get_latest_snapshot(uuid).await? else {
+            return Ok(Vec::new());
+        };
+        let mut changes = self.changes_newest_first(uuid);
         let mut results = Vec::new();
-        let mut current = Value::Object(Map::new());
-        while let Some(row) = stream.try_next().await? {
-            if row.is_baseline {
-                current = row.data;
-            } else {
-                deep_merge_mut(&mut current, &row.data);
-            }
+        while let Some((timestamp, undo)) = changes.try_next().await? {
             if let Some(mapped) = map(&current) {
-                results.push((row.timestamp, mapped));
+                results.push((timestamp, mapped));
             }
+            deep_merge_mut(&mut current, &undo);
         }
+        results.reverse();
         Ok(results)
     }
 
+    /// For each timestamp, the latest snapshot at or before it with its time,
+    /// or the first snapshot when the timestamp precedes them all.
     pub async fn get_snapshots_at_times(
         &self,
         uuid: &str,
         timestamps: &[DateTime<Utc>],
     ) -> Result<Vec<Option<(DateTime<Utc>, Value)>>, sqlx::Error> {
+        let mut results = vec![None; timestamps.len()];
         if timestamps.is_empty() {
-            return Ok(Vec::new());
+            return Ok(results);
         }
-
-        let mut indexed: Vec<(usize, DateTime<Utc>)> =
-            timestamps.iter().copied().enumerate().collect();
-        indexed.sort_by_key(|(_, ts)| *ts);
-        let earliest = indexed[0].1;
-        let latest = indexed[indexed.len() - 1].1;
-
-        let Some(baseline) = self.pick_baseline_for(uuid, earliest).await? else {
-            return Ok(vec![None; timestamps.len()]);
+        let Some(mut current) = self.get_latest_snapshot(uuid).await? else {
+            return Ok(results);
         };
 
-        let mut stream = sqlx::query_as::<_, SnapshotRow>(
-            "SELECT id, is_baseline, data, timestamp FROM player_snapshots
-             WHERE uuid = $1 AND timestamp > $2 AND timestamp <= $3
-             ORDER BY timestamp ASC",
-        )
-        .bind(uuid)
-        .bind(baseline.timestamp)
-        .bind(latest)
-        .fetch(self.pool);
+        let mut newest_first: Vec<(usize, DateTime<Utc>)> =
+            timestamps.iter().copied().enumerate().collect();
+        newest_first.sort_by_key(|&(_, ts)| std::cmp::Reverse(ts));
 
-        let mut current = baseline.data;
-        let mut current_ts = baseline.timestamp;
-        let mut results = vec![None; timestamps.len()];
-        let mut pending: Option<SnapshotRow> = None;
-
-        for &(orig_idx, target_ts) in &indexed {
-            loop {
-                let row = match pending.take() {
-                    Some(r) => r,
-                    None => match stream.try_next().await? {
-                        Some(r) => r,
-                        None => break,
-                    },
-                };
-                if row.timestamp > target_ts {
-                    pending = Some(row);
-                    break;
-                }
-                current_ts = row.timestamp;
-                if row.is_baseline {
-                    current = row.data;
-                } else {
-                    deep_merge_mut(&mut current, &row.data);
-                }
+        let mut changes = self.changes_newest_first(uuid);
+        let mut next = changes.try_next().await?;
+        let mut first_seen = None;
+        for (index, target) in newest_first {
+            while let Some((timestamp, undo)) = next.take_if(|(timestamp, _)| *timestamp > target) {
+                deep_merge_mut(&mut current, &undo);
+                first_seen = Some(timestamp);
+                next = changes.try_next().await?;
             }
-            results[orig_idx] = Some((current_ts, current.clone()));
+            let seen_at = next.as_ref().map(|(timestamp, _)| *timestamp).or(first_seen);
+            results[index] = seen_at.map(|timestamp| (timestamp, current.clone()));
         }
         Ok(results)
     }
 
-    async fn pick_baseline_for(
+    fn changes_newest_first(
         &self,
         uuid: &str,
-        target: DateTime<Utc>,
-    ) -> Result<Option<SnapshotRow>, sqlx::Error> {
-        let recent: Option<SnapshotRow> = sqlx::query_as(
-            "SELECT id, is_baseline, data, timestamp FROM player_snapshots
-             WHERE uuid = $1 AND is_baseline = true AND timestamp <= $2
-             ORDER BY timestamp DESC LIMIT 1",
+    ) -> impl futures_util::Stream<Item = Result<(DateTime<Utc>, Value), sqlx::Error>> + '_ {
+        sqlx::query_as::<_, (DateTime<Utc>, Value)>(
+            "SELECT timestamp, data FROM player_history
+             WHERE uuid = $1 ORDER BY timestamp DESC, id DESC",
         )
-        .bind(uuid)
-        .bind(target)
-        .fetch_optional(self.pool)
-        .await?;
-
-        if recent.is_some() {
-            return Ok(recent);
-        }
-
-        sqlx::query_as(
-            "SELECT id, is_baseline, data, timestamp FROM player_snapshots
-             WHERE uuid = $1 AND is_baseline = true
-             ORDER BY timestamp ASC LIMIT 1",
-        )
-        .bind(uuid)
-        .fetch_optional(self.pool)
-        .await
+        .bind(uuid.to_owned())
+        .fetch(self.pool)
     }
+}
 
-    async fn insert_snapshot(
-        &self,
-        uuid: &str,
-        data: &Value,
-        discord_id: Option<i64>,
-        source: Option<&str>,
-        username: Option<&str>,
-        is_baseline: bool,
-    ) -> Result<i64, sqlx::Error> {
-        let (id,): (i64,) = sqlx::query_as(
-            "INSERT INTO player_snapshots (uuid, discord_id, source, username, is_baseline, data)
-             VALUES ($1, $2, $3, $4, $5, $6)
-             RETURNING id",
-        )
-        .bind(uuid)
-        .bind(discord_id)
-        .bind(source)
-        .bind(username)
-        .bind(is_baseline)
-        .bind(data)
-        .fetch_one(self.pool)
-        .await?;
-        Ok(id)
-    }
-
-    async fn maybe_promote_to_baseline(
-        &self,
-        uuid: &str,
-        full_data: &Value,
-        username: Option<&str>,
-    ) -> Result<(), sqlx::Error> {
-        let Some(baseline) = self.get_latest_baseline(uuid).await? else {
-            return Ok(());
-        };
-        let (_, merge_time) = self
-            .stream_reconstruct(uuid, baseline.timestamp, baseline.data, Utc::now())
-            .await?;
-
-        if merge_time > RECONSTRUCTION_THRESHOLD {
-            self.insert_snapshot(uuid, full_data, None, Some("promotion"), username, true)
-                .await?;
-        }
-        Ok(())
-    }
-
-    async fn get_latest_baseline(&self, uuid: &str) -> Result<Option<SnapshotRow>, sqlx::Error> {
-        sqlx::query_as(
-            "SELECT id, is_baseline, data, timestamp FROM player_snapshots
-             WHERE uuid = $1 AND is_baseline = true
-             ORDER BY timestamp DESC LIMIT 1",
-        )
-        .bind(uuid)
-        .fetch_optional(self.pool)
-        .await
-    }
-
-    async fn reconstruct_current(
-        &self,
-        uuid: &str,
-        baseline: &SnapshotRow,
-    ) -> Result<Value, sqlx::Error> {
-        let (value, _) = self
-            .stream_reconstruct(uuid, baseline.timestamp, baseline.data.clone(), Utc::now())
-            .await?;
-        Ok(value)
-    }
-
-    async fn stream_reconstruct(
-        &self,
-        uuid: &str,
-        baseline_ts: DateTime<Utc>,
-        baseline_data: Value,
-        until: DateTime<Utc>,
-    ) -> Result<(Value, Duration), sqlx::Error> {
-        let mut stream = sqlx::query_as::<_, (Value,)>(
-            "SELECT data FROM player_snapshots
-             WHERE uuid = $1 AND is_baseline = false AND timestamp > $2 AND timestamp <= $3
-             ORDER BY timestamp ASC",
-        )
-        .bind(uuid)
-        .bind(baseline_ts)
-        .bind(until)
-        .fetch(self.pool);
-
-        let mut current = baseline_data;
-        let mut merge_time = Duration::ZERO;
-        while let Some((delta,)) = stream.try_next().await? {
-            let start = Instant::now();
-            deep_merge_mut(&mut current, &delta);
-            merge_time += start.elapsed();
-        }
-        Ok((current, merge_time))
-    }
+async fn insert_change(
+    conn: impl PgExecutor<'_>,
+    uuid: &str,
+    undo: &Value,
+    source: Option<&str>,
+    username: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO player_history (uuid, source, username, data) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(uuid)
+    .bind(source)
+    .bind(username)
+    .bind(undo)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 pub(crate) fn with_millis_tolerance(at: DateTime<Utc>) -> DateTime<Utc> {
@@ -567,14 +421,6 @@ pub fn deep_merge_mut(base: &mut Value, delta: &Value) {
     }
 }
 
-pub fn reconstruct(baseline: &Value, deltas: &[Value]) -> Value {
-    let mut result = baseline.clone();
-    for delta in deltas {
-        deep_merge_mut(&mut result, delta);
-    }
-    result
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,7 +440,7 @@ mod tests {
 
     async fn forget_player(pool: &PgPool, uuid: &str) {
         for statement in [
-            "DELETE FROM player_snapshots WHERE uuid = $1",
+            "DELETE FROM player_history WHERE uuid = $1",
             "DELETE FROM players WHERE uuid = $1",
         ] {
             sqlx::query(statement)
@@ -614,16 +460,16 @@ mod tests {
         let repo = CacheRepository::new(&pool);
         let data = json!({"kills": 1});
 
-        repo.store_snapshot(&uuid, &data, None, Some(TEST_SOURCE), Some("OldName"))
+        repo.store_snapshot(&uuid, &data, Some(TEST_SOURCE), Some("OldName"))
             .await
             .unwrap();
         let unchanged = repo
-            .store_snapshot(&uuid, &data, None, Some(TEST_SOURCE), Some("NewName"))
+            .store_snapshot(&uuid, &data, Some(TEST_SOURCE), Some("NewName"))
             .await
             .unwrap();
         let name = repo.get_username(&uuid).await.unwrap();
         let changed = repo
-            .store_snapshot(&uuid, &json!({"kills": 2}), None, Some(TEST_SOURCE), None)
+            .store_snapshot(&uuid, &json!({"kills": 2}), Some(TEST_SOURCE), None)
             .await
             .unwrap();
         forget_player(&pool, &uuid).await;
@@ -645,12 +491,12 @@ mod tests {
         let repo = CacheRepository::new(&pool);
         let data = json!({"kills": 1});
 
-        repo.store_snapshot(&uuid, &data, None, Some(TEST_SOURCE), None)
+        repo.store_snapshot(&uuid, &data, Some(TEST_SOURCE), None)
             .await
             .unwrap();
         let first_check = repo.last_checked(&uuid).await.unwrap();
         let unchanged = repo
-            .store_snapshot(&uuid, &data, None, Some(TEST_SOURCE), None)
+            .store_snapshot(&uuid, &data, Some(TEST_SOURCE), None)
             .await
             .unwrap();
         let second_check = repo.last_checked(&uuid).await.unwrap();
@@ -662,6 +508,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn every_read_sees_each_stored_snapshot_at_its_time() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let uuid = format!("{:032x}", Utc::now().timestamp_nanos_opt().unwrap());
+        let repo = CacheRepository::new(&pool);
+        let states = [
+            json!({"stats": {"wins": 1, "kills": 5}, "karma": 10}),
+            json!({"stats": {"wins": 2, "kills": 5}, "karma": 10}),
+            json!({"stats": {"wins": 2, "kills": 9}}),
+            json!({"stats": {"wins": 3, "kills": 9, "beds": 1}}),
+        ];
+        for state in &states[..2] {
+            repo.store_snapshot(&uuid, state, Some(TEST_SOURCE), Some("Before"))
+                .await
+                .unwrap();
+        }
+        repo.cache_username(&uuid, "Renamed").await.unwrap();
+        for state in &states[2..] {
+            repo.store_snapshot(&uuid, state, Some(TEST_SOURCE), None)
+                .await
+                .unwrap();
+        }
+        let seen = [&states[0], &states[1], &states[1], &states[2], &states[3]];
+
+        let times = repo.list_snapshot_timestamps(&uuid, None, None).await.unwrap();
+        let mut at = Vec::new();
+        for time in &times {
+            at.push(repo.get_snapshot_at(&uuid, *time).await.unwrap().unwrap());
+        }
+        let before_first = times[0] - chrono::Duration::seconds(1);
+        let earliest = repo.get_snapshot_at(&uuid, before_first).await.unwrap();
+        let mapped = repo
+            .get_all_snapshots_mapped(&uuid, |v| Some(v.clone()))
+            .await
+            .unwrap();
+        let picked = repo
+            .get_snapshots_at_times(&uuid, &[times[3], before_first, times[1]])
+            .await
+            .unwrap();
+        let latest = repo.get_latest_snapshot(&uuid).await.unwrap();
+        let name = repo.get_username(&uuid).await.unwrap();
+        forget_player(&pool, &uuid).await;
+
+        assert_eq!(times.len(), seen.len());
+        assert_eq!(at.iter().collect::<Vec<_>>(), seen);
+        assert_eq!(earliest.as_ref(), Some(&states[0]));
+        assert_eq!(
+            mapped,
+            times.iter().copied().zip(seen.map(Value::clone)).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            picked,
+            vec![
+                Some((times[3], states[2].clone())),
+                Some((times[0], states[0].clone())),
+                Some((times[1], states[1].clone())),
+            ]
+        );
+        assert_eq!(latest.as_ref(), Some(&states[3]));
+        assert_eq!(name.as_deref(), Some("Renamed"));
+    }
+
+    #[tokio::test]
     async fn only_a_players_first_snapshot_is_reported_as_first() {
         let Some(pool) = test_pool().await else {
             return;
@@ -669,7 +579,7 @@ mod tests {
         let uuid = format!("{:032x}", Utc::now().timestamp_nanos_opt().unwrap());
         let repo = CacheRepository::new(&pool);
         let store = async |data: Value| {
-            repo.store_snapshot(&uuid, &data, None, Some(TEST_SOURCE), None)
+            repo.store_snapshot(&uuid, &data, Some(TEST_SOURCE), None)
                 .await
                 .unwrap()
         };
@@ -717,14 +627,6 @@ mod tests {
         let delta = json!({"b": {"c": 5}});
         deep_merge_mut(&mut base, &delta);
         assert_eq!(base, json!({"a": 1, "b": {"c": 5, "d": 3}}));
-    }
-
-    #[test]
-    fn test_reconstruct() {
-        let baseline = json!({"kills": 100, "deaths": 50});
-        let deltas = vec![json!({"kills": 105}), json!({"kills": 110, "deaths": 51})];
-        let result = reconstruct(&baseline, &deltas);
-        assert_eq!(result, json!({"kills": 110, "deaths": 51}));
     }
 
     #[test]
