@@ -586,6 +586,368 @@ mod tests {
         assert_eq!(row["bw_wins"], 9);
         assert_eq!(row["bw_wlr"], 4.5);
     }
+    /// Where each count column reads from, written out apart from the migration.
+    const STAT_SOURCES: [(&str, &str); 114] = [
+        ("achievementpoints", "achievementPoints"),
+        ("karma", "karma"),
+        ("networkexp", "networkExp"),
+        ("bw_experience", "stats.Bedwars.Experience"),
+        ("bw_beds_broken", "stats.Bedwars.beds_broken_bedwars"),
+        ("bw_beds_lost", "stats.Bedwars.beds_lost_bedwars"),
+        ("bw_coins", "stats.Bedwars.coins"),
+        ("bw_deaths", "stats.Bedwars.deaths_bedwars"),
+        (
+            "bw_solo_beds_broken",
+            "stats.Bedwars.eight_one_beds_broken_bedwars",
+        ),
+        (
+            "bw_solo_beds_lost",
+            "stats.Bedwars.eight_one_beds_lost_bedwars",
+        ),
+        ("bw_solo_deaths", "stats.Bedwars.eight_one_deaths_bedwars"),
+        (
+            "bw_solo_final_deaths",
+            "stats.Bedwars.eight_one_final_deaths_bedwars",
+        ),
+        (
+            "bw_solo_final_kills",
+            "stats.Bedwars.eight_one_final_kills_bedwars",
+        ),
+        (
+            "bw_solo_games_played",
+            "stats.Bedwars.eight_one_games_played_bedwars",
+        ),
+        ("bw_solo_kills", "stats.Bedwars.eight_one_kills_bedwars"),
+        ("bw_solo_losses", "stats.Bedwars.eight_one_losses_bedwars"),
+        ("bw_solo_wins", "stats.Bedwars.eight_one_wins_bedwars"),
+        ("bw_solo_winstreak", "stats.Bedwars.eight_one_winstreak"),
+        (
+            "bw_doubles_beds_broken",
+            "stats.Bedwars.eight_two_beds_broken_bedwars",
+        ),
+        (
+            "bw_doubles_beds_lost",
+            "stats.Bedwars.eight_two_beds_lost_bedwars",
+        ),
+        (
+            "bw_doubles_deaths",
+            "stats.Bedwars.eight_two_deaths_bedwars",
+        ),
+        (
+            "bw_doubles_final_deaths",
+            "stats.Bedwars.eight_two_final_deaths_bedwars",
+        ),
+        (
+            "bw_doubles_final_kills",
+            "stats.Bedwars.eight_two_final_kills_bedwars",
+        ),
+        (
+            "bw_doubles_games_played",
+            "stats.Bedwars.eight_two_games_played_bedwars",
+        ),
+        ("bw_doubles_kills", "stats.Bedwars.eight_two_kills_bedwars"),
+        (
+            "bw_doubles_losses",
+            "stats.Bedwars.eight_two_losses_bedwars",
+        ),
+        ("bw_doubles_wins", "stats.Bedwars.eight_two_wins_bedwars"),
+        ("bw_doubles_winstreak", "stats.Bedwars.eight_two_winstreak"),
+        ("bw_final_deaths", "stats.Bedwars.final_deaths_bedwars"),
+        ("bw_final_kills", "stats.Bedwars.final_kills_bedwars"),
+        (
+            "bw_fours_beds_broken",
+            "stats.Bedwars.four_four_beds_broken_bedwars",
+        ),
+        (
+            "bw_fours_beds_lost",
+            "stats.Bedwars.four_four_beds_lost_bedwars",
+        ),
+        ("bw_fours_deaths", "stats.Bedwars.four_four_deaths_bedwars"),
+        (
+            "bw_fours_final_deaths",
+            "stats.Bedwars.four_four_final_deaths_bedwars",
+        ),
+        (
+            "bw_fours_final_kills",
+            "stats.Bedwars.four_four_final_kills_bedwars",
+        ),
+        (
+            "bw_fours_games_played",
+            "stats.Bedwars.four_four_games_played_bedwars",
+        ),
+        ("bw_fours_kills", "stats.Bedwars.four_four_kills_bedwars"),
+        ("bw_fours_losses", "stats.Bedwars.four_four_losses_bedwars"),
+        ("bw_fours_wins", "stats.Bedwars.four_four_wins_bedwars"),
+        ("bw_fours_winstreak", "stats.Bedwars.four_four_winstreak"),
+        (
+            "bw_threes_beds_broken",
+            "stats.Bedwars.four_three_beds_broken_bedwars",
+        ),
+        (
+            "bw_threes_beds_lost",
+            "stats.Bedwars.four_three_beds_lost_bedwars",
+        ),
+        (
+            "bw_threes_deaths",
+            "stats.Bedwars.four_three_deaths_bedwars",
+        ),
+        (
+            "bw_threes_final_deaths",
+            "stats.Bedwars.four_three_final_deaths_bedwars",
+        ),
+        (
+            "bw_threes_final_kills",
+            "stats.Bedwars.four_three_final_kills_bedwars",
+        ),
+        (
+            "bw_threes_games_played",
+            "stats.Bedwars.four_three_games_played_bedwars",
+        ),
+        ("bw_threes_kills", "stats.Bedwars.four_three_kills_bedwars"),
+        (
+            "bw_threes_losses",
+            "stats.Bedwars.four_three_losses_bedwars",
+        ),
+        ("bw_threes_wins", "stats.Bedwars.four_three_wins_bedwars"),
+        ("bw_threes_winstreak", "stats.Bedwars.four_three_winstreak"),
+        ("bw_games_played", "stats.Bedwars.games_played_bedwars"),
+        ("bw_kills", "stats.Bedwars.kills_bedwars"),
+        ("bw_losses", "stats.Bedwars.losses_bedwars"),
+        (
+            "bw_4v4_beds_broken",
+            "stats.Bedwars.two_four_beds_broken_bedwars",
+        ),
+        (
+            "bw_4v4_beds_lost",
+            "stats.Bedwars.two_four_beds_lost_bedwars",
+        ),
+        ("bw_4v4_deaths", "stats.Bedwars.two_four_deaths_bedwars"),
+        (
+            "bw_4v4_final_deaths",
+            "stats.Bedwars.two_four_final_deaths_bedwars",
+        ),
+        (
+            "bw_4v4_final_kills",
+            "stats.Bedwars.two_four_final_kills_bedwars",
+        ),
+        (
+            "bw_4v4_games_played",
+            "stats.Bedwars.two_four_games_played_bedwars",
+        ),
+        ("bw_4v4_kills", "stats.Bedwars.two_four_kills_bedwars"),
+        ("bw_4v4_losses", "stats.Bedwars.two_four_losses_bedwars"),
+        ("bw_4v4_wins", "stats.Bedwars.two_four_wins_bedwars"),
+        ("bw_4v4_winstreak", "stats.Bedwars.two_four_winstreak"),
+        ("bw_wins", "stats.Bedwars.wins_bedwars"),
+        ("bw_winstreak", "stats.Bedwars.winstreak"),
+        (
+            "duels_best_overall_winstreak",
+            "stats.Duels.best_overall_winstreak",
+        ),
+        ("duels_bow_duel_deaths", "stats.Duels.bow_duel_deaths"),
+        ("duels_bow_duel_kills", "stats.Duels.bow_duel_kills"),
+        ("duels_bow_duel_losses", "stats.Duels.bow_duel_losses"),
+        ("duels_bow_duel_wins", "stats.Duels.bow_duel_wins"),
+        (
+            "duels_bridge_doubles_deaths",
+            "stats.Duels.bridge_doubles_deaths",
+        ),
+        (
+            "duels_bridge_doubles_kills",
+            "stats.Duels.bridge_doubles_kills",
+        ),
+        (
+            "duels_bridge_doubles_losses",
+            "stats.Duels.bridge_doubles_losses",
+        ),
+        (
+            "duels_bridge_doubles_wins",
+            "stats.Duels.bridge_doubles_wins",
+        ),
+        ("duels_bridge_duel_deaths", "stats.Duels.bridge_duel_deaths"),
+        ("duels_bridge_duel_kills", "stats.Duels.bridge_duel_kills"),
+        ("duels_bridge_duel_losses", "stats.Duels.bridge_duel_losses"),
+        ("duels_bridge_duel_wins", "stats.Duels.bridge_duel_wins"),
+        (
+            "duels_classic_duel_deaths",
+            "stats.Duels.classic_duel_deaths",
+        ),
+        ("duels_classic_duel_kills", "stats.Duels.classic_duel_kills"),
+        (
+            "duels_classic_duel_losses",
+            "stats.Duels.classic_duel_losses",
+        ),
+        ("duels_classic_duel_wins", "stats.Duels.classic_duel_wins"),
+        ("duels_current_winstreak", "stats.Duels.current_winstreak"),
+        ("duels_deaths", "stats.Duels.deaths"),
+        ("duels_games_played", "stats.Duels.games_played_duels"),
+        ("duels_kills", "stats.Duels.kills"),
+        ("duels_losses", "stats.Duels.losses"),
+        ("duels_op_duel_deaths", "stats.Duels.op_duel_deaths"),
+        ("duels_op_duel_kills", "stats.Duels.op_duel_kills"),
+        ("duels_op_duel_losses", "stats.Duels.op_duel_losses"),
+        ("duels_op_duel_wins", "stats.Duels.op_duel_wins"),
+        ("duels_sumo_duel_deaths", "stats.Duels.sumo_duel_deaths"),
+        ("duels_sumo_duel_kills", "stats.Duels.sumo_duel_kills"),
+        ("duels_sumo_duel_losses", "stats.Duels.sumo_duel_losses"),
+        ("duels_sumo_duel_wins", "stats.Duels.sumo_duel_wins"),
+        ("duels_uhc_duel_deaths", "stats.Duels.uhc_duel_deaths"),
+        ("duels_uhc_duel_kills", "stats.Duels.uhc_duel_kills"),
+        ("duels_uhc_duel_losses", "stats.Duels.uhc_duel_losses"),
+        ("duels_uhc_duel_wins", "stats.Duels.uhc_duel_wins"),
+        ("duels_wins", "stats.Duels.wins"),
+        ("sw_deaths", "stats.SkyWars.deaths"),
+        ("sw_deaths_solo", "stats.SkyWars.deaths_solo"),
+        ("sw_deaths_team", "stats.SkyWars.deaths_team"),
+        ("sw_games_played", "stats.SkyWars.games_played_skywars"),
+        ("sw_kills", "stats.SkyWars.kills"),
+        ("sw_kills_solo", "stats.SkyWars.kills_solo"),
+        ("sw_kills_team", "stats.SkyWars.kills_team"),
+        ("sw_losses", "stats.SkyWars.losses"),
+        ("sw_losses_solo", "stats.SkyWars.losses_solo"),
+        ("sw_losses_team", "stats.SkyWars.losses_team"),
+        ("sw_skywars_experience", "stats.SkyWars.skywars_experience"),
+        ("sw_wins", "stats.SkyWars.wins"),
+        ("sw_wins_solo", "stats.SkyWars.wins_solo"),
+        ("sw_wins_team", "stats.SkyWars.wins_team"),
+    ];
+
+    /// Each ratio column with the count columns it divides.
+    const RATIO_SOURCES: [(&str, &str, &str); 28] = [
+        ("bw_fkdr", "bw_final_kills", "bw_final_deaths"),
+        ("bw_wlr", "bw_wins", "bw_losses"),
+        ("bw_kdr", "bw_kills", "bw_deaths"),
+        ("bw_bblr", "bw_beds_broken", "bw_beds_lost"),
+        (
+            "bw_solo_fkdr",
+            "bw_solo_final_kills",
+            "bw_solo_final_deaths",
+        ),
+        ("bw_solo_wlr", "bw_solo_wins", "bw_solo_losses"),
+        ("bw_solo_kdr", "bw_solo_kills", "bw_solo_deaths"),
+        ("bw_solo_bblr", "bw_solo_beds_broken", "bw_solo_beds_lost"),
+        (
+            "bw_doubles_fkdr",
+            "bw_doubles_final_kills",
+            "bw_doubles_final_deaths",
+        ),
+        ("bw_doubles_wlr", "bw_doubles_wins", "bw_doubles_losses"),
+        ("bw_doubles_kdr", "bw_doubles_kills", "bw_doubles_deaths"),
+        (
+            "bw_doubles_bblr",
+            "bw_doubles_beds_broken",
+            "bw_doubles_beds_lost",
+        ),
+        (
+            "bw_threes_fkdr",
+            "bw_threes_final_kills",
+            "bw_threes_final_deaths",
+        ),
+        ("bw_threes_wlr", "bw_threes_wins", "bw_threes_losses"),
+        ("bw_threes_kdr", "bw_threes_kills", "bw_threes_deaths"),
+        (
+            "bw_threes_bblr",
+            "bw_threes_beds_broken",
+            "bw_threes_beds_lost",
+        ),
+        (
+            "bw_fours_fkdr",
+            "bw_fours_final_kills",
+            "bw_fours_final_deaths",
+        ),
+        ("bw_fours_wlr", "bw_fours_wins", "bw_fours_losses"),
+        ("bw_fours_kdr", "bw_fours_kills", "bw_fours_deaths"),
+        (
+            "bw_fours_bblr",
+            "bw_fours_beds_broken",
+            "bw_fours_beds_lost",
+        ),
+        ("bw_4v4_fkdr", "bw_4v4_final_kills", "bw_4v4_final_deaths"),
+        ("bw_4v4_wlr", "bw_4v4_wins", "bw_4v4_losses"),
+        ("bw_4v4_kdr", "bw_4v4_kills", "bw_4v4_deaths"),
+        ("bw_4v4_bblr", "bw_4v4_beds_broken", "bw_4v4_beds_lost"),
+        ("duels_wlr", "duels_wins", "duels_losses"),
+        ("duels_kdr", "duels_kills", "duels_deaths"),
+        ("sw_wlr", "sw_wins", "sw_losses"),
+        ("sw_kdr", "sw_kills", "sw_deaths"),
+    ];
+
+    /// A player whose every counted stat holds a value no other stat has, so a
+    /// column that reads another column's key cannot pass unnoticed.
+    fn player_with_distinct_stats(base: u64) -> (Value, Vec<(&'static str, u64)>) {
+        let mut player = json!({});
+        let mut expected = Vec::new();
+        for (offset, (column, path)) in STAT_SOURCES.iter().enumerate() {
+            let value = base + offset as u64;
+            let mut keys = path.split('.').peekable();
+            let mut node = &mut player;
+            while let Some(key) = keys.next() {
+                if keys.peek().is_none() {
+                    node[key] = json!(value);
+                } else {
+                    node = &mut node[key];
+                }
+            }
+            expected.push((*column, value));
+        }
+        (player, expected)
+    }
+
+    #[tokio::test]
+    async fn every_writer_puts_each_stat_in_its_own_column() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let uuid = fresh_uuids(1).remove(0);
+        let cache = CacheRepository::new(&pool);
+        let mut rows = Vec::new();
+        // The first store inserts the stats row and the second updates it.
+        for base in [1_000, 5_000] {
+            let (player, expected) = player_with_distinct_stats(base);
+            cache
+                .store_snapshot(&uuid, &player, None, None)
+                .await
+                .unwrap();
+            rows.push((stats_row(&pool, &uuid).await, expected));
+        }
+        sqlx::query("DELETE FROM player_stats WHERE uuid = $1")
+            .bind(&uuid)
+            .execute(&pool)
+            .await
+            .unwrap();
+        backfill_player_stats(&pool).await.unwrap();
+        rows.push((
+            stats_row(&pool, &uuid).await,
+            player_with_distinct_stats(5_000).1,
+        ));
+        forget(&pool, std::slice::from_ref(&uuid)).await;
+
+        for (row, expected) in rows {
+            let count = |name: &str| {
+                expected
+                    .iter()
+                    .find(|(column, _)| *column == name)
+                    .unwrap()
+                    .1
+            };
+            for (column, value) in &expected {
+                assert_eq!(row[*column], *value, "{column}");
+            }
+            for (ratio, numerator, denominator) in RATIO_SOURCES {
+                let value = count(numerator) as f64 / count(denominator).max(1) as f64;
+                // to_jsonb turns float8 into numeric with 15 significant digits.
+                let stored = row[ratio].as_f64().unwrap();
+                assert!(
+                    (stored - value).abs() <= value * 1e-14,
+                    "{ratio}: {stored} != {value}"
+                );
+            }
+            assert_eq!(
+                row["bw_stars"],
+                hypixel::calculate_level(count("bw_experience"))
+            );
+        }
+    }
 
     /// Inserts players straight into player_current, the way coral-admin does,
     /// at the top of the bw_wins and bw_fkdr boards and in large tie groups.
