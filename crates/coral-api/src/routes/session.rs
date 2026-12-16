@@ -241,18 +241,19 @@ async fn delta_response(
     }))
 }
 
+/// Capped so callers can add it to or take it from now without overflowing.
+const MAX_DURATION_DAYS: i64 = 100 * 365;
+
 pub(crate) fn parse_duration(s: &str) -> Option<Duration> {
-    let (digits, unit) = s.split_at(s.len().checked_sub(1)?);
-    let n: i64 = digits.parse().ok()?;
-    if n <= 0 {
-        return None;
-    }
-    match unit {
-        "h" => Some(Duration::hours(n)),
-        "d" => Some(Duration::days(n)),
-        "w" => Some(Duration::weeks(n)),
+    let (digits, unit) = s.split_at_checked(s.len().checked_sub(1)?)?;
+    let n: i64 = digits.parse().ok().filter(|n| *n > 0)?;
+    let duration = match unit {
+        "h" => Duration::try_hours(n),
+        "d" => Duration::try_days(n),
+        "w" => Duration::try_weeks(n),
         _ => None,
-    }
+    }?;
+    (duration <= Duration::days(MAX_DURATION_DAYS)).then_some(duration)
 }
 
 #[utoipa::path(
@@ -568,6 +569,15 @@ fn to_marker_response(m: &SessionMarker) -> MarkerResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn durations_parse_and_out_of_range_input_is_refused() {
+        assert_eq!(parse_duration("48h"), Some(Duration::hours(48)));
+        assert_eq!(parse_duration("2w"), Some(Duration::weeks(2)));
+        for refused in ["", "é", "1é", "0d", "-1d", "99999999999999w", "1000000000d"] {
+            assert_eq!(parse_duration(refused), None, "{refused}");
+        }
+    }
 
     #[test]
     fn allows_hours_up_to_a_day() {
