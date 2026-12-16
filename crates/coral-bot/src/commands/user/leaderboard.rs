@@ -154,8 +154,8 @@ async fn ranking(data: &Data, view: View) -> (Ranking, DateTime<Utc>) {
 
 async fn build(data: &Data, view: View, viewer: UserId) -> Page {
     let View { board, period, tag } = view;
-    let since = period.map(|p| p.last_reset(Utc::now()));
     let (rows, fetched_at) = ranking(data, view).await;
+    let since = period.map(|p| p.last_reset(fetched_at));
 
     let window = match (period, since) {
         (Some(p), Some(since)) => format!("{} · since <t:{}:D>", p.label(), since.timestamp()),
