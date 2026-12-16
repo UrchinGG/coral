@@ -77,6 +77,11 @@ async fn handle_event(ctx: &Context, data: &Data, event: BlacklistEvent) -> anyh
         } => {
             let new_tag = fetch_event(&repo, new_tag_id, "TagOverwritten").await?;
             let old_tag = fetch_event(&repo, old_tag_id, "TagOverwritten").await?;
+            if let (Some(tag_type), Some(expires_at)) =
+                (new_tag.tag_type.clone(), new_tag.expires_at)
+            {
+                schedule_expiry(data.clone(), uuid.clone(), tag_type, new_tag_id, expires_at);
+            }
             if is_confirmed(&old_tag) && !is_confirmed(&new_tag) {
                 archive_evidence(ctx, data, &uuid).await;
             }
@@ -239,10 +244,14 @@ fn schedule_expiry(
             .latest_tag_event(&uuid, &tag_type)
             .await;
         // a removal or overwrite since scheduling means this tag never reached its expiry
-        if matches!(latest, Ok(Some(event)) if event.id == tag_id) {
-            data.event_publisher
-                .publish(&BlacklistEvent::TagExpired { uuid, tag_id })
-                .await;
+        match latest {
+            Ok(Some(event)) if event.id == tag_id => {
+                data.event_publisher
+                    .publish(&BlacklistEvent::TagExpired { uuid, tag_id })
+                    .await;
+            }
+            Ok(_) => {}
+            Err(e) => tracing::error!("failed to check expiry of tag {tag_id}: {e}"),
         }
     });
 }
