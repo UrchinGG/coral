@@ -13,7 +13,7 @@ use database::{
 use replay_recorder::{
     Bot, BotState, Coverage, Endpoint, Error, Failure as RecordingFailure, FailureCode,
     FailureKind, Http, HypixelRank, Identity, Job, MIN_NETWORK_LEVEL, Profile, Proxy, Recording,
-    await_approval, merge, request_device_code, sign_in, write_mcpr,
+    await_approval, merge, request_device_code, sign_in, write_recording,
 };
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -42,7 +42,8 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const RESTART_DELAY: Duration = Duration::from_secs(60);
 const RECORDINGS_DIRECTORY: &str = "RECORDINGS_DIR";
 const DEFAULT_RECORDINGS_DIRECTORY: &str = "/recordings";
-const RECORDING_EXTENSION: &str = "mcpr";
+const RECORDING_EXTENSION: &str = "urp";
+const LEGACY_EXTENSION: &str = "mcpr";
 const SWEEP_EVERY_TICKS: u32 = 15;
 const REVIEW_WINDOW_DAYS: i32 = 3;
 const WAITING_PER_SUBMITTER: i64 = 5;
@@ -219,11 +220,16 @@ impl Service {
     }
 
     async fn read_and_store_players(&self, replay_id: Uuid) -> Outcome<()> {
-        let path = self
+        let stored = self
             .recordings
             .join(format!("{replay_id}.{RECORDING_EXTENSION}"));
         let players = tokio::task::spawn_blocking(move || -> Outcome<Vec<String>> {
-            let bytes = std::fs::read(path)?;
+            let bytes = match std::fs::read(&stored) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::read(stored.with_extension(LEGACY_EXTENSION))?
+                }
+                read => read?,
+            };
             let replay = replay_model::build(&replay_file::Recording::open(&bytes)?);
             let is_player = |uuid: &u128| {
                 (uuid >> UUID_VERSION_SHIFT) & UUID_VERSION_MASK == PLAYER_UUID_VERSION
@@ -592,7 +598,7 @@ impl Service {
         let partial = finished.with_extension("partial");
         let server = self.server.clone();
         tokio::task::spawn_blocking(move || {
-            write_mcpr(&partial, &recording.packets, &server)?;
+            write_recording(&partial, &recording.packets, &server)?;
             std::fs::rename(&partial, &finished)?;
             Ok(std::fs::metadata(&finished)?.len())
         })

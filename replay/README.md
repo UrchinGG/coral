@@ -54,8 +54,9 @@ and rank), and `RECORDER_TOKEN_KEY`, 64 hex characters that encrypt the stored s
 
 It records the replays queued in `replay_recordings`, which it fills from published tag reviews and which
 the API (`POST /v3/replays`) and the admin dashboard add to, and writes each one to
-`$RECORDINGS_DIR/<replay id>.mcpr` (`/recordings` by default). `GET /v3/replays/{id}/download` serves
-those files, so coral-api mounts the same volume read-only.
+`$RECORDINGS_DIR/<replay id>.urp` (`/recordings` by default) as a URP1 archive, half the size of the
+`.mcpr`. `GET /v3/replays/{id}/download` rebuilds the ReplayMod `.mcpr` from it, or serves a
+`<replay id>.mcpr` recorded before URP1 as it is, so coral-api mounts the same volume read-only.
 
 A recording is watched at `urchin.gg/replays?id=<replay id>`. Recordings from tag reviews are public; the
 others are private to staff, their requester and holders of the keyed link in `watch_url`, until made public.

@@ -1,3 +1,4 @@
+mod archive;
 mod auth;
 mod bot;
 mod client;
@@ -6,7 +7,6 @@ mod correction;
 mod error;
 mod failure;
 mod flow;
-mod mcpr;
 mod merge;
 mod profile;
 mod recorder;
@@ -14,6 +14,7 @@ pub mod schedule;
 mod steady;
 mod wire;
 
+pub use archive::write_recording;
 pub use auth::{DeviceCode, Http, Identity, Session, await_approval, request_device_code, sign_in};
 pub use bot::{Bot, BotState, Job};
 pub use client::Client;
@@ -21,7 +22,6 @@ pub use connection::{Endpoint, Proxy, connect};
 pub use error::Error;
 pub use failure::{Failure, FailureCode, FailureKind};
 pub use flow::{Coverage, Segment};
-pub use mcpr::write_mcpr;
 pub use merge::{MergeError, Merged, Seam, merge};
 pub use profile::{HypixelRank, MIN_NETWORK_LEVEL, Profile};
 pub use recorder::{Control, Recording, Remote, TimedPacket, record};
