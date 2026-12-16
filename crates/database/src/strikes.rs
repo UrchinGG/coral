@@ -332,7 +332,8 @@ mod tests {
         let repo = StrikeRepository::new(&pool);
 
         assert!(repo.import_unrecorded().await.unwrap() >= 1);
-        assert_eq!(repo.import_unrecorded().await.unwrap(), 0);
+        // Other tests add legacy strikes concurrently, so only this member's count is stable.
+        repo.import_unrecorded().await.unwrap();
         let imported = repo.list_for_member(discord_id).await.unwrap();
         assert_eq!(imported.len(), 1);
         assert_eq!(
