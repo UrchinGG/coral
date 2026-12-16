@@ -7,10 +7,11 @@ use serde::Serialize;
 use utoipa::ToSchema;
 
 use database::{
-    CacheRepository, Comparison, Direction, Filter, PlayerStatsRepository, Position, Search, Stat,
-    StatValue, permissions,
+    CacheRepository, Comparison, Direction, Filter, PlayerStatsRepository, Position, Search, Start,
+    Stat, StatValue, permissions,
 };
 
+use super::player::resolve_identifier;
 use crate::auth::DeveloperKeyAuth;
 use crate::error::{ApiError, ErrorResponse};
 use crate::state::AppState;
@@ -33,6 +34,9 @@ pub struct PlayerSearchResponse {
 
 #[derive(Serialize, ToSchema)]
 pub struct SearchedPlayer {
+    /// The player's place on this board, 1 at the top. Players with equal
+    /// values hold consecutive places, earliest cached first.
+    pub rank: i64,
     pub uuid: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
@@ -51,12 +55,15 @@ pub struct SearchedPlayer {
         ("order" = Option<String>, Query, description = "`desc` (default) or `asc`"),
         ("limit" = Option<i64>, Query, description = "Players per page, 1 to 100 (default 50)"),
         ("after" = Option<String>, Query, description = "The `next` value of the previous page"),
+        ("rank" = Option<i64>, Query, description = "Start the page at this place on the board, 1 at the top"),
+        ("player" = Option<String>, Query, description = "Start the page at this player, by username or UUID, to find their place. 404 when they are not on the board"),
     ),
     responses(
         (status = 200, description = "One page of players", body = PlayerSearchResponse),
-        (status = 400, description = "Unknown stat, malformed filter, or bad cursor", body = ErrorResponse),
+        (status = 400, description = "Unknown stat, malformed filter, bad cursor, or more than one of `after`, `rank` and `player`", body = ErrorResponse),
         (status = 401, description = "Unauthorized", body = ErrorResponse),
         (status = 403, description = "Missing the Player Data permission", body = ErrorResponse),
+        (status = 404, description = "The `player` has no value for the sort or fails a filter", body = ErrorResponse),
     ),
     tag = "Internal",
     security(("api_key" = []))
@@ -69,13 +76,41 @@ pub async fn search_players(
     if let Some(Extension(ref dev)) = dev_auth {
         dev.require(permissions::PLAYER_DATA)?;
     }
-    let search = parse_search(query.as_deref().unwrap_or(""))?;
-    let ranked = PlayerStatsRepository::new(state.db.pool())
-        .search(&search)
-        .await?;
+    let (mut search, anchor) = parse_search(query.as_deref().unwrap_or(""))?;
+    let repository = PlayerStatsRepository::new(state.db.pool());
+    let first_rank = match anchor {
+        Anchor::Top => 1,
+        Anchor::After { position, rank } => {
+            search.start = Start::After(position);
+            rank + 1
+        }
+        Anchor::Rank(rank) => {
+            match repository.position_at_rank(&search, rank).await? {
+                Some(position) => search.start = Start::At(position),
+                None => {
+                    return Ok(Json(PlayerSearchResponse {
+                        players: vec![],
+                        next: None,
+                    }));
+                }
+            }
+            rank
+        }
+        Anchor::Player(identifier) => {
+            let (uuid, _) = resolve_identifier(&state, &identifier).await?;
+            let (position, rank) = repository
+                .rank_of(&search, &uuid)
+                .await?
+                .ok_or_else(|| ApiError::NotFound(format!("{identifier} is not on this board")))?;
+            search.start = Start::At(position);
+            rank
+        }
+    };
+    let ranked = repository.search(&search).await?;
+    let last_rank = first_rank + ranked.len() as i64 - 1;
     let next = match ranked.last() {
         Some(last) if ranked.len() as i64 == search.limit => {
-            Some(encode_cursor(&search, last.position))
+            Some(encode_cursor(&search, last.position, last_rank))
         }
         _ => None,
     };
@@ -85,7 +120,9 @@ pub async fn search_players(
         .await?;
     let players = ranked
         .into_iter()
-        .map(|player| SearchedPlayer {
+        .zip(first_rank..)
+        .map(|(player, rank)| SearchedPlayer {
+            rank,
             username: usernames.remove(&player.uuid),
             uuid: player.uuid,
             value: player.position.value,
@@ -94,9 +131,19 @@ pub async fn search_players(
     Ok(Json(PlayerSearchResponse { players, next }))
 }
 
-fn parse_search(query: &str) -> Result<Search, ApiError> {
+/// Where the requested page starts, before it is looked up on the board.
+#[derive(Debug, PartialEq)]
+enum Anchor {
+    Top,
+    After { position: Position, rank: i64 },
+    Rank(i64),
+    Player(String),
+}
+
+fn parse_search(query: &str) -> Result<(Search, Anchor), ApiError> {
     let mut filters = Vec::new();
     let (mut sort, mut order, mut limit, mut after) = (None, None, None, None);
+    let (mut rank, mut player) = (None, None);
     for (key, value) in form_urlencoded::parse(query.as_bytes()) {
         match key.as_ref() {
             "filter" => filters.push(parse_filter(&value)?),
@@ -104,6 +151,8 @@ fn parse_search(query: &str) -> Result<Search, ApiError> {
             "order" => order = Some(value.into_owned()),
             "limit" => limit = Some(value.into_owned()),
             "after" => after = Some(value.into_owned()),
+            "rank" => rank = Some(value.into_owned()),
+            "player" => player = Some(value.into_owned()),
             _ => {}
         }
     }
@@ -124,17 +173,29 @@ fn parse_search(query: &str) -> Result<Search, ApiError> {
             .filter(|limit| (1..=MAX_LIMIT).contains(limit))
             .ok_or_else(|| bad_request(format!("limit must be 1 to {MAX_LIMIT}")))?,
     };
-    let mut search = Search {
+    let search = Search {
         filters,
         sort,
         direction,
         limit,
-        after: None,
+        start: Start::Top,
     };
-    search.after = after
-        .map(|cursor| decode_cursor(&search, &cursor))
-        .transpose()?;
-    Ok(search)
+    let anchor = match (after, rank, player) {
+        (None, None, None) => Anchor::Top,
+        (Some(cursor), None, None) => {
+            let (position, rank) = decode_cursor(&search, &cursor)?;
+            Anchor::After { position, rank }
+        }
+        (None, Some(rank), None) => Anchor::Rank(
+            rank.parse()
+                .ok()
+                .filter(|rank| *rank >= 1)
+                .ok_or_else(|| bad_request("rank must be a whole number from 1"))?,
+        ),
+        (None, None, Some(player)) => Anchor::Player(player),
+        _ => return Err(bad_request("Pass at most one of after, rank and player")),
+    };
+    Ok((search, anchor))
 }
 
 fn parse_filter(text: &str) -> Result<Filter, ApiError> {
@@ -174,18 +235,20 @@ fn parse_value(stat: &Stat, text: &str) -> Result<StatValue, ApiError> {
 }
 
 /// The cursor names its sort so it cannot be replayed against another one,
-/// and carries the exact sort value, which prints and parses back unchanged.
-fn encode_cursor(search: &Search, position: Position) -> String {
+/// and carries the exact sort value, which prints and parses back unchanged,
+/// and the rank of the page's last player.
+fn encode_cursor(search: &Search, position: Position, rank: i64) -> String {
     URL_SAFE_NO_PAD.encode(format!(
-        "{}:{}:{}:{}",
+        "{}:{}:{}:{}:{}",
         search.sort.name,
         search.direction.key(),
         position.value,
-        position.id
+        position.id,
+        rank
     ))
 }
 
-fn decode_cursor(search: &Search, cursor: &str) -> Result<Position, ApiError> {
+fn decode_cursor(search: &Search, cursor: &str) -> Result<(Position, i64), ApiError> {
     let invalid = || bad_request("Invalid cursor for this sort");
     let text = URL_SAFE_NO_PAD
         .decode(cursor)
@@ -193,7 +256,8 @@ fn decode_cursor(search: &Search, cursor: &str) -> Result<Position, ApiError> {
         .and_then(|bytes| String::from_utf8(bytes).ok())
         .ok_or_else(invalid)?;
     let mut parts = text.split(':');
-    let (Some(sort), Some(direction), Some(value), Some(id), None) = (
+    let (Some(sort), Some(direction), Some(value), Some(id), Some(rank), None) = (
+        parts.next(),
         parts.next(),
         parts.next(),
         parts.next(),
@@ -205,10 +269,11 @@ fn decode_cursor(search: &Search, cursor: &str) -> Result<Position, ApiError> {
     if sort != search.sort.name || direction != search.direction.key() {
         return Err(invalid());
     }
-    Ok(Position {
+    let position = Position {
         value: search.sort.parse_value(value).ok_or_else(invalid)?,
         id: id.parse().map_err(|_| invalid())?,
-    })
+    };
+    Ok((position, rank.parse().map_err(|_| invalid())?))
 }
 
 fn bad_request(message: impl Into<String>) -> ApiError {
@@ -238,7 +303,7 @@ mod tests {
 
     #[test]
     fn filters_parse_into_registry_stats() {
-        let search = parse_search(
+        let (search, _) = parse_search(
             "filter=bw_stars%3E%3D500&filter=bw_fkdr%3C3.3&filter=duels_wins%3D0&sort=bw_wins&order=asc&limit=20&key=abc",
         )
         .unwrap();
@@ -262,11 +327,12 @@ mod tests {
 
     #[test]
     fn defaults_rank_fifty_players_descending() {
-        let search = parse_search("sort=bw_fkdr").unwrap();
+        let (search, anchor) = parse_search("sort=bw_fkdr").unwrap();
         assert_eq!(search.sort.kind, StatKind::Ratio);
         assert_eq!(search.direction, Direction::Desc);
         assert_eq!(search.limit, DEFAULT_LIMIT);
-        assert!(search.filters.is_empty() && search.after.is_none());
+        assert!(search.filters.is_empty());
+        assert_eq!(anchor, Anchor::Top);
     }
 
     #[test]
@@ -284,6 +350,14 @@ mod tests {
         assert_eq!(error("sort=bw_wins&order=up"), "order must be asc or desc");
         assert_eq!(error("sort=bw_wins&limit=0"), "limit must be 1 to 100");
         assert_eq!(error("sort=bw_wins&limit=101"), "limit must be 1 to 100");
+        assert_eq!(
+            error("sort=bw_wins&rank=0"),
+            "rank must be a whole number from 1"
+        );
+        assert_eq!(
+            error("sort=bw_wins&rank=5&player=Notch"),
+            "Pass at most one of after, rank and player"
+        );
         let eleven = "&filter=bw_wins%3E1".repeat(11);
         assert_eq!(
             error(&format!("sort=bw_wins{eleven}")),
@@ -293,14 +367,20 @@ mod tests {
 
     #[test]
     fn cursors_round_trip_exact_values_for_their_own_sort_only() {
-        let fkdr = parse_search("sort=bw_fkdr").unwrap();
+        let (fkdr, _) = parse_search("sort=bw_fkdr").unwrap();
         let position = Position {
             value: StatValue::Ratio(2.0 / 3.0),
             id: 41,
         };
-        let cursor = encode_cursor(&fkdr, position);
-        let next = parse_search(&format!("sort=bw_fkdr&after={cursor}")).unwrap();
-        assert_eq!(next.after, Some(position));
+        let cursor = encode_cursor(&fkdr, position, 120);
+        let (_, next) = parse_search(&format!("sort=bw_fkdr&after={cursor}")).unwrap();
+        assert_eq!(
+            next,
+            Anchor::After {
+                position,
+                rank: 120
+            }
+        );
 
         assert_eq!(
             error(&format!("sort=bw_wins&after={cursor}")),
@@ -363,7 +443,13 @@ mod tests {
         };
         let marker = 1_500_000_000 + i64::from(chrono::Utc::now().timestamp_subsec_nanos() % 1000);
         let base = chrono::Utc::now().timestamp_nanos_opt().unwrap() as u128 * 1000;
-        let uuids: Vec<String> = (0..3u128).map(|n| format!("{:032x}", base + n)).collect();
+        // Version 4 shaped, since `player` only accepts real player UUIDs.
+        let uuids: Vec<String> = (0..3u128)
+            .map(|n| {
+                let hex = format!("{:032x}", base + n);
+                format!("{}4{}8{}", &hex[..12], &hex[13..16], &hex[17..])
+            })
+            .collect();
         sqlx::query(
             "WITH new AS (
                  INSERT INTO players (uuid) SELECT u FROM UNNEST($1::text[]) AS u RETURNING uuid
@@ -389,6 +475,23 @@ mod tests {
             Some(INTERNAL_KEY),
         )
         .await;
+        let jumped = get(&router, &format!("{query}&rank=2"), Some(INTERNAL_KEY)).await;
+        let last = second.1["players"][0]["uuid"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let found = get(
+            &router,
+            &format!("{query}&player={last}"),
+            Some(INTERNAL_KEY),
+        )
+        .await;
+        let absent = get(
+            &router,
+            &format!("{query}&player=ffffffffffff4fff8fffffffffffffff"),
+            Some(INTERNAL_KEY),
+        )
+        .await;
         let unknown = get(&router, "/v3/player/search?sort=uuid", Some(INTERNAL_KEY)).await;
         sqlx::query("DELETE FROM players WHERE uuid = ANY($1)")
             .bind(&uuids)
@@ -408,6 +511,25 @@ mod tests {
             .flat_map(|page| page["players"].as_array().unwrap())
             .map(|player| player["uuid"].as_str().unwrap().to_string())
             .collect();
+        let ranks = |page: &Value| -> Vec<i64> {
+            page["players"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|player| player["rank"].as_i64().unwrap())
+                .collect()
+        };
+        assert_eq!((jumped.0, found.0), (200, 200), "{jumped:?} {found:?}");
+        assert_eq!(ranks(&first.1), [1, 2]);
+        assert_eq!(ranks(&second.1), [3]);
+        assert_eq!(ranks(&jumped.1), [2, 3]);
+        assert_eq!(
+            jumped.1["players"][0]["uuid"],
+            first.1["players"][1]["uuid"]
+        );
+        assert_eq!(ranks(&found.1), [3]);
+        assert_eq!(found.1["players"][0]["uuid"], last.as_str());
+        assert_eq!(absent.0, 404);
         seen.sort();
         assert_eq!(seen, uuids);
         assert_eq!(

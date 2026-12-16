@@ -130,7 +130,15 @@ pub struct Search {
     pub sort: &'static Stat,
     pub direction: Direction,
     pub limit: i64,
-    pub after: Option<Position>,
+    pub start: Start,
+}
+
+/// Where a page starts in the board's order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Start {
+    Top,
+    After(Position),
+    At(Position),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -149,53 +157,20 @@ impl<'a> PlayerStatsRepository<'a> {
     }
 
     /// Players with a value for `sort` that pass every filter, in (sort, id)
-    /// order, starting after `search.after`.
+    /// order, starting at `search.start`.
     pub async fn search(&self, search: &Search) -> Result<Vec<RankedPlayer>, sqlx::Error> {
-        let column = search.sort.name;
-        let direction = match search.direction {
-            Direction::Asc => " ASC",
-            Direction::Desc => " DESC",
-        };
         let mut query = QueryBuilder::<Postgres>::new("SELECT uuid, id, ");
-        query.push(column);
+        query.push(search.sort.name);
         // Named apart from the column: ORDER BY a bare name would bind to this
         // double precision output, which no board index covers.
-        query.push("::double precision AS value FROM player_stats WHERE ");
-        query.push(column);
-        query.push(" IS NOT NULL");
-        for filter in &search.filters {
-            query.push(" AND ");
-            query.push(filter.stat.name);
-            query.push(filter.comparison.sql());
-            push_value(&mut query, filter.value);
+        query.push("::double precision AS value");
+        push_board(&mut query, search);
+        match search.start {
+            Start::Top => {}
+            Start::After(position) => push_side(&mut query, search, Side::After, position),
+            Start::At(position) => push_side(&mut query, search, Side::AtOrAfter, position),
         }
-        if let Some(after) = search.after {
-            query.push(" AND (");
-            query.push(column);
-            query.push(match search.direction {
-                Direction::Asc => ", id) > (",
-                Direction::Desc => ", id) < (",
-            });
-            push_value(&mut query, after.value);
-            query.push(", ");
-            query.push_bind(after.id);
-            query.push(")");
-        }
-        // With a filter, sorting on `column + 0` keeps the planner from walking
-        // the board index in order and hoping matches come early. A filter that
-        // rarely holds near the top of a board made that walk read the whole
-        // board, slower than scanning the table.
-        query.push(" ORDER BY ");
-        if search.filters.is_empty() {
-            query.push(column);
-        } else {
-            query.push("(");
-            query.push(column);
-            query.push(" + 0)");
-        }
-        query.push(direction);
-        query.push(", id");
-        query.push(direction);
+        push_order(&mut query, search);
         query.push(" LIMIT ");
         query.push_bind(search.limit);
 
@@ -204,15 +179,125 @@ impl<'a> PlayerStatsRepository<'a> {
             .into_iter()
             .map(|(uuid, id, value)| RankedPlayer {
                 uuid,
-                position: Position {
-                    value: match search.sort.kind {
-                        StatKind::Count => StatValue::Count(value as i64),
-                        StatKind::Ratio => StatValue::Ratio(value),
-                    },
-                    id,
-                },
+                position: position(search.sort, id, value),
             })
             .collect())
+    }
+
+    /// The position of the player at `rank` (1 = top) on the board, if the
+    /// board is that long. Reads only the board index when one covers it.
+    pub async fn position_at_rank(
+        &self,
+        search: &Search,
+        rank: i64,
+    ) -> Result<Option<Position>, sqlx::Error> {
+        let mut query = QueryBuilder::<Postgres>::new("SELECT id, ");
+        query.push(search.sort.name);
+        query.push("::double precision AS value");
+        push_board(&mut query, search);
+        push_order(&mut query, search);
+        query.push(" OFFSET ");
+        query.push_bind(rank - 1);
+        query.push(" LIMIT 1");
+        let row: Option<(i32, f64)> = query.build_query_as().fetch_optional(self.pool).await?;
+        Ok(row.map(|(id, value)| position(search.sort, id, value)))
+    }
+
+    /// The player's position and rank (1 = top) on the board, or None when
+    /// they have no value for the sort or fail a filter.
+    pub async fn rank_of(
+        &self,
+        search: &Search,
+        uuid: &str,
+    ) -> Result<Option<(Position, i64)>, sqlx::Error> {
+        let mut query = QueryBuilder::<Postgres>::new("SELECT id, ");
+        query.push(search.sort.name);
+        query.push("::double precision AS value");
+        push_board(&mut query, search);
+        query.push(" AND uuid = ");
+        query.push_bind(uuid);
+        let row: Option<(i32, f64)> = query.build_query_as().fetch_optional(self.pool).await?;
+        let Some((id, value)) = row else {
+            return Ok(None);
+        };
+        let at = position(search.sort, id, value);
+
+        let mut ahead = QueryBuilder::<Postgres>::new("SELECT count(*)");
+        push_board(&mut ahead, search);
+        push_side(&mut ahead, search, Side::Before, at);
+        let before: i64 = ahead.build_query_scalar().fetch_one(self.pool).await?;
+        Ok(Some((at, before + 1)))
+    }
+}
+
+fn push_board(query: &mut QueryBuilder<'_, Postgres>, search: &Search) {
+    query.push(" FROM player_stats WHERE ");
+    query.push(search.sort.name);
+    query.push(" IS NOT NULL");
+    for filter in &search.filters {
+        query.push(" AND ");
+        query.push(filter.stat.name);
+        query.push(filter.comparison.sql());
+        push_value(query, filter.value);
+    }
+}
+
+enum Side {
+    Before,
+    After,
+    AtOrAfter,
+}
+
+/// Keeps the rows on `side` of `position` in the board's order.
+fn push_side(
+    query: &mut QueryBuilder<'_, Postgres>,
+    search: &Search,
+    side: Side,
+    position: Position,
+) {
+    query.push(" AND (");
+    query.push(search.sort.name);
+    query.push(match (search.direction, side) {
+        (Direction::Asc, Side::Before) | (Direction::Desc, Side::After) => ", id) < (",
+        (Direction::Asc, Side::After) | (Direction::Desc, Side::Before) => ", id) > (",
+        (Direction::Asc, Side::AtOrAfter) => ", id) >= (",
+        (Direction::Desc, Side::AtOrAfter) => ", id) <= (",
+    });
+    push_value(query, position.value);
+    query.push(", ");
+    query.push_bind(position.id);
+    query.push(")");
+}
+
+// With a filter, sorting on `column + 0` keeps the planner from walking the
+// board index in order and hoping matches come early. A filter that rarely
+// holds near the top of a board made that walk read the whole board, slower
+// than scanning the table.
+fn push_order(query: &mut QueryBuilder<'_, Postgres>, search: &Search) {
+    let direction = match search.direction {
+        Direction::Asc => " ASC",
+        Direction::Desc => " DESC",
+    };
+    query.push(" ORDER BY ");
+    if search.filters.is_empty() {
+        query.push(search.sort.name);
+    } else {
+        query.push("(");
+        query.push(search.sort.name);
+        query.push(" + 0)");
+    }
+    query.push(direction);
+    query.push(", id");
+    query.push(direction);
+}
+
+fn position(sort: &Stat, id: i32, value: f64) -> Position {
+    Position {
+        value: match sort.kind {
+            StatKind::Count => StatValue::Count(value as i64),
+            StatKind::Ratio => StatValue::Ratio(value),
+        },
+        id,
     }
 }
 
@@ -982,7 +1067,7 @@ mod tests {
             let Some(last) = rows.last() else {
                 break;
             };
-            search.after = Some(last.position);
+            search.start = Start::After(last.position);
             walked.extend(rows.into_iter().map(|row| row.uuid));
         }
         walked.truncate(total);
@@ -1033,17 +1118,20 @@ mod tests {
                 // Unfiltered, the test players hold the top of the board: a
                 // descending walk starts at the top and an ascending one just
                 // below them.
-                let after = (direction == Direction::Asc).then(|| Position {
-                    value: below_the_test_players(sort),
-                    id: i32::MAX,
-                });
+                let start = match direction {
+                    Direction::Asc => Start::After(Position {
+                        value: below_the_test_players(sort),
+                        id: i32::MAX,
+                    }),
+                    Direction::Desc => Start::Top,
+                };
                 for filters in [vec![], vec![marker]] {
                     let search = Search {
                         filters,
                         sort,
                         direction,
                         limit: 0,
-                        after,
+                        start,
                     };
                     walks.push((search.clone(), walk(&pool, search, 7, uuids.len()).await));
                 }
@@ -1053,7 +1141,50 @@ mod tests {
         for (search, _) in &walks {
             expected.push(one_order_by(&pool, &uuids, search.sort, search.direction).await);
         }
+        // Ranks are only checked filtered to the test players, whose board
+        // starts at the top in both directions.
+        let repo = PlayerStatsRepository::new(&pool);
+        let mut ranks = Vec::new();
+        for ((search, _), order) in walks.iter().zip(&expected) {
+            if search.filters.is_empty() {
+                continue;
+            }
+            let search = Search {
+                limit: 1,
+                ..search.clone()
+            };
+            for place in [1, 2, 60, 120] {
+                let player = &order[place - 1];
+                let rank = repo
+                    .rank_of(&search, player)
+                    .await
+                    .unwrap()
+                    .map(|(_, rank)| rank);
+                let at = repo.position_at_rank(&search, place as i64).await.unwrap();
+                let page = repo
+                    .search(&Search {
+                        start: Start::At(at.unwrap()),
+                        ..search.clone()
+                    })
+                    .await
+                    .unwrap();
+                ranks.push((search.clone(), place, rank, page[0].uuid == *player));
+            }
+            let past_the_end = repo.position_at_rank(&search, 121).await.unwrap();
+            let stranger = repo.rank_of(&search, &"f".repeat(32)).await.unwrap();
+            ranks.push((
+                search,
+                0,
+                None,
+                past_the_end.is_none() && stranger.is_none(),
+            ));
+        }
         forget(&pool, &uuids).await;
+
+        for (search, place, rank, found) in ranks {
+            assert_eq!(rank, (place > 0).then_some(place as i64), "{search:?}");
+            assert!(found, "{search:?} place {place}");
+        }
 
         for ((search, walked), expected) in walks.iter().zip(&expected) {
             assert_eq!(walked.len(), uuids.len(), "{search:?}");

@@ -66,7 +66,7 @@ pub use minecraft_blocks::{MinecraftBlock, MinecraftBlockRepository};
 pub use minecraft_clients::{CLIENT_RETENTION_DAYS, MinecraftClient, MinecraftClientRepository};
 pub use periods::{Period, to_eastern, yearly_reset};
 pub use player_stats::{
-    Comparison, Direction, Filter, PlayerStatsRepository, Position, Search, Stat, StatKind,
+    Comparison, Direction, Filter, PlayerStatsRepository, Position, Search, Start, Stat, StatKind,
     StatValue, backfill_player_stats,
 };
 pub use plugin_registry::{
