@@ -397,7 +397,10 @@ async fn redeem_code(
     let Some(player) = coral_redis::verify::redeem_code(&mut redis, code).await else {
         return Err(ApiError::NotFound("invalid or expired code".into()));
     };
-    uncount(&mut redis, &buckets).await?;
+    // The code is spent now, so a failure here must not fail the link.
+    if let Err(error) = uncount(&mut redis, &buckets).await {
+        tracing::warn!("link code limit not refunded: {error:?}");
+    }
     Ok(LinkedAccount {
         uuid: player.uuid.simple().to_string(),
         username: Some(player.username),
