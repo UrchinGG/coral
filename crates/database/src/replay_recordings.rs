@@ -203,9 +203,12 @@ impl<'a> ReplayRecordingRepository<'a> {
         .await
     }
 
+    /// `attempt` is the claim's `attempts`. mark_ready, mark_failed and requeue ignore a
+    /// write from an earlier claim, because each claim counts one more attempt.
     pub async fn mark_ready(
         &self,
         replay_id: Uuid,
+        attempt: i16,
         duration_ms: i32,
         size_bytes: i64,
     ) -> Result<(), sqlx::Error> {
@@ -213,24 +216,31 @@ impl<'a> ReplayRecordingRepository<'a> {
             "UPDATE replay_recordings
              SET state = 'ready', state_detail = '', duration_ms = $2, size_bytes = $3,
                  finished_at = NOW()
-             WHERE replay_id = $1",
+             WHERE replay_id = $1 AND attempts = $4",
         )
         .bind(replay_id)
         .bind(duration_ms)
         .bind(size_bytes)
+        .bind(attempt)
         .execute(self.pool)
         .await?;
         Ok(())
     }
 
-    pub async fn mark_failed(&self, replay_id: Uuid, detail: &str) -> Result<(), sqlx::Error> {
+    pub async fn mark_failed(
+        &self,
+        replay_id: Uuid,
+        attempt: i16,
+        detail: &str,
+    ) -> Result<(), sqlx::Error> {
         sqlx::query(
             "UPDATE replay_recordings
              SET state = 'failed', state_detail = $2, finished_at = NOW()
-             WHERE replay_id = $1",
+             WHERE replay_id = $1 AND attempts = $3",
         )
         .bind(replay_id)
         .bind(detail)
+        .bind(attempt)
         .execute(self.pool)
         .await?;
         Ok(())
@@ -239,6 +249,7 @@ impl<'a> ReplayRecordingRepository<'a> {
     pub async fn requeue(
         &self,
         replay_id: Uuid,
+        attempt: i16,
         detail: &str,
         retry_after_seconds: f64,
         needs_rank_above: Option<&str>,
@@ -248,12 +259,13 @@ impl<'a> ReplayRecordingRepository<'a> {
              SET state = 'queued', state_detail = $2, account_id = NULL,
                  retry_at = NOW() + make_interval(secs => $3),
                  needs_rank_above = COALESCE($4, needs_rank_above)
-             WHERE replay_id = $1",
+             WHERE replay_id = $1 AND attempts = $5",
         )
         .bind(replay_id)
         .bind(detail)
         .bind(retry_after_seconds)
         .bind(needs_rank_above)
+        .bind(attempt)
         .execute(self.pool)
         .await?;
         Ok(())
@@ -561,7 +573,7 @@ mod tests {
         let repo = ReplayRecordingRepository::new(&pool);
         let replay = Uuid::new_v4();
         repo.enqueue(replay, 46, false).await.unwrap();
-        repo.mark_ready(replay, 1_000, 10).await.unwrap();
+        repo.mark_ready(replay, 0, 1_000, 10).await.unwrap();
         assert!(
             repo.ready_without_players()
                 .await
@@ -594,7 +606,7 @@ mod tests {
         for replay in [finished, waiting] {
             repo.enqueue(replay, 45, false).await.unwrap();
         }
-        repo.mark_ready(finished, 1_000, 10).await.unwrap();
+        repo.mark_ready(finished, 0, 1_000, 10).await.unwrap();
         assert_eq!(
             repo.ready_among(&[unknown, waiting, finished])
                 .await
@@ -633,7 +645,7 @@ mod tests {
         let claimed = repo.claim(account.id, "vip").await.unwrap().unwrap();
         assert_eq!((claimed.replay_id, claimed.attempts), (replay, 1));
         assert_eq!(repo.started_recently(account.id, 24).await.unwrap(), 1);
-        repo.requeue(replay, "rank too low", 0.0, Some("vip"))
+        repo.requeue(replay, 1, "rank too low", 0.0, Some("vip"))
             .await
             .unwrap();
         assert_eq!(repo.claim(account.id, "vip").await.unwrap(), None);
@@ -641,8 +653,13 @@ mod tests {
         assert_eq!(higher.attempts, 2);
 
         assert_eq!(repo.requeue_all_recording().await.unwrap(), 1);
-        repo.claim(account.id, "mvp_plus").await.unwrap().unwrap();
-        repo.mark_ready(replay, 714_000, 1_726_423).await.unwrap();
+        let last = repo.claim(account.id, "mvp_plus").await.unwrap().unwrap();
+        repo.mark_ready(replay, last.attempts, 714_000, 1_726_423)
+            .await
+            .unwrap();
+        repo.mark_failed(replay, higher.attempts, "an earlier run giving up")
+            .await
+            .unwrap();
         let ready = repo.get(replay).await.unwrap().unwrap();
         assert_eq!(
             (ready.state.as_str(), ready.duration_ms),
@@ -650,7 +667,9 @@ mod tests {
         );
 
         assert!(!repo.retry_failed(replay).await.unwrap());
-        repo.mark_failed(replay, "kicked").await.unwrap();
+        repo.mark_failed(replay, last.attempts, "kicked")
+            .await
+            .unwrap();
         assert!(repo.retry_failed(replay).await.unwrap());
         let retried = repo.get(replay).await.unwrap().unwrap();
         assert_eq!((retried.state.as_str(), retried.attempts), ("queued", 0));
@@ -683,7 +702,7 @@ mod tests {
             replays.push(replay);
         }
         for settled in &replays[..3] {
-            repo.mark_ready(*settled, 60_000, 1).await.unwrap();
+            repo.mark_ready(*settled, 0, 60_000, 1).await.unwrap();
         }
         let recording = repo.claim(account.id, "vip").await.unwrap().unwrap();
         repo.set_progress(recording.replay_id, 60_000, &[0, 5_000], 55_000)
@@ -718,10 +737,10 @@ mod tests {
         repo.enqueue(replay, 44, false).await.unwrap();
         let heard = tokio::time::timeout(std::time::Duration::from_secs(5), listener.recv());
         assert!(heard.await.unwrap().is_ok());
-        repo.requeue(replay, "", 30.0, None).await.unwrap();
+        repo.requeue(replay, 0, "", 30.0, None).await.unwrap();
         let wait = repo.seconds_until_next_retry().await.unwrap().unwrap();
         assert!((25.0..=30.0).contains(&wait));
-        repo.mark_failed(replay, "").await.unwrap();
+        repo.mark_failed(replay, 0, "").await.unwrap();
     }
 
     #[tokio::test]
@@ -752,7 +771,7 @@ mod tests {
         let first = estimate(60_000).await;
         assert_eq!(estimate(58_000).await, first);
         assert!(estimate(20_000).await < first);
-        repo.mark_failed(replay, "").await.unwrap();
+        repo.mark_failed(replay, 0, "").await.unwrap();
         let mut heard = Vec::new();
         for _ in 0..3 {
             let change = tokio::time::timeout(std::time::Duration::from_secs(5), listener.recv());

@@ -555,14 +555,14 @@ impl Service {
         recording: Recording,
     ) -> Outcome<()> {
         let queue = self.queue();
-        let replay_id = claimed.replay_id;
+        let (replay_id, attempt) = (claimed.replay_id, claimed.attempts);
         let Some(failure) = recording.failure else {
             let duration_ms = recording
                 .coverage
                 .map_or(0, |coverage| coverage.duration_ms);
             let size_bytes = self.store(replay_id, recording).await?;
             queue
-                .mark_ready(replay_id, duration_ms as i32, size_bytes as i64)
+                .mark_ready(replay_id, attempt, duration_ms as i32, size_bytes as i64)
                 .await?;
             self.store_players(replay_id).await;
             return Ok(());
@@ -572,15 +572,19 @@ impl Service {
         match (failure.kind(), retry) {
             (FailureKind::Rank, _) if !top_rank => {
                 queue
-                    .requeue(replay_id, &failure.message, 0.0, Some(rank))
+                    .requeue(replay_id, attempt, &failure.message, 0.0, Some(rank))
                     .await?
             }
             (FailureKind::Account | FailureKind::Transient, Some(delay)) => {
                 queue
-                    .requeue(replay_id, &failure.message, *delay, None)
+                    .requeue(replay_id, attempt, &failure.message, *delay, None)
                     .await?
             }
-            _ => queue.mark_failed(replay_id, &failure.message).await?,
+            _ => {
+                queue
+                    .mark_failed(replay_id, attempt, &failure.message)
+                    .await?
+            }
         }
         Ok(())
     }
