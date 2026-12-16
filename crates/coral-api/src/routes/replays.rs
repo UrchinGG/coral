@@ -62,6 +62,7 @@ pub struct ReplayRecordingResponse {
     pub detail: String,
     /// The game's length, once recorded.
     pub duration_ms: Option<i32>,
+    /// Size of the stored archive, which can be smaller than the .mcpr download.
     pub size_bytes: Option<i64>,
     pub queued_at: String,
     pub finished_at: Option<String>,
@@ -270,28 +271,31 @@ pub(crate) async fn archive(recording: &ReplayRecording) -> Result<Response, Api
 // The recorder stores URP1 archives; recordings from before it are still .mcpr files.
 async fn read_mcpr(directory: &std::path::Path, replay_id: Uuid) -> Result<Vec<u8>, String> {
     let stored = directory.join(format!("{replay_id}.{RECORDING_EXTENSION}"));
-    match tokio::fs::read(&stored).await {
-        Ok(urp) => {
-            let permit = MCPR_REBUILDS
-                .acquire()
-                .await
-                .map_err(|error| error.to_string())?;
-            tokio::task::spawn_blocking(move || {
-                // Held here so a dropped request can't free the slot while its rebuild still runs.
-                let _permit = permit;
-                replay_file::Recording::open(&urp)?.to_mcpr()
-            })
-            .await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())
-        }
+    match tokio::fs::metadata(&stored).await {
+        Ok(_) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            tokio::fs::read(stored.with_extension(DOWNLOAD_EXTENSION))
+            return tokio::fs::read(stored.with_extension(DOWNLOAD_EXTENSION))
                 .await
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string());
         }
-        Err(error) => Err(error.to_string()),
+        Err(error) => return Err(error.to_string()),
     }
+    // Taken before reading so queued requests don't each hold a whole archive in memory.
+    let permit = MCPR_REBUILDS
+        .acquire()
+        .await
+        .map_err(|error| error.to_string())?;
+    let urp = tokio::fs::read(&stored)
+        .await
+        .map_err(|error| error.to_string())?;
+    tokio::task::spawn_blocking(move || {
+        // Held here so a dropped request can't free the slot while its rebuild still runs.
+        let _permit = permit;
+        replay_file::Recording::open(&urp)?.to_mcpr()
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
 }
 
 fn recordings_directory() -> PathBuf {
