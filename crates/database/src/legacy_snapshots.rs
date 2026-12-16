@@ -25,6 +25,8 @@ struct NewRow {
     timestamp: DateTime<Utc>,
     undo: Value,
     state: Option<Value>,
+    /// Written by `cache_username`: a name, no stats.
+    name_only: bool,
 }
 
 enum Row {
@@ -146,7 +148,14 @@ async fn convert_player(conn: &mut PgConnection, uuid: &str) -> Result<(), sqlx:
                 state
             }
             Row::New(row) => {
-                let state = row.state.or_else(|| previous.clone());
+                // A cached name keeps the player as they were. Walking back
+                // would give one cached before the player's first fetch that
+                // fetch's stats, since the fetch's undo is empty too.
+                let state = if row.name_only {
+                    previous.clone().or(row.state)
+                } else {
+                    row.state.or_else(|| previous.clone())
+                };
                 let undo = undo_between(state.as_ref(), previous.as_ref());
                 if undo != row.undo {
                     sqlx::query("UPDATE player_history SET data = $3 WHERE uuid = $1 AND id = $2")
@@ -187,16 +196,18 @@ async fn convert_player(conn: &mut PgConnection, uuid: &str) -> Result<(), sqlx:
 // deploy and the conversion; stream them if a player ever has thousands.
 async fn new_rows(conn: &mut PgConnection, uuid: &str) -> Result<Vec<NewRow>, sqlx::Error> {
     let mut state = read_current(&mut *conn, uuid).await?;
-    let stored: Vec<(i64, DateTime<Utc>, Vec<u8>)> = sqlx::query_as(
-        "SELECT id, timestamp, data FROM player_history WHERE uuid = $1
+    let stored: Vec<(i64, DateTime<Utc>, Vec<u8>, bool)> = sqlx::query_as(
+        "SELECT id, timestamp, data, source IS NULL AND username IS NOT NULL
+         FROM player_history WHERE uuid = $1
          ORDER BY timestamp DESC, id DESC",
     )
     .bind(uuid)
     .fetch_all(&mut *conn)
     .await?;
     let mut rows = Vec::with_capacity(stored.len());
-    for (id, timestamp, undo) in stored {
+    for (id, timestamp, undo, cached_name) in stored {
         let undo = unpack_undo(&undo)?;
+        let name_only = cached_name && undo.as_object().is_some_and(Map::is_empty);
         let row_state = state.clone();
         if let Some(state) = &mut state {
             deep_merge_mut(state, &undo)?;
@@ -206,6 +217,7 @@ async fn new_rows(conn: &mut PgConnection, uuid: &str) -> Result<Vec<NewRow>, sq
             timestamp,
             undo,
             state: row_state,
+            name_only,
         });
     }
     rows.reverse();
@@ -421,6 +433,34 @@ mod tests {
         assert_eq!(name.as_deref(), Some("Linked"));
         assert_eq!(times, vec![day(1), day(2)]);
         assert_eq!(states, vec![stats.clone(), stats]);
+    }
+
+    #[tokio::test]
+    async fn a_name_cached_before_conversion_keeps_the_stats_it_was_cached_with() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let uuid = fresh_uuid();
+        let old = json!({"stats": {"wins": 1}});
+        write_legacy(
+            &pool,
+            &uuid,
+            vec![(day(1), "api", "Old", true, old.clone())],
+        )
+        .await;
+        let cache = CacheRepository::new(&pool);
+        cache.cache_username(&uuid, "Linked").await.unwrap();
+        let fetched = json!({"stats": {"wins": 5}});
+        cache
+            .store_snapshot(&uuid, &fetched, Some("api"), None)
+            .await
+            .unwrap();
+
+        convert(&pool, &uuid).await;
+        let (_, states) = history(&pool, &uuid).await;
+        forget(&pool, &uuid).await;
+
+        assert_eq!(states, vec![old.clone(), old, fetched]);
     }
 
     #[tokio::test]
