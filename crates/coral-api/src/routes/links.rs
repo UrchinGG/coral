@@ -379,24 +379,25 @@ async fn redeem_code(
 ) -> Result<LinkedAccount, ApiError> {
     let mut redis = state.redis.connection();
     let buckets = caller.failed_code_buckets(discord_id);
-    for (bucket, limit) in &buckets {
-        let failures: Option<i64> = redis.get(bucket).await.map_err(redis_failure)?;
-        if failures.unwrap_or(0) >= *limit {
+    // Count the guess before redeeming it, so parallel guesses can't all read the
+    // count before any failure lands. Only a wrong guess keeps its count.
+    for (counted, (bucket, limit)) in buckets.iter().enumerate() {
+        let guesses: i64 = redis.incr(bucket, 1).await.map_err(redis_failure)?;
+        if guesses == 1 {
+            let _: () = redis
+                .expire(bucket, FAILED_CODE_WINDOW_SECS)
+                .await
+                .map_err(redis_failure)?;
+        }
+        if guesses > *limit {
+            uncount(&mut redis, &buckets[..=counted]).await?;
             return Err(ApiError::RateLimited);
         }
     }
     let Some(player) = coral_redis::verify::redeem_code(&mut redis, code).await else {
-        for (bucket, _) in &buckets {
-            let failures: i64 = redis.incr(bucket, 1).await.map_err(redis_failure)?;
-            if failures == 1 {
-                let _: () = redis
-                    .expire(bucket, FAILED_CODE_WINDOW_SECS)
-                    .await
-                    .map_err(redis_failure)?;
-            }
-        }
         return Err(ApiError::NotFound("invalid or expired code".into()));
     };
+    uncount(&mut redis, &buckets).await?;
     Ok(LinkedAccount {
         uuid: player.uuid.simple().to_string(),
         username: Some(player.username),
@@ -503,6 +504,16 @@ async fn resync(state: &AppState, discord_ids: impl IntoIterator<Item = u64>) {
             .publish(&SyncEvent::SyncUser { discord_id })
             .await;
     }
+}
+
+async fn uncount(
+    redis: &mut redis::aio::ConnectionManager,
+    buckets: &[(String, i64)],
+) -> Result<(), ApiError> {
+    for (bucket, _) in buckets {
+        let _: i64 = redis.decr(bucket, 1).await.map_err(redis_failure)?;
+    }
+    Ok(())
 }
 
 fn redis_failure(error: redis::RedisError) -> ApiError {
