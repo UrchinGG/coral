@@ -493,7 +493,7 @@ impl<'a> BlacklistRepository<'a> {
                  ORDER BY uuid, tag_type, ts DESC, id DESC
              ) latest
              WHERE kind = 'tag_set'
-               AND expires_at IS NOT NULL",
+               AND expires_at > NOW()",
         ))
         .fetch_all(self.pool)
         .await
@@ -736,6 +736,37 @@ mod tests {
             panic!("overwrite did not insert");
         };
         Some(new)
+    }
+
+    #[tokio::test]
+    async fn expiring_tags_leave_out_tags_already_expired() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let repo = BlacklistRepository::new(&pool);
+        let stamp = Utc::now().timestamp_nanos_opt().unwrap();
+        let (expired, pending) = (format!("ex{stamp:030x}"), format!("ep{stamp:030x}"));
+        for (uuid, expires_at) in [
+            (&expired, Utc::now() - chrono::Duration::days(1)),
+            (&pending, Utc::now() + chrono::Duration::days(1)),
+        ] {
+            repo.add_event(
+                uuid,
+                "sniper",
+                "r",
+                false,
+                Some(expires_at),
+                None,
+                None,
+                &[],
+            )
+            .await
+            .unwrap();
+        }
+
+        let tags = repo.get_active_expiring_tags().await.unwrap();
+        assert!(!tags.iter().any(|tag| tag.uuid == expired));
+        assert!(tags.iter().any(|tag| tag.uuid == pending));
     }
 
     #[tokio::test]
