@@ -26,6 +26,11 @@ const RECORDING_CONTENT_TYPE: &str = "application/zip";
 const READY: &str = "ready";
 const CORAL_SERVICES: i64 = 0;
 
+// ponytail: rebuilding a long recording takes seconds of CPU and hundreds of MB, so at most
+// 2 run at once and the rest wait. Cache the rebuilt .mcpr or serve .urp to the viewer if
+// downloads queue up.
+static MCPR_REBUILDS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
 #[derive(Deserialize, ToSchema)]
 pub struct ReplayRequest {
     /// A Hypixel replay ID, or the `/replay <id>` command it came in.
@@ -267,10 +272,18 @@ async fn read_mcpr(directory: &std::path::Path, replay_id: Uuid) -> Result<Vec<u
     let stored = directory.join(format!("{replay_id}.{RECORDING_EXTENSION}"));
     match tokio::fs::read(&stored).await {
         Ok(urp) => {
-            tokio::task::spawn_blocking(move || replay_file::Recording::open(&urp)?.to_mcpr())
+            let permit = MCPR_REBUILDS
+                .acquire()
                 .await
-                .map_err(|error| error.to_string())?
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string())?;
+            tokio::task::spawn_blocking(move || {
+                // Held here so a dropped request can't free the slot while its rebuild still runs.
+                let _permit = permit;
+                replay_file::Recording::open(&urp)?.to_mcpr()
+            })
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {
             tokio::fs::read(stored.with_extension(DOWNLOAD_EXTENSION))
@@ -503,6 +516,17 @@ mod tests {
         assert_eq!(read_mcpr(&directory, stored).await.unwrap(), mcpr);
         assert_eq!(read_mcpr(&directory, legacy).await.unwrap(), ARCHIVE);
         assert!(read_mcpr(&directory, Uuid::new_v4()).await.is_err());
+
+        let busy = MCPR_REBUILDS.acquire_many(2).await.unwrap();
+        let waiting = tokio::spawn({
+            let directory = directory.clone();
+            async move { read_mcpr(&directory, stored).await }
+        });
+        assert_eq!(read_mcpr(&directory, legacy).await.unwrap(), ARCHIVE);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished());
+        drop(busy);
+        assert_eq!(waiting.await.unwrap().unwrap(), mcpr);
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
