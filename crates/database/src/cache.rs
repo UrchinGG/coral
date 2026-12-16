@@ -889,6 +889,20 @@ mod tests {
     }
 
     #[test]
+    fn undos_stored_with_the_shipped_dictionary_still_read_back() {
+        // Packed when the dictionary shipped. A retrained dictionary has a new
+        // id, and every frame written with this one would stop decoding.
+        let stored = [
+            40, 181, 47, 253, 35, 92, 80, 222, 81, 83, 165, 0, 0, 56, 123, 51, 50, 53, 125, 125,
+            125, 3, 124, 1, 47, 86, 97, 216, 91, 182, 84, 218, 96,
+        ];
+        assert_eq!(
+            unpack_undo(&stored).unwrap(),
+            json!({"stats": {"Bedwars": {"wins_bedwars": 5, "final_kills_bedwars": 12, "Experience": 4300}}})
+        );
+    }
+
+    #[test]
     fn a_splice_longer_than_its_array_is_a_decode_error() {
         let mut items = json!([1, 2]);
         for splice in [json!([0, 3, []]), json!([2, 1, []])] {
