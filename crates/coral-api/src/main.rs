@@ -39,6 +39,7 @@ async fn main() -> Result<()> {
     init_logging();
     let state = init_state().await?;
     spawn_legacy_snapshot_conversion(state.db.clone());
+    spawn_player_stats_backfill(state.db.clone());
     if state.starfish.is_some() {
         spawn_starfish_cleanup(state.db.clone());
         tokio::spawn(routes::starfish::plugins::backfill_release_content_hashes(
@@ -57,6 +58,16 @@ fn spawn_legacy_snapshot_conversion(db: std::sync::Arc<database::Database>) {
             Ok(0) => {}
             Ok(converted) => tracing::info!("moved {converted} players to the new snapshot history"),
             Err(e) => tracing::warn!("moving players to the new snapshot history failed: {e}"),
+        }
+    });
+}
+
+fn spawn_player_stats_backfill(db: std::sync::Arc<database::Database>) {
+    tokio::spawn(async move {
+        match database::backfill_player_stats(db.pool()).await {
+            Ok(0) => {}
+            Ok(batches) => tracing::info!("backfilled player stats in {batches} batches"),
+            Err(e) => tracing::warn!("backfilling player stats failed: {e}"),
         }
     });
 }

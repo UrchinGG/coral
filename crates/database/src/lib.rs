@@ -19,6 +19,7 @@ mod members;
 mod minecraft_blocks;
 mod minecraft_clients;
 mod periods;
+mod player_stats;
 mod plugin_registry;
 mod pool;
 mod recorder;
@@ -64,6 +65,10 @@ pub use members::{Member, MemberRepository, ReviewCounterDelta};
 pub use minecraft_blocks::{MinecraftBlock, MinecraftBlockRepository};
 pub use minecraft_clients::{CLIENT_RETENTION_DAYS, MinecraftClient, MinecraftClientRepository};
 pub use periods::{Period, to_eastern, yearly_reset};
+pub use player_stats::{
+    Comparison, Direction, Filter, PlayerStatsRepository, Position, Search, Stat, StatKind,
+    StatValue, backfill_player_stats,
+};
 pub use plugin_registry::{
     DisabledEntry, InstalledWithLatest, NewPlugin, NewRelease, OwnedPluginSummary, Plugin,
     PluginInstall, PluginRating, PluginRegistryRepository, PluginRelease, PluginSortConfig,
