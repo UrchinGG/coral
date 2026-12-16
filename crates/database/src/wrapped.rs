@@ -562,7 +562,7 @@ impl<'a> WrappedRepository<'a> {
                  UNION ALL
                  SELECT voter_id, correct FROM legacy
              ) t
-             GROUP BY voter_id HAVING SUM(n) > 0 ORDER BY 2 DESC",
+             GROUP BY voter_id HAVING SUM(n) > 0 ORDER BY 2 DESC, 1",
             legacy_votes_sql(rules.bonus_weight, "$1", "$2"),
         ))
         .bind(w.start)
@@ -580,7 +580,7 @@ impl<'a> WrappedRepository<'a> {
                  UNION ALL
                  SELECT voter_id, correct + wrong FROM legacy
              ) t
-             GROUP BY voter_id HAVING SUM(n) > 0 ORDER BY 2 DESC",
+             GROUP BY voter_id HAVING SUM(n) > 0 ORDER BY 2 DESC, 1",
             legacy_votes_sql(0, "$1", "$2"),
         ))
         .bind(w.start)
