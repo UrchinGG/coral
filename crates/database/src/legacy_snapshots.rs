@@ -119,15 +119,16 @@ async fn convert_player(conn: &mut PgConnection, uuid: &str) -> Result<(), sqlx:
             }
             Row::Legacy(row) => {
                 let state = if row.is_baseline {
-                    row.data
+                    Some(row.data)
                 } else {
                     // A delta follows the old history's last row, or the
                     // history it was converted into when an earlier run moved it.
-                    let mut state = legacy_state
-                        .take()
-                        .or_else(|| previous.clone())
-                        .unwrap_or_else(|| Value::Object(Map::new()));
-                    deep_merge_mut(&mut state, &row.data)?;
+                    // Before the first baseline there is no player yet: the old
+                    // reads skipped those rows, which only recorded names.
+                    let mut state = legacy_state.take().or_else(|| previous.clone());
+                    if let Some(state) = &mut state {
+                        deep_merge_mut(state, &row.data)?;
+                    }
                     state
                 };
                 sqlx::query(
@@ -138,11 +139,11 @@ async fn convert_player(conn: &mut PgConnection, uuid: &str) -> Result<(), sqlx:
                 .bind(timestamp)
                 .bind(&row.source)
                 .bind(&row.username)
-                .bind(pack_undo(&undo_between(Some(&state), previous.as_ref())))
+                .bind(pack_undo(&undo_between(state.as_ref(), previous.as_ref())))
                 .execute(&mut *conn)
                 .await?;
-                legacy_state = Some(state.clone());
-                Some(state)
+                legacy_state = state.clone();
+                state
             }
             Row::New(row) => {
                 let state = row.state.or_else(|| previous.clone());
@@ -381,6 +382,45 @@ mod tests {
         assert_eq!(times[0], day(1));
         assert_eq!(states, vec![stats.clone(), stats]);
         assert_eq!(name.as_deref(), Some("Linked"));
+    }
+
+    #[tokio::test]
+    async fn names_recorded_before_any_stats_add_no_stats() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let never_fetched = fresh_uuid();
+        let named_first = fresh_uuid();
+        let stats = json!({"stats": {"wins": 1}});
+        write_legacy(
+            &pool,
+            &never_fetched,
+            vec![(day(1), "", "Linked", false, json!({}))],
+        )
+        .await;
+        write_legacy(
+            &pool,
+            &named_first,
+            vec![
+                (day(1), "", "Linked", false, json!({})),
+                (day(2), "api", "Linked", true, stats.clone()),
+            ],
+        )
+        .await;
+
+        convert(&pool, &never_fetched).await;
+        convert(&pool, &named_first).await;
+        let cache = CacheRepository::new(&pool);
+        let never_fetched_latest = cache.get_latest_snapshot(&never_fetched).await.unwrap();
+        let name = cache.get_username(&never_fetched).await.unwrap();
+        let (times, states) = history(&pool, &named_first).await;
+        forget(&pool, &never_fetched).await;
+        forget(&pool, &named_first).await;
+
+        assert_eq!(never_fetched_latest, None);
+        assert_eq!(name.as_deref(), Some("Linked"));
+        assert_eq!(times, vec![day(1), day(2)]);
+        assert_eq!(states, vec![stats.clone(), stats]);
     }
 
     #[tokio::test]
