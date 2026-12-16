@@ -443,7 +443,19 @@ impl<'a> BlacklistRepository<'a> {
         uuid: &str,
         tag_type: &str,
     ) -> Result<Option<PlayerEvent>, sqlx::Error> {
-        let latest: Option<PlayerEvent> = sqlx::query_as(&format!(
+        let latest = self.latest_tag_event(uuid, tag_type).await?;
+        Ok(latest.filter(|e| {
+            e.kind == "tag_set" && e.expires_at.map(|exp| exp > Utc::now()).unwrap_or(true)
+        }))
+    }
+
+    /// The newest set or clear of this tag type, whether or not it has expired.
+    pub async fn latest_tag_event(
+        &self,
+        uuid: &str,
+        tag_type: &str,
+    ) -> Result<Option<PlayerEvent>, sqlx::Error> {
+        sqlx::query_as(&format!(
             "SELECT {COLS} FROM player_events
              WHERE uuid = $1 AND tag_type = $2 AND kind IN ('tag_set', 'tag_clear')
              ORDER BY ts DESC, id DESC LIMIT 1",
@@ -451,10 +463,7 @@ impl<'a> BlacklistRepository<'a> {
         .bind(uuid)
         .bind(tag_type)
         .fetch_optional(self.pool)
-        .await?;
-        Ok(latest.filter(|e| {
-            e.kind == "tag_set" && e.expires_at.map(|exp| exp > Utc::now()).unwrap_or(true)
-        }))
+        .await
     }
 
     pub async fn get_tag_history(&self, uuid: &str) -> Result<Vec<PlayerEvent>, sqlx::Error> {

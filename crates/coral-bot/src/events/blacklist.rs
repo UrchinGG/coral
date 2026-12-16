@@ -122,8 +122,22 @@ async fn handle_event(ctx: &Context, data: &Data, event: BlacklistEvent) -> anyh
                 archive_evidence(ctx, data, &uuid).await;
             }
             let name = resolve_name(data, &uuid).await;
-            channel::post_tag_removed(ctx, data, &uuid, &name, &tag, removed_by as u64, silent)
-                .await;
+            channel::post_tag_removed(
+                ctx,
+                data,
+                &uuid,
+                &name,
+                &tag,
+                Some(removed_by as u64),
+                silent,
+            )
+            .await;
+        }
+
+        BlacklistEvent::TagExpired { uuid, tag_id } => {
+            let tag = fetch_event(&repo, tag_id, "TagExpired").await?;
+            let name = resolve_name(data, &uuid).await;
+            channel::post_tag_removed(ctx, data, &uuid, &name, &tag, None, false).await;
         }
 
         BlacklistEvent::PlayerLocked {
@@ -221,19 +235,13 @@ fn schedule_expiry(
     tokio::spawn(async move {
         let delay = (expires_at - Utc::now()).to_std().unwrap_or_default();
         tokio::time::sleep(delay).await;
-        let repo = BlacklistRepository::new(data.db.pool());
-        if repo
-            .remove_event(&uuid, &tag_type, None)
-            .await
-            .unwrap_or(false)
-        {
+        let latest = BlacklistRepository::new(data.db.pool())
+            .latest_tag_event(&uuid, &tag_type)
+            .await;
+        // a removal or overwrite since scheduling means this tag never reached its expiry
+        if matches!(latest, Ok(Some(event)) if event.id == tag_id) {
             data.event_publisher
-                .publish(&BlacklistEvent::TagRemoved {
-                    uuid,
-                    tag_id,
-                    removed_by: 0,
-                    silent: false,
-                })
+                .publish(&BlacklistEvent::TagExpired { uuid, tag_id })
                 .await;
         }
     });
