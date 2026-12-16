@@ -35,7 +35,9 @@ pub struct PlayerSearchResponse {
 #[derive(Serialize, ToSchema)]
 pub struct SearchedPlayer {
     /// The player's place on this board, 1 at the top. Players with equal
-    /// values hold consecutive places, earliest cached first.
+    /// values hold consecutive places in the order they were added to the
+    /// search: newest first on a descending board, oldest first on an
+    /// ascending one.
     pub rank: i64,
     pub uuid: String,
     #[serde(skip_serializing_if = "Option::is_none")]
