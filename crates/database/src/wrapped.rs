@@ -1175,7 +1175,7 @@ mod tests {
             .unwrap();
         assert_eq!(rows.iter().find(|r| r.0 == voter).map(|r| r.1), Some(1));
         for board in Leaderboard::ALL {
-            if board != Leaderboard::CorrectVotes {
+            if board.supports_periods() {
                 LeaderboardRepository::new(&pool)
                     .ranking(board, w.start, w.end)
                     .await

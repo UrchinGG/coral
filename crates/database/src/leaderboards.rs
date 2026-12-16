@@ -13,7 +13,7 @@ pub enum Leaderboard {
     Taggers,
     Requesters,
     Voters,
-    CorrectVotes,
+    VoteAccuracy,
     AcceptedReviews,
     StaffResolutions,
 }
@@ -23,7 +23,7 @@ impl Leaderboard {
         Self::Taggers,
         Self::Requesters,
         Self::Voters,
-        Self::CorrectVotes,
+        Self::VoteAccuracy,
         Self::AcceptedReviews,
         Self::StaffResolutions,
     ];
@@ -33,7 +33,7 @@ impl Leaderboard {
             Self::Taggers => "taggers",
             Self::Requesters => "requesters",
             Self::Voters => "voters",
-            Self::CorrectVotes => "correct",
+            Self::VoteAccuracy => "accuracy",
             Self::AcceptedReviews => "accepted",
             Self::StaffResolutions => "staff",
         }
@@ -48,7 +48,7 @@ impl Leaderboard {
             Self::Taggers => "Top Taggers",
             Self::Requesters => "Top Requesters",
             Self::Voters => "Top Voters",
-            Self::CorrectVotes => "Most Correct Votes",
+            Self::VoteAccuracy => "Vote Accuracy",
             Self::AcceptedReviews => "Most Accepted Reviews",
             Self::StaffResolutions => "Top Staff Reviewers",
         }
@@ -57,14 +57,14 @@ impl Leaderboard {
     pub fn note(self) -> Option<&'static str> {
         match self {
             Self::Taggers => Some("Active tags only"),
-            Self::CorrectVotes => Some("Votes that matched the review's outcome"),
+            Self::VoteAccuracy => Some("Correct votes, weighted by votes cast"),
             Self::StaffResolutions => Some("Reviews resolved by staff"),
             _ => None,
         }
     }
 
     pub fn supports_periods(self) -> bool {
-        self != Self::CorrectVotes
+        self != Self::VoteAccuracy
     }
 
     pub fn supports_tag_filter(self) -> bool {
@@ -117,7 +117,14 @@ impl Leaderboard {
                  WHERE disposition <> 'voided' AND cast_at >= $1 AND cast_at < {until}
                  GROUP BY voter_id"
             ),
-            Self::CorrectVotes => "SELECT discord_id, accurate_verdicts FROM members
+            // Lower bound of the 95% Wilson interval, in tenths of a percent: with
+            // a correct out of n votes, (a + z²/2 - z·√(a(n-a)/n + z²/4)) / (n + z²).
+            Self::VoteAccuracy => "SELECT discord_id, ROUND(1000 * (
+                     accurate_verdicts + 1.9208
+                     - 1.96 * SQRT(accurate_verdicts::numeric * incorrect_verdicts
+                                   / (accurate_verdicts + incorrect_verdicts) + 0.9604)
+                 ) / (accurate_verdicts + incorrect_verdicts + 3.8416))::bigint
+                 FROM members
                  WHERE accurate_verdicts > 0 AND $1::timestamptz IS NOT NULL"
                 .into(),
             Self::AcceptedReviews => format!(
@@ -142,6 +149,8 @@ pub struct LeaderboardRow {
     pub discord_id: i64,
     pub total: i64,
     pub username: Option<String>,
+    pub correct_votes: Option<i64>,
+    pub scored_votes: Option<i64>,
 }
 
 pub struct LeaderboardRepository<'a> {
@@ -162,8 +171,10 @@ impl<'a> LeaderboardRepository<'a> {
     ) -> Result<Vec<LeaderboardRow>, sqlx::Error> {
         let sql = format!(
             "WITH ranked (discord_id, total) AS ({} ORDER BY 2 DESC LIMIT $2)
-             SELECT r.discord_id, r.total, c.username
+             SELECT r.discord_id, r.total, c.username, m.accurate_verdicts AS correct_votes,
+                    m.accurate_verdicts + m.incorrect_verdicts AS scored_votes
              FROM ranked r LEFT JOIN discord_username_cache c USING (discord_id)
+             LEFT JOIN members m USING (discord_id)
              ORDER BY r.total DESC",
             board.ranking_sql(since.is_some(), UNBOUNDED)
         );
@@ -445,6 +456,39 @@ mod tests {
 
         assert_eq!(total(None).await, Some(14));
         assert_eq!(total(Some(Utc::now() - Duration::days(7))).await, Some(3));
+    }
+
+    #[tokio::test]
+    async fn vote_accuracy_ranks_a_long_record_above_a_lucky_streak() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let lucky = 970_000_000_000_000_000 + Utc::now().timestamp_subsec_nanos() as i64;
+        let steady = lucky + 1;
+        for (voter, correct, wrong) in [(lucky, 2, 0), (steady, 180, 20)] {
+            sqlx::query(
+                "INSERT INTO members (discord_id, accurate_verdicts, incorrect_verdicts)
+                 VALUES ($1, $2, $3)",
+            )
+            .bind(voter)
+            .bind(correct)
+            .bind(wrong)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let rows = LeaderboardRepository::new(&pool)
+            .top(Leaderboard::VoteAccuracy, None, None, 100_000)
+            .await
+            .unwrap();
+        let find = |voter: i64| rows.iter().position(|row| row.discord_id == voter);
+        let steady_row = &rows[find(steady).unwrap()];
+
+        assert!(find(steady) < find(lucky));
+        assert_eq!(steady_row.total, 851);
+        assert_eq!(steady_row.correct_votes, Some(180));
+        assert_eq!(steady_row.scored_votes, Some(200));
     }
 
     #[test]
