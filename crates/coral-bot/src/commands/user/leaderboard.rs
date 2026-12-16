@@ -1,7 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{ops::Range, sync::Arc};
 
 use anyhow::Result;
-use chrono::Utc;
+use chrono::{DateTime, TimeDelta, Utc};
 use serenity::all::*;
 
 use database::{Leaderboard, LeaderboardRepository, LeaderboardRow, Period};
@@ -13,12 +13,14 @@ use crate::{
 
 pub const SELECT_PREFIX: &str = "lb:";
 
-const LIMIT: i64 = 10;
-const CACHE_TTL: Duration = Duration::from_secs(300);
+const TOP: usize = 10;
+const NEIGHBOURS: usize = 3;
+const CACHE_TTL: TimeDelta = TimeDelta::minutes(5);
 const PERIODS: [Option<Period>; 3] = [None, Some(Period::Monthly), Some(Period::Weekly)];
 
 type Page = Vec<CreateComponent<'static>>;
-pub type LeaderboardCache = std::collections::HashMap<View, (Page, Instant)>;
+type Ranking = Arc<Vec<LeaderboardRow>>;
+pub type LeaderboardCache = std::collections::HashMap<View, (Ranking, DateTime<Utc>)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct View {
@@ -94,7 +96,10 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, data: &Data) -> Re
         .unwrap_or(Leaderboard::Taggers);
     let view = View::new(board, None, None);
     command
-        .edit_response(&ctx.http, page_response(page(data, view).await))
+        .edit_response(
+            &ctx.http,
+            page_response(build(data, view, command.user.id).await),
+        )
         .await?;
     Ok(())
 }
@@ -115,35 +120,42 @@ pub async fn handle_select(
         return Ok(());
     };
     component
-        .edit_response(&ctx.http, page_response(page(data, view).await))
+        .edit_response(
+            &ctx.http,
+            page_response(build(data, view, component.user.id).await),
+        )
         .await?;
     Ok(())
 }
 
-async fn page(data: &Data, view: View) -> Page {
-    if let Some((page, at)) = data.leaderboard_cache.lock().unwrap().get(&view)
-        && at.elapsed() < CACHE_TTL
+/// The whole board, so any viewer's rank comes from the cache without another query.
+async fn ranking(data: &Data, view: View) -> (Ranking, DateTime<Utc>) {
+    if let Some((rows, at)) = data.leaderboard_cache.lock().unwrap().get(&view)
+        && Utc::now() - *at < CACHE_TTL
     {
-        return page.clone();
+        return (rows.clone(), *at);
     }
-    let page = build(data, view).await;
-    data.leaderboard_cache
-        .lock()
-        .unwrap()
-        .insert(view, (page.clone(), Instant::now()));
-    page
-}
-
-async fn build(data: &Data, view: View) -> Page {
     let View { board, period, tag } = view;
     let since = period.map(|p| p.last_reset(Utc::now()));
     let rows = LeaderboardRepository::new(data.db.pool())
-        .top(board, since, tag, LIMIT)
+        .top(board, since, tag, i64::MAX)
         .await
         .unwrap_or_else(|e| {
             tracing::warn!("leaderboard {} query failed: {e}", board.key());
             Vec::new()
         });
+    let (rows, at) = (Arc::new(rows), Utc::now());
+    data.leaderboard_cache
+        .lock()
+        .unwrap()
+        .insert(view, (rows.clone(), at));
+    (rows, at)
+}
+
+async fn build(data: &Data, view: View, viewer: UserId) -> Page {
+    let View { board, period, tag } = view;
+    let since = period.map(|p| p.last_reset(Utc::now()));
+    let (rows, fetched_at) = ranking(data, view).await;
 
     let window = match (period, since) {
         (Some(p), Some(since)) => format!("{} · since <t:{}:D>", p.label(), since.timestamp()),
@@ -163,10 +175,10 @@ async fn build(data: &Data, view: View) -> Page {
         text(format!(
             "## {}\n-# {subtitle} · updated <t:{}:R>",
             board.label(),
-            Utc::now().timestamp()
+            fetched_at.timestamp()
         )),
         separator(),
-        text(format_rows(board, &rows)),
+        text(format_board(board, &rows, viewer.get() as i64)),
         separator(),
         board_select(view),
     ];
@@ -179,13 +191,30 @@ async fn build(data: &Data, view: View) -> Page {
     vec![CreateComponent::Container(CreateContainer::new(parts))]
 }
 
-fn format_rows(board: Leaderboard, rows: &[LeaderboardRow]) -> String {
+fn format_board(board: Leaderboard, rows: &[LeaderboardRow], viewer: i64) -> String {
     if rows.is_empty() {
         return "-# No data yet".into();
     }
-    rows.iter()
-        .enumerate()
-        .map(|(i, row)| {
+    let mut lines = format_rows(board, rows, 0..TOP.min(rows.len()));
+    if let Some(around) = viewer_window(rows, viewer) {
+        lines += &format!("\n-# Around <@{viewer}>\n");
+        lines += &format_rows(board, rows, around);
+    }
+    lines
+}
+
+fn viewer_window(rows: &[LeaderboardRow], viewer: i64) -> Option<Range<usize>> {
+    let position = rows.iter().position(|row| row.discord_id == viewer)?;
+    (position >= TOP).then(|| {
+        position.saturating_sub(NEIGHBOURS).max(TOP)..(position + NEIGHBOURS + 1).min(rows.len())
+    })
+}
+
+fn format_rows(board: Leaderboard, rows: &[LeaderboardRow], range: Range<usize>) -> String {
+    rows[range.clone()]
+        .iter()
+        .zip(range)
+        .map(|(row, i)| {
             let name = row
                 .username
                 .as_deref()
@@ -271,4 +300,31 @@ fn page_response(components: Page) -> EditInteractionResponse<'static> {
         .flags(MessageFlags::IS_COMPONENTS_V2)
         .allowed_mentions(CreateAllowedMentions::new())
         .components(components)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn board_of(size: i64) -> Vec<LeaderboardRow> {
+        (0..size)
+            .map(|discord_id| LeaderboardRow {
+                discord_id,
+                total: size - discord_id,
+                username: None,
+                correct_votes: None,
+                scored_votes: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn viewer_window_shows_neighbours_below_the_top() {
+        let rows = board_of(50);
+        assert_eq!(viewer_window(&rows, 5), None);
+        assert_eq!(viewer_window(&rows, 99), None);
+        assert_eq!(viewer_window(&rows, 41), Some(38..45));
+        assert_eq!(viewer_window(&rows, 11), Some(10..15));
+        assert_eq!(viewer_window(&rows, 49), Some(46..50));
+    }
 }
