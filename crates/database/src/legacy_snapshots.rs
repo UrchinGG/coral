@@ -17,15 +17,33 @@ struct OldRow {
     data: Value,
 }
 
-struct Observation {
+/// A `player_history` row with the player as it was then. `state` is None
+/// when the player has no `player_current`, which leaves only the usernames
+/// recorded by linking an account.
+struct NewRow {
+    id: i64,
     timestamp: DateTime<Utc>,
-    source: Option<String>,
-    username: Option<String>,
     undo: Value,
+    state: Option<Value>,
+}
+
+enum Row {
+    Legacy(OldRow),
+    New(NewRow),
+}
+
+impl Row {
+    fn timestamp(&self) -> DateTime<Utc> {
+        match self {
+            Row::Legacy(row) => row.timestamp,
+            Row::New(row) => row.timestamp,
+        }
+    }
 }
 
 /// Moves every player out of `player_snapshots`, one transaction per player,
-/// and returns how many it moved. Safe to stop and rerun.
+/// and returns how many it moved. Safe to stop and rerun. A player that fails
+/// is logged and left for the next run.
 pub async fn convert_legacy_snapshots(pool: &PgPool) -> Result<usize, sqlx::Error> {
     let mut converted = 0;
     let mut after = String::new();
@@ -42,14 +60,21 @@ pub async fn convert_legacy_snapshots(pool: &PgPool) -> Result<usize, sqlx::Erro
         after = last.clone();
         for uuid in &uuids {
             let mut tx = pool.begin().await?;
-            convert_player(&mut tx, uuid).await?;
-            tx.commit().await?;
-            converted += 1;
+            match convert_player(&mut tx, uuid).await {
+                Ok(()) => {
+                    tx.commit().await?;
+                    converted += 1;
+                }
+                Err(e) => tracing::warn!("could not convert the snapshots of {uuid}: {e}"),
+            }
         }
         tracing::info!("converted {converted} players");
     }
 }
 
+/// Merges the player's old rows into their new history by time, so rows an
+/// old replica wrote after the switch keep their place, and rewrites the
+/// undos and `player_current` to match.
 async fn convert_player(conn: &mut PgConnection, uuid: &str) -> Result<(), sqlx::Error> {
     // Row-locks the player against concurrent store_snapshot calls, which upsert the same row.
     sqlx::query(
@@ -59,125 +84,140 @@ async fn convert_player(conn: &mut PgConnection, uuid: &str) -> Result<(), sqlx:
     .bind(uuid)
     .execute(&mut *conn)
     .await?;
-    let first_new: Option<(DateTime<Utc>, i64)> = sqlx::query_as(
-        "SELECT timestamp, id FROM player_history WHERE uuid = $1
-         ORDER BY timestamp ASC, id ASC LIMIT 1",
-    )
-    .bind(uuid)
-    .fetch_optional(&mut *conn)
-    .await?;
-    let rows: Vec<OldRow> = sqlx::query_as(
-        "SELECT timestamp, source, username, is_baseline, data FROM player_snapshots
-         WHERE uuid = $1 AND ($2::timestamptz IS NULL OR timestamp < $2)
+    // Deletes exactly the rows it converts: a row an old replica writes
+    // meanwhile stays for the next run.
+    let old_rows: Vec<OldRow> = sqlx::query_as(
+        "WITH moved AS (DELETE FROM player_snapshots WHERE uuid = $1 RETURNING *)
+         SELECT timestamp, source, username, is_baseline, data FROM moved
          ORDER BY timestamp ASC, id ASC",
     )
     .bind(uuid)
-    .bind(first_new.map(|(timestamp, _)| timestamp))
     .fetch_all(&mut *conn)
     .await?;
+    if old_rows.is_empty() {
+        return Ok(());
+    }
+    let mut rows: Vec<Row> = new_rows(conn, uuid)
+        .await?
+        .into_iter()
+        .map(Row::New)
+        .collect();
+    rows.extend(old_rows.into_iter().map(Row::Legacy));
+    // Stable, so each history keeps its order. On a tie the new row goes first,
+    // since the old rows are inserted after it and so read back after it.
+    rows.sort_by_key(|row| (row.timestamp(), matches!(row, Row::Legacy(_))));
 
-    if let Some((last_seen, observations)) = replay(rows) {
-        match first_new {
-            Some((first_new, id)) => {
-                let first_state = state_at(conn, uuid, first_new, id).await?;
-                let joined = calculate_undo(&first_state, &last_seen)
-                    .unwrap_or_else(|| Value::Object(Map::new()));
-                sqlx::query("UPDATE player_history SET data = $3 WHERE uuid = $1 AND id = $2")
-                    .bind(uuid)
-                    .bind(id)
-                    .bind(pack_undo(&joined))
-                    .execute(&mut *conn)
-                    .await?;
+    let mut previous: Option<Value> = None;
+    let mut legacy_state: Option<Value> = None;
+    let mut updated_at = None;
+    for row in rows {
+        let timestamp = row.timestamp();
+        let state = match row {
+            // Promotions repeat a state already recorded.
+            Row::Legacy(row) if row.is_baseline && row.source.as_deref() == Some("promotion") => {
+                continue;
             }
-            None => {
-                let (rest, quests) = split_quests(&last_seen);
+            Row::Legacy(row) => {
+                let state = if row.is_baseline {
+                    row.data
+                } else {
+                    // A delta follows the old history's last row, or the
+                    // history it was converted into when an earlier run moved it.
+                    let mut state = legacy_state
+                        .take()
+                        .or_else(|| previous.clone())
+                        .unwrap_or_else(|| Value::Object(Map::new()));
+                    deep_merge_mut(&mut state, &row.data);
+                    state
+                };
                 sqlx::query(
-                    "INSERT INTO player_current (uuid, updated_at, data, quests)
-                     VALUES ($1, $2, $3, $4)",
+                    "INSERT INTO player_history (uuid, timestamp, source, username, data)
+                     VALUES ($1, $2, $3, $4, $5)",
                 )
                 .bind(uuid)
-                .bind(observations.last().map(|o| o.timestamp))
-                .bind(rest)
-                .bind(quests)
+                .bind(timestamp)
+                .bind(&row.source)
+                .bind(&row.username)
+                .bind(pack_undo(&undo_between(Some(&state), previous.as_ref())))
                 .execute(&mut *conn)
                 .await?;
+                legacy_state = Some(state.clone());
+                Some(state)
             }
-        }
-        for o in &observations {
-            sqlx::query(
-                "INSERT INTO player_history (uuid, timestamp, source, username, data)
-                 VALUES ($1, $2, $3, $4, $5)",
-            )
-            .bind(uuid)
-            .bind(o.timestamp)
-            .bind(&o.source)
-            .bind(&o.username)
-            .bind(pack_undo(&o.undo))
-            .execute(&mut *conn)
-            .await?;
-        }
+            Row::New(row) => {
+                let state = row.state.or_else(|| previous.clone());
+                let undo = undo_between(state.as_ref(), previous.as_ref());
+                if undo != row.undo {
+                    sqlx::query("UPDATE player_history SET data = $3 WHERE uuid = $1 AND id = $2")
+                        .bind(uuid)
+                        .bind(row.id)
+                        .bind(pack_undo(&undo))
+                        .execute(&mut *conn)
+                        .await?;
+                }
+                state
+            }
+        };
+        previous = state;
+        updated_at = Some(timestamp);
     }
-    sqlx::query("DELETE FROM player_snapshots WHERE uuid = $1")
+
+    if let Some(latest) = &previous {
+        let (rest, quests) = split_quests(latest);
+        sqlx::query(
+            "INSERT INTO player_current (uuid, updated_at, data, quests)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (uuid) DO UPDATE SET updated_at = EXCLUDED.updated_at,
+                 data = EXCLUDED.data, quests = EXCLUDED.quests",
+        )
         .bind(uuid)
+        .bind(updated_at)
+        .bind(rest)
+        .bind(quests)
         .execute(&mut *conn)
         .await?;
+    }
     Ok(())
 }
 
-/// The player as of the new-format row (`timestamp`, `id`).
-async fn state_at(
-    conn: &mut PgConnection,
-    uuid: &str,
-    timestamp: DateTime<Utc>,
-    id: i64,
-) -> Result<Value, sqlx::Error> {
-    let mut state = read_current(&mut *conn, uuid)
-        .await?
-        .ok_or(sqlx::Error::RowNotFound)?;
-    let undos: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT data FROM player_history WHERE uuid = $1 AND (timestamp, id) > ($2, $3)
+/// The player's `player_history` rows oldest first, each with the player as
+/// of that row, walked back from `player_current`.
+// ponytail: holds a full player per row, fine for the rows written between the
+// deploy and the conversion; stream them if a player ever has thousands.
+async fn new_rows(conn: &mut PgConnection, uuid: &str) -> Result<Vec<NewRow>, sqlx::Error> {
+    let mut state = read_current(&mut *conn, uuid).await?;
+    let stored: Vec<(i64, DateTime<Utc>, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, timestamp, data FROM player_history WHERE uuid = $1
          ORDER BY timestamp DESC, id DESC",
     )
     .bind(uuid)
-    .bind(timestamp)
-    .bind(id)
     .fetch_all(&mut *conn)
     .await?;
-    for undo in &undos {
-        deep_merge_mut(&mut state, &unpack_undo(undo)?);
+    let mut rows = Vec::with_capacity(stored.len());
+    for (id, timestamp, undo) in stored {
+        let undo = unpack_undo(&undo)?;
+        let row_state = state.clone();
+        if let Some(state) = &mut state {
+            deep_merge_mut(state, &undo);
+        }
+        rows.push(NewRow {
+            id,
+            timestamp,
+            undo,
+            state: row_state,
+        });
     }
-    Ok(state)
+    rows.reverse();
+    Ok(rows)
 }
 
-/// Replays forward-delta rows oldest first into undo observations, returning
-/// the last state seen. Promotions repeat a state already recorded, so they go.
-fn replay(rows: Vec<OldRow>) -> Option<(Value, Vec<Observation>)> {
-    let mut state: Option<Value> = None;
-    let mut observations = Vec::new();
-    for row in rows {
-        if row.is_baseline && row.source.as_deref() == Some("promotion") {
-            continue;
-        }
-        let next = if row.is_baseline {
-            row.data
-        } else {
-            let mut next = state.clone().unwrap_or_else(|| Value::Object(Map::new()));
-            deep_merge_mut(&mut next, &row.data);
-            next
-        };
-        let undo = state
-            .as_ref()
-            .and_then(|previous| calculate_undo(&next, previous))
-            .unwrap_or_else(|| Value::Object(Map::new()));
-        observations.push(Observation {
-            timestamp: row.timestamp,
-            source: row.source,
-            username: row.username,
-            undo,
-        });
-        state = Some(next);
-    }
-    state.map(|state| (state, observations))
+/// What a row stores to step back from `state` to `previous`: nothing for a
+/// player's first row, or for one that saw no stats.
+fn undo_between(state: Option<&Value>, previous: Option<&Value>) -> Value {
+    state
+        .zip(previous)
+        .and_then(|(state, previous)| calculate_undo(state, previous))
+        .unwrap_or_else(|| Value::Object(Map::new()))
 }
 
 #[cfg(test)]
@@ -198,42 +238,103 @@ mod tests {
         Utc.with_ymd_and_hms(2020, 1, day, 0, 0, 0).unwrap()
     }
 
-    #[tokio::test]
-    async fn old_history_joins_onto_snapshots_taken_since() {
-        let Some(pool) = test_pool().await else {
-            return;
-        };
-        let uuid = format!("{:032x}", Utc::now().timestamp_nanos_opt().unwrap());
-        let first = json!({"stats": {"wins": 1}, "karma": 5});
-        let second = json!({"stats": {"wins": 2}, "karma": 5});
-        let third = json!({"stats": {"wins": 2}});
-        for (at, source, username, is_baseline, data) in [
-            (day(1), "api", "Old", true, first.clone()),
-            (day(2), "api", "Old", false, json!({"stats": {"wins": 2}})),
-            (
-                day(2) + chrono::Duration::seconds(1),
-                "promotion",
-                "Old",
-                true,
-                second.clone(),
-            ),
-            (day(3), "api", "Old", false, json!({"$removed": ["karma"]})),
-            (day(4), "api", "Renamed", false, json!({})),
-        ] {
+    fn fresh_uuid() -> String {
+        format!("{:032x}", Utc::now().timestamp_nanos_opt().unwrap())
+    }
+
+    async fn write_legacy(
+        pool: &PgPool,
+        uuid: &str,
+        rows: Vec<(DateTime<Utc>, &str, &str, bool, Value)>,
+    ) {
+        for (at, source, username, is_baseline, data) in rows {
             sqlx::query(
                 "INSERT INTO player_snapshots (uuid, timestamp, source, username, is_baseline, data)
                  VALUES ($1, $2, $3, $4, $5, $6)",
             )
-            .bind(&uuid)
+            .bind(uuid)
             .bind(at)
             .bind(source)
             .bind(username)
             .bind(is_baseline)
             .bind(data)
-            .execute(&pool)
+            .execute(pool)
             .await
             .unwrap();
         }
+    }
+
+    /// Converts only this player, so tests seeding other players at the same
+    /// time cannot convert theirs halfway.
+    async fn convert(pool: &PgPool, uuid: &str) {
+        let mut tx = pool.begin().await.unwrap();
+        convert_player(&mut tx, uuid).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    /// Each history time with the player as of it.
+    async fn history(pool: &PgPool, uuid: &str) -> (Vec<DateTime<Utc>>, Vec<Value>) {
+        let cache = CacheRepository::new(pool);
+        let times = cache
+            .list_snapshot_timestamps(uuid, None, None)
+            .await
+            .unwrap();
+        let mut states = Vec::new();
+        for time in &times {
+            states.push(cache.get_snapshot_at(uuid, *time).await.unwrap().unwrap());
+        }
+        (times, states)
+    }
+
+    async fn legacy_left(pool: &PgPool, uuid: &str) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM player_snapshots WHERE uuid = $1")
+            .bind(uuid)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn forget(pool: &PgPool, uuid: &str) {
+        for statement in [
+            "DELETE FROM player_snapshots WHERE uuid = $1",
+            "DELETE FROM player_history WHERE uuid = $1",
+            "DELETE FROM players WHERE uuid = $1",
+        ] {
+            sqlx::query(statement)
+                .bind(uuid)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn old_history_joins_onto_snapshots_taken_since() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let uuid = fresh_uuid();
+        let first = json!({"stats": {"wins": 1}, "karma": 5});
+        let second = json!({"stats": {"wins": 2}, "karma": 5});
+        let third = json!({"stats": {"wins": 2}});
+        write_legacy(
+            &pool,
+            &uuid,
+            vec![
+                (day(1), "api", "Old", true, first.clone()),
+                (day(2), "api", "Old", false, json!({"stats": {"wins": 2}})),
+                (
+                    day(2) + chrono::Duration::seconds(1),
+                    "promotion",
+                    "Old",
+                    true,
+                    second.clone(),
+                ),
+                (day(3), "api", "Old", false, json!({"$removed": ["karma"]})),
+                (day(4), "api", "Renamed", false, json!({})),
+            ],
+        )
+        .await;
         let cache = CacheRepository::new(&pool);
         let since = json!({"stats": {"wins": 7}});
         cache
@@ -241,37 +342,141 @@ mod tests {
             .await
             .unwrap();
 
-        convert_legacy_snapshots(&pool).await.unwrap();
-        let again = convert_legacy_snapshots(&pool).await.unwrap();
-        let times = cache
-            .list_snapshot_timestamps(&uuid, None, None)
-            .await
-            .unwrap();
-        let mut states = Vec::new();
-        for time in &times {
-            states.push(cache.get_snapshot_at(&uuid, *time).await.unwrap().unwrap());
-        }
+        convert(&pool, &uuid).await;
+        convert(&pool, &uuid).await;
+        let (times, states) = history(&pool, &uuid).await;
         let name = cache.get_username(&uuid).await.unwrap();
-        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM player_snapshots WHERE uuid = $1")
-            .bind(&uuid)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        sqlx::query("DELETE FROM player_history WHERE uuid = $1")
-            .bind(&uuid)
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("DELETE FROM players WHERE uuid = $1")
-            .bind(&uuid)
-            .execute(&pool)
-            .await
-            .unwrap();
+        let left = legacy_left(&pool, &uuid).await;
+        forget(&pool, &uuid).await;
 
-        assert_eq!(again, 0);
         assert_eq!(left, 0);
         assert_eq!(&times[..4], &[day(1), day(2), day(3), day(4)]);
         assert_eq!(states, vec![first, second, third.clone(), third, since]);
         assert_eq!(name.as_deref(), Some("Renamed"));
+    }
+
+    #[tokio::test]
+    async fn a_player_linked_before_conversion_keeps_their_old_stats() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let uuid = fresh_uuid();
+        let stats = json!({"stats": {"wins": 1}});
+        write_legacy(
+            &pool,
+            &uuid,
+            vec![(day(1), "api", "Old", true, stats.clone())],
+        )
+        .await;
+        let cache = CacheRepository::new(&pool);
+        cache.cache_username(&uuid, "Linked").await.unwrap();
+
+        convert(&pool, &uuid).await;
+        let latest = cache.get_latest_snapshot(&uuid).await.unwrap();
+        let (times, states) = history(&pool, &uuid).await;
+        let name = cache.get_username(&uuid).await.unwrap();
+        forget(&pool, &uuid).await;
+
+        assert_eq!(latest.as_ref(), Some(&stats));
+        assert_eq!(times[0], day(1));
+        assert_eq!(states, vec![stats.clone(), stats]);
+        assert_eq!(name.as_deref(), Some("Linked"));
+    }
+
+    #[tokio::test]
+    async fn old_rows_written_after_conversion_join_the_history_at_their_time() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let uuid = fresh_uuid();
+        let first = json!({"stats": {"wins": 1}, "karma": 5});
+        write_legacy(
+            &pool,
+            &uuid,
+            vec![(day(1), "api", "Old", true, first.clone())],
+        )
+        .await;
+        convert(&pool, &uuid).await;
+        let cache = CacheRepository::new(&pool);
+        let stored = json!({"stats": {"wins": 5}, "karma": 5});
+        cache
+            .store_snapshot(&uuid, &stored, None, None)
+            .await
+            .unwrap();
+        // An old replica still serving during the rollout writes on: a delta
+        // onto the row the first run moved, then a baseline after the new row.
+        let last = json!({"stats": {"wins": 9}});
+        write_legacy(
+            &pool,
+            &uuid,
+            vec![
+                (day(2), "api", "Old", false, json!({"stats": {"wins": 3}})),
+                (
+                    Utc::now() + chrono::Duration::hours(1),
+                    "api",
+                    "Old",
+                    true,
+                    last.clone(),
+                ),
+            ],
+        )
+        .await;
+
+        convert(&pool, &uuid).await;
+        let latest = cache.get_latest_snapshot(&uuid).await.unwrap();
+        let (times, states) = history(&pool, &uuid).await;
+        let left = legacy_left(&pool, &uuid).await;
+        forget(&pool, &uuid).await;
+
+        assert_eq!(left, 0);
+        assert_eq!(&times[..2], &[day(1), day(2)]);
+        assert_eq!(
+            states,
+            vec![
+                first,
+                json!({"stats": {"wins": 3}, "karma": 5}),
+                stored,
+                last.clone()
+            ]
+        );
+        assert_eq!(latest, Some(last));
+    }
+
+    #[tokio::test]
+    async fn a_player_that_fails_to_convert_does_not_stop_the_rest() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let broken = fresh_uuid();
+        let fine = fresh_uuid();
+        let stats = json!({"stats": {"wins": 1}});
+        for uuid in [&broken, &fine] {
+            write_legacy(
+                &pool,
+                uuid,
+                vec![(day(1), "api", "Old", true, stats.clone())],
+            )
+            .await;
+        }
+        sqlx::query("INSERT INTO player_history (uuid, data) VALUES ($1, 'not json')")
+            .bind(&broken)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let converted = convert_legacy_snapshots(&pool).await;
+        let broken_left = legacy_left(&pool, &broken).await;
+        let fine_left = legacy_left(&pool, &fine).await;
+        let latest = CacheRepository::new(&pool)
+            .get_latest_snapshot(&fine)
+            .await
+            .unwrap();
+        forget(&pool, &broken).await;
+        forget(&pool, &fine).await;
+
+        assert!(converted.is_ok());
+        assert_eq!(broken_left, 1);
+        assert_eq!(fine_left, 0);
+        assert_eq!(latest, Some(stats));
     }
 }
