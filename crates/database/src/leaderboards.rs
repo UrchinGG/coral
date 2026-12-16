@@ -170,12 +170,12 @@ impl<'a> LeaderboardRepository<'a> {
         limit: i64,
     ) -> Result<Vec<LeaderboardRow>, sqlx::Error> {
         let sql = format!(
-            "WITH ranked (discord_id, total) AS ({} ORDER BY 2 DESC LIMIT $2)
+            "WITH ranked (discord_id, total) AS ({} ORDER BY 2 DESC, 1 LIMIT $2)
              SELECT r.discord_id, r.total, c.username, m.accurate_verdicts AS correct_votes,
                     m.accurate_verdicts + m.incorrect_verdicts AS scored_votes
              FROM ranked r LEFT JOIN discord_username_cache c USING (discord_id)
              LEFT JOIN members m USING (discord_id)
-             ORDER BY r.total DESC",
+             ORDER BY r.total DESC, r.discord_id",
             board.ranking_sql(since.is_some(), UNBOUNDED)
         );
         let query = sqlx::query_as(&sql)
@@ -195,7 +195,7 @@ impl<'a> LeaderboardRepository<'a> {
         since: DateTime<Utc>,
         until: DateTime<Utc>,
     ) -> Result<Vec<(i64, i64)>, sqlx::Error> {
-        let sql = format!("{} ORDER BY 2 DESC", board.ranking_sql(true, "$2"));
+        let sql = format!("{} ORDER BY 2 DESC, 1", board.ranking_sql(true, "$2"));
         let query = sqlx::query_as(&sql).bind(since).bind(until);
         let query = if board.supports_tag_filter() {
             query.bind(None::<&str>)
@@ -489,6 +489,32 @@ mod tests {
         assert_eq!(steady_row.total, 851);
         assert_eq!(steady_row.correct_votes, Some(180));
         assert_eq!(steady_row.scored_votes, Some(200));
+    }
+
+    #[tokio::test]
+    async fn tied_totals_rank_the_lower_discord_id_first() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let first = 980_000_000_000_000_000 + Utc::now().timestamp_subsec_nanos() as i64;
+        for voter in [first + 1, first] {
+            sqlx::query(
+                "INSERT INTO members (discord_id, accurate_verdicts, incorrect_verdicts)
+                 VALUES ($1, 7, 3)",
+            )
+            .bind(voter)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let rows = LeaderboardRepository::new(&pool)
+            .top(Leaderboard::VoteAccuracy, None, None, 100_000)
+            .await
+            .unwrap();
+        let position = |voter: i64| rows.iter().position(|row| row.discord_id == voter);
+
+        assert_eq!(position(first).map(|p| p + 1), position(first + 1));
     }
 
     #[test]
