@@ -16,6 +16,7 @@ pub mod minecraft_auth;
 pub mod player;
 pub mod replays;
 pub mod resolve;
+pub mod search;
 pub mod session;
 pub mod starfish;
 pub mod tags;
@@ -43,6 +44,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .merge(links::router())
         .merge(replays::router())
         .merge(resolve::router())
+        .merge(search::router())
         .merge(verify::router())
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
