@@ -56,7 +56,9 @@ fn spawn_legacy_snapshot_conversion(db: std::sync::Arc<database::Database>) {
     tokio::spawn(async move {
         match database::convert_legacy_snapshots(db.pool()).await {
             Ok(0) => {}
-            Ok(converted) => tracing::info!("moved {converted} players to the new snapshot history"),
+            Ok(converted) => {
+                tracing::info!("moved {converted} players to the new snapshot history")
+            }
             Err(e) => tracing::warn!("moving players to the new snapshot history failed: {e}"),
         }
     });
