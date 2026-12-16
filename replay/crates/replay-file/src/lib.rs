@@ -171,4 +171,15 @@ mod tests {
         assert_eq!(rebuilt.stream, recording.stream);
         assert_eq!(rebuilt.metadata.server_name.as_deref(), Some("localhost"));
     }
+
+    #[test]
+    fn urp_rejects_a_stream_that_fails_its_hash() {
+        let recording = Recording::from_packets([(1, &[0x02, 1, 2, 3][..])], "localhost");
+        let mut archive = encode_urp(recording.frames(), "localhost").unwrap();
+        let key = b"\"sha256\":\"";
+        let at = archive.windows(key.len()).position(|w| w == key).unwrap() + key.len();
+        archive[at] = if archive[at] == b'0' { b'1' } else { b'0' };
+
+        assert!(matches!(Recording::open(&archive), Err(Error::Corrupt)));
+    }
 }

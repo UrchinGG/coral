@@ -35,6 +35,8 @@ struct Header {
     packet_count: usize,
     duration_ms: u32,
     #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
     meta: Meta,
     streams: Vec<StreamEntry>,
 }
@@ -138,6 +140,13 @@ pub fn read(bytes: &[u8]) -> Result<(Vec<u8>, Metadata), Error> {
         sections,
     };
     let canonical = columns.rebuild(header.packet_count).ok_or(Error::Corrupt)?;
+    // Brotli has no checksum, so this is what catches a damaged stream that still decodes.
+    if header
+        .sha256
+        .is_some_and(|expected| expected != hex(&Sha256::digest(&canonical)))
+    {
+        return Err(Error::Corrupt);
+    }
 
     let metadata = Metadata {
         duration_ms: header.duration_ms,
@@ -147,6 +156,10 @@ pub fn read(bytes: &[u8]) -> Result<(Vec<u8>, Metadata), Error> {
         map: header.meta.map,
     };
     Ok((canonical, metadata))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 pub fn write<'a>(
@@ -315,12 +328,7 @@ impl Encoder {
             packet_count: self.packet_count,
             duration_ms: self.time,
             tmcpr_bytes: self.tmcpr_bytes,
-            sha256: self
-                .stream_hash
-                .finalize()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect(),
+            sha256: hex(&self.stream_hash.finalize()),
             markers: serde_json::Map::new(),
             meta: Meta {
                 server_name: Some(server_name.to_owned()),
