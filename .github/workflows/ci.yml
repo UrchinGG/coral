@@ -97,12 +97,36 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: [self-hosted, linux, coral]
+    # Tests that need a datastore return early without these, so they would pass without running.
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: coral
+          POSTGRES_PASSWORD: coral
+          POSTGRES_DB: coral
+        ports: ["5432"]
+        options: --health-cmd "pg_isready -U coral" --health-interval 2s --health-retries 30
+      redis:
+        image: redis:7-alpine
+        ports: ["6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 2s --health-retries 30
     env:
       CARGO_TARGET_DIR: /srv/ci/coral/test
       PACKAGES: ${{ needs.changes.outputs.packages }}
     steps:
       - uses: actions/checkout@v6
       - run: echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+      - name: Point the tests at the datastores and apply the migrations
+        env:
+          POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
+          REDIS_PORT: ${{ job.services.redis.ports['6379'] }}
+        run: |
+          echo "DATABASE_URL=postgres://coral:coral@localhost:$POSTGRES_PORT/coral" | tee -a "$GITHUB_ENV"
+          echo "REDIS_URL=redis://localhost:$REDIS_PORT" | tee -a "$GITHUB_ENV"
+          export DATABASE_URL="postgres://coral:coral@localhost:$POSTGRES_PORT/coral"
+          command -v sqlx >/dev/null || flock -x "$RUST_LOCK" cargo install sqlx-cli --version 0.8.6 --no-default-features --features postgres,rustls --locked
+          sqlx migrate run --source migrations
       - uses: actions/setup-node@v6
         if: contains(env.PACKAGES, 'coral-admin')
         with:
