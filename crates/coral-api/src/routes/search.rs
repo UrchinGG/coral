@@ -275,7 +275,10 @@ fn decode_cursor(search: &Search, cursor: &str) -> Result<(Position, i64), ApiEr
         value: search.sort.parse_value(value).ok_or_else(invalid)?,
         id: id.parse().map_err(|_| invalid())?,
     };
-    Ok((position, rank.parse().map_err(|_| invalid())?))
+    // A place on the board is far below u32::MAX, and the cap keeps the ranks
+    // counted on from a forged cursor from overflowing.
+    let rank: u32 = rank.parse().map_err(|_| invalid())?;
+    Ok((position, rank.into()))
 }
 
 fn bad_request(message: impl Into<String>) -> ApiError {
@@ -394,6 +397,11 @@ mod tests {
         );
         assert_eq!(
             error("sort=bw_fkdr&after=not-a-cursor"),
+            "Invalid cursor for this sort"
+        );
+        let forged = encode_cursor(&fkdr, position, i64::MAX);
+        assert_eq!(
+            error(&format!("sort=bw_fkdr&after={forged}")),
             "Invalid cursor for this sort"
         );
     }
