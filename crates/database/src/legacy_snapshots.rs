@@ -127,7 +127,7 @@ async fn convert_player(conn: &mut PgConnection, uuid: &str) -> Result<(), sqlx:
                         .take()
                         .or_else(|| previous.clone())
                         .unwrap_or_else(|| Value::Object(Map::new()));
-                    deep_merge_mut(&mut state, &row.data);
+                    deep_merge_mut(&mut state, &row.data)?;
                     state
                 };
                 sqlx::query(
@@ -198,7 +198,7 @@ async fn new_rows(conn: &mut PgConnection, uuid: &str) -> Result<Vec<NewRow>, sq
         let undo = unpack_undo(&undo)?;
         let row_state = state.clone();
         if let Some(state) = &mut state {
-            deep_merge_mut(state, &undo);
+            deep_merge_mut(state, &undo)?;
         }
         rows.push(NewRow {
             id,

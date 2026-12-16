@@ -171,11 +171,12 @@ async fn changes_at(
         .undo_at(uuid, ts)
         .await
         .context("read the snapshot's stored changes")?;
-    Ok(undo.and_then(|undo| {
-        let mut before = data.clone();
-        deep_merge_mut(&mut before, &undo);
-        calculate_delta(&before, data)
-    }))
+    let Some(undo) = undo else {
+        return Ok(None);
+    };
+    let mut before = data.clone();
+    deep_merge_mut(&mut before, &undo).context("apply the snapshot's stored changes")?;
+    Ok(calculate_delta(&before, data))
 }
 
 async fn snapshot_rows(

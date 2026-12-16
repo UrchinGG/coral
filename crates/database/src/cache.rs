@@ -149,7 +149,7 @@ impl<'a> CacheRepository<'a> {
         .bind(with_millis_tolerance(timestamp))
         .fetch(self.pool);
         while let Some(undo) = undos.try_next().await? {
-            deep_merge_mut(&mut current, &unpack_undo(&undo)?);
+            deep_merge_mut(&mut current, &unpack_undo(&undo)?)?;
         }
         Ok(Some(current))
     }
@@ -280,7 +280,7 @@ impl<'a> CacheRepository<'a> {
             if let Some(mapped) = map(&current) {
                 results.push((timestamp, mapped));
             }
-            deep_merge_mut(&mut current, &undo);
+            deep_merge_mut(&mut current, &undo)?;
         }
         results.reverse();
         Ok(results)
@@ -310,7 +310,7 @@ impl<'a> CacheRepository<'a> {
         let mut first_seen = None;
         for (index, target) in newest_first {
             while let Some((timestamp, undo)) = next.take_if(|(timestamp, _)| *timestamp > target) {
-                deep_merge_mut(&mut current, &undo);
+                deep_merge_mut(&mut current, &undo)?;
                 first_seen = Some(timestamp);
                 next = changes.try_next().await?;
             }
@@ -563,16 +563,20 @@ fn array_delta(old: &[Value], new: &[Value]) -> Value {
     }
 }
 
-fn apply_splice(items: &mut Vec<Value>, splice: &Value) {
+fn apply_splice(items: &mut Vec<Value>, splice: &Value) -> Result<(), sqlx::Error> {
     if let Some([head, tail, Value::Array(middle)]) = splice.as_array().map(Vec::as_slice)
         && let (Some(head), Some(tail)) = (head.as_u64(), tail.as_u64())
     {
-        let end = items.len() - tail as usize;
-        items.splice(head as usize..end, middle.iter().cloned());
+        let end = (items.len() as u64)
+            .checked_sub(tail)
+            .filter(|end| head <= *end)
+            .ok_or_else(|| sqlx::Error::Decode("a splice is longer than its array".into()))?;
+        items.splice(head as usize..end as usize, middle.iter().cloned());
     }
+    Ok(())
 }
 
-pub fn deep_merge_mut(base: &mut Value, delta: &Value) {
+pub fn deep_merge_mut(base: &mut Value, delta: &Value) -> Result<(), sqlx::Error> {
     match (base, delta) {
         (Value::Object(base_map), Value::Object(delta_map)) => {
             for (key, delta_value) in delta_map {
@@ -587,7 +591,7 @@ pub fn deep_merge_mut(base: &mut Value, delta: &Value) {
                     continue;
                 }
                 match base_map.get_mut(key) {
-                    Some(base_value) => deep_merge_mut(base_value, delta_value),
+                    Some(base_value) => deep_merge_mut(base_value, delta_value)?,
                     None => {
                         base_map.insert(key.clone(), delta_value.clone());
                     }
@@ -595,10 +599,11 @@ pub fn deep_merge_mut(base: &mut Value, delta: &Value) {
             }
         }
         (Value::Array(items), Value::Object(delta_map)) if delta_map.contains_key(DELTA_SPLICE) => {
-            apply_splice(items, &delta_map[DELTA_SPLICE]);
+            apply_splice(items, &delta_map[DELTA_SPLICE])?;
         }
         (base, delta) => *base = delta.clone(),
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -853,7 +858,7 @@ mod tests {
     fn test_deep_merge_mut() {
         let mut base = json!({"a": 1, "b": {"c": 2, "d": 3}});
         let delta = json!({"b": {"c": 5}});
-        deep_merge_mut(&mut base, &delta);
+        deep_merge_mut(&mut base, &delta).unwrap();
         assert_eq!(base, json!({"a": 1, "b": {"c": 5, "d": 3}}));
     }
 
@@ -863,7 +868,7 @@ mod tests {
         let new = json!({"a": 1, "c": 3});
         let delta = calculate_delta(&old, &new).unwrap();
         let mut reconstructed = old.clone();
-        deep_merge_mut(&mut reconstructed, &delta);
+        deep_merge_mut(&mut reconstructed, &delta).unwrap();
         assert_eq!(reconstructed, new);
     }
 
@@ -881,6 +886,16 @@ mod tests {
         for undo in [small, large] {
             assert_eq!(unpack_undo(&pack_undo(&undo)).unwrap(), undo);
         }
+    }
+
+    #[test]
+    fn a_splice_longer_than_its_array_is_a_decode_error() {
+        let mut items = json!([1, 2]);
+        for splice in [json!([0, 3, []]), json!([2, 1, []])] {
+            let merged = deep_merge_mut(&mut items, &json!({"$splice": splice}));
+            assert!(matches!(merged, Err(sqlx::Error::Decode(_))));
+        }
+        assert_eq!(items, json!([1, 2]));
     }
 
     #[test]
@@ -908,7 +923,7 @@ mod tests {
         });
         let undo = calculate_undo(&newer, &older).unwrap();
         let mut restored = newer.clone();
-        deep_merge_mut(&mut restored, &undo);
+        deep_merge_mut(&mut restored, &undo).unwrap();
 
         assert_eq!(restored, older);
         assert_eq!(undo["done"], json!({"$splice": [2, 0, []]}));
@@ -926,7 +941,7 @@ mod tests {
         let new = json!({"members": {"u1": {"exp": {"d2": 7, "d3": 9}}}});
         let delta = calculate_delta(&old, &new).unwrap();
         let mut reconstructed = old.clone();
-        deep_merge_mut(&mut reconstructed, &delta);
+        deep_merge_mut(&mut reconstructed, &delta).unwrap();
         assert_eq!(reconstructed, new);
     }
 }

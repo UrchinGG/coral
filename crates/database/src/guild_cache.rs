@@ -239,7 +239,7 @@ impl<'a> GuildCacheRepository<'a> {
         let mut merge_time = Duration::ZERO;
         while let Some((delta,)) = stream.try_next().await? {
             let start = Instant::now();
-            deep_merge_mut(&mut current, &delta);
+            deep_merge_mut(&mut current, &delta)?;
             merge_time += start.elapsed();
         }
         Ok((current, merge_time))
