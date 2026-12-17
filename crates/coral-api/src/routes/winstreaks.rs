@@ -77,9 +77,12 @@ pub async fn player_winstreaks(
 ) -> Result<Json<WinstreakResponse>, ApiError> {
     let (uuid, _) = player::resolve_identifier(&state, &query.player).await?;
 
-    let snapshots = CacheRepository::new(state.db.pool())
-        .get_all_snapshots_mapped(&uuid, extract_winstreak_snapshot)
-        .await?;
+    let cache = CacheRepository::new(state.db.pool());
+    let (snapshots, displayname) = tokio::join!(
+        cache.get_all_snapshots_mapped(&uuid, extract_winstreak_snapshot),
+        player::cached_display_name(&state, &uuid)
+    );
+    let snapshots = snapshots?;
 
     let modes = MODE_GROUPS
         .into_iter()
@@ -98,7 +101,6 @@ pub async fn player_winstreaks(
         })
         .collect();
 
-    let displayname = player::cached_display_name(&state, &uuid).await;
     Ok(Json(WinstreakResponse {
         uuid,
         displayname,

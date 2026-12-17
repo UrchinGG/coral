@@ -582,12 +582,15 @@ async fn authenticate_key(state: &AppState, api_key: &str) -> Result<AuthResult,
             PERSONAL_RATE_LIMIT,
         )
         .await?;
-        if let Err(e) = MemberRepository::new(state.db.pool())
-            .increment_request_count(api_key)
-            .await
-        {
-            tracing::warn!("Failed to increment request count for member key: {e}");
-        }
+        let (pool, api_key) = (state.db.pool().clone(), api_key.to_owned());
+        tokio::spawn(async move {
+            if let Err(e) = MemberRepository::new(&pool)
+                .increment_request_count(&api_key)
+                .await
+            {
+                tracing::warn!("Failed to increment request count for member key: {e}");
+            }
+        });
         return Ok(AuthResult::Personal(member));
     }
 
@@ -608,12 +611,15 @@ async fn authenticate_key(state: &AppState, api_key: &str) -> Result<AuthResult,
                 internal_failure("developer key member lookup failed", "member row missing")
             })?;
         check_rate_limit(state, api_key, dev_key.rate_limit as i64).await?;
-        if let Err(e) = DeveloperKeyRepository::new(state.db.pool())
-            .increment_request_count(api_key)
-            .await
-        {
-            tracing::warn!("Failed to increment request count for developer key: {e}");
-        }
+        let (pool, api_key) = (state.db.pool().clone(), api_key.to_owned());
+        tokio::spawn(async move {
+            if let Err(e) = DeveloperKeyRepository::new(&pool)
+                .increment_request_count(&api_key)
+                .await
+            {
+                tracing::warn!("Failed to increment request count for developer key: {e}");
+            }
+        });
         return Ok(AuthResult::Developer(member, dev_key.permissions));
     }
 

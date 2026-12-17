@@ -238,11 +238,16 @@ pub async fn player_tags(
 
     let identifier = query.identifier()?;
     let (uuid, _) = resolve_identifier(&state, identifier).await?;
-    let tags = BlacklistRepository::new(state.db.pool())
-        .get_active_tags(&uuid)
-        .await?;
-    let tags = tag_responses(&tags, &state.discord, &mut HashMap::new(), reveal_hidden).await;
-    let displayname = stored_display_name(&state, &uuid).await;
+    let tags = async {
+        let tags = BlacklistRepository::new(state.db.pool())
+            .get_active_tags(&uuid)
+            .await?;
+        Ok::<_, ApiError>(
+            tag_responses(&tags, &state.discord, &mut HashMap::new(), reveal_hidden).await,
+        )
+    };
+    let (tags, displayname) = tokio::join!(tags, stored_display_name(&state, &uuid));
+    let tags = tags?;
     Ok(Json(PlayerTagsResponse {
         uuid,
         displayname,
