@@ -55,7 +55,11 @@ def main():
     site = os.environ.get("SITE") == "true"
     packages = workspace()
 
-    files = [] if manual or set(base) == {"0"} else git("diff", "--name-only", base, "HEAD").splitlines()
+    files = (
+        []
+        if manual or set(base) == {"0"}
+        else (git("diff", "--name-only", base) + git("ls-files", "--others", "--exclude-standard")).splitlines()
+    )
     everything = (
         os.environ.get("EVERYTHING") == "true"
         or set(base) == {"0"}

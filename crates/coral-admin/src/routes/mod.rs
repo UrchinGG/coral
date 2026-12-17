@@ -39,6 +39,7 @@ const PRIVATE_IMMUTABLE: &str = "private, max-age=31536000, immutable";
 
 #[derive(RustEmbed)]
 #[folder = "../../web/sites/admin/dist/"]
+#[allow_missing = true]
 struct Assets;
 
 pub fn api_router(state: AppState) -> Router {

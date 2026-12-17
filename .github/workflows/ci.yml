@@ -71,6 +71,15 @@ jobs:
           EVERYTHING: ${{ inputs.everything }}
           SITE: ${{ inputs.site }}
 
+  policy:
+    if: github.event_name == 'pull_request'
+    runs-on: [self-hosted, linux, coral]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - run: python3 .github/policy.py "${{ github.event.pull_request.base.sha }}"
+
   fmt:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
@@ -90,7 +99,6 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - run: echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
-      - run: mkdir -p web/sites/admin/dist
       - run: flock -s "$RUST_LOCK" cargo clippy --all-targets $(printf -- '-p %s ' $PACKAGES)
 
   test:
@@ -111,7 +119,6 @@ jobs:
         if: contains(env.PACKAGES, 'coral-admin')
         working-directory: web
         run: npm ci && npm run build:admin
-      - run: mkdir -p web/sites/admin/dist
       - run: flock -s "$RUST_LOCK" cargo test $(printf -- '-p %s ' $PACKAGES)
 
   replay:
