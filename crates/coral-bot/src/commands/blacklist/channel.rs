@@ -497,12 +497,18 @@ pub async fn post_tag_removed(
     uuid: &str,
     name: &str,
     tag: &PlayerEvent,
-    removed_by: u64,
+    removed_by: Option<u64>,
     silent: bool,
 ) {
     let dashed_uuid = format_uuid_dashed(uuid);
     let ign = ign_line(data, uuid, name).await;
-    let username = get_username(ctx, removed_by).await;
+    let (title, removed_line) = match removed_by {
+        Some(id) => (
+            "Tag Removed",
+            format!("-# Removed by `@{}`\n", get_username(ctx, id).await),
+        ),
+        None => ("Tag Expired", String::new()),
+    };
     let detail = format_tag_detail(tag);
     let tag_type = tag.tag_type.as_deref().unwrap_or("");
 
@@ -510,13 +516,13 @@ pub async fn post_tag_removed(
         |added_line: String| format_tag_block(tag_type, &detail, "", Some(&added_line), None, true);
     let log_block = make_block(format_mod_added_line(ctx, tag).await);
     let pub_block = make_block(format_added_line(ctx, tag).await);
-    let log_footer = format!("-# Removed by `@{username}`\n-# UUID: {dashed_uuid}");
+    let log_footer = format!("{removed_line}-# UUID: {dashed_uuid}");
     let pub_footer = format!("-# UUID: {dashed_uuid}");
 
     let make_container = |block: String, footer: String| {
         CreateContainer::new(vec![
             face_section(vec![
-                format!("## {EMOTE_REMOVETAG} Tag Removed\n{ign}\n"),
+                format!("## {EMOTE_REMOVETAG} {title}\n{ign}\n"),
                 block,
                 footer,
             ]),
