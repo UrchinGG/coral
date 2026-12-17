@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use axum::extract::State;
 use axum::routing::post;
 use axum::{Extension, Json, Router};
+use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -132,15 +133,28 @@ pub async fn batch_lookup(
         .await
         .map_err(|e| ApiError::Internal(format!("batch lookup failed: {e}")))?;
 
+    let tagged: Vec<String> = batch
+        .iter()
+        .filter(|(_, tags)| !tags.is_empty())
+        .map(|(uuid, _)| uuid.clone())
+        .collect();
+    let displaynames: HashMap<String, String> = stream::iter(tagged)
+        .map(|uuid| {
+            let state = state.clone();
+            async move {
+                let displayname = cached_display_name(&state, &uuid).await?;
+                Some((uuid, displayname))
+            }
+        })
+        // Capped so one large lobby can't take a big share of the 50-connection pool.
+        .buffer_unordered(8)
+        .filter_map(std::future::ready)
+        .collect()
+        .await;
+
     let mut names = HashMap::new();
     let mut players = HashMap::new();
-    let mut displaynames = HashMap::new();
     for (uuid, tags) in batch {
-        if !tags.is_empty()
-            && let Some(displayname) = cached_display_name(&state, &uuid).await
-        {
-            displaynames.insert(uuid.clone(), displayname);
-        }
         players.insert(
             uuid,
             tag_responses(&tags, &state.discord, &mut names, false).await,

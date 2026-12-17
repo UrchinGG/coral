@@ -219,15 +219,13 @@ async fn delta_response(
     let (uuid, _) = player::resolve_identifier(state, player).await?;
     let cache = CacheRepository::new(state.db.pool());
 
-    let snapshot = cache
-        .get_snapshot_at(&uuid, from)
-        .await?
-        .ok_or_else(|| ApiError::NotFound("no snapshot data for this player".into()))?;
-
-    let current = cache
-        .get_latest_snapshot(&uuid)
-        .await?
-        .ok_or_else(|| ApiError::NotFound("no current data".into()))?;
+    let (snapshot, current) = tokio::try_join!(
+        cache.get_snapshot_at(&uuid, from),
+        cache.get_latest_snapshot(&uuid)
+    )?;
+    let snapshot =
+        snapshot.ok_or_else(|| ApiError::NotFound("no snapshot data for this player".into()))?;
+    let current = current.ok_or_else(|| ApiError::NotFound("no current data".into()))?;
 
     let displayname = player::format_display_name(&current);
     let delta = session_delta(&snapshot, &current).unwrap_or(Value::Object(Map::new()));
@@ -282,11 +280,12 @@ pub async fn list_markers(
     )
     .await?;
 
-    let markers = SessionRepository::new(state.db.pool())
-        .list(&uuid, member.0.discord_id)
-        .await?;
-
-    let displayname = player::cached_display_name(&state, &uuid).await;
+    let sessions = SessionRepository::new(state.db.pool());
+    let (markers, displayname) = tokio::join!(
+        sessions.list(&uuid, member.0.discord_id),
+        player::cached_display_name(&state, &uuid)
+    );
+    let markers = markers?;
     Ok(Json(MarkerListResponse {
         uuid,
         displayname,
@@ -471,7 +470,11 @@ pub async fn list_snapshots(
         .map(|s| parse_timestamp(s))
         .transpose()?;
 
-    let rows = cache.list_snapshot_timestamps(&uuid, before, after).await?;
+    let (rows, displayname) = tokio::join!(
+        cache.list_snapshot_timestamps(&uuid, before, after),
+        player::cached_display_name(&state, &uuid)
+    );
+    let rows = rows?;
 
     let snapshots: Vec<Value> = rows
         .into_iter()
@@ -483,7 +486,6 @@ pub async fn list_snapshots(
         })
         .collect();
 
-    let displayname = player::cached_display_name(&state, &uuid).await;
     Ok(Json(
         serde_json::json!({ "uuid": uuid, "displayname": displayname, "snapshots": snapshots }),
     ))
