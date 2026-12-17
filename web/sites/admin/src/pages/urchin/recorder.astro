@@ -450,8 +450,7 @@ import Admin from "@/layouts/Admin.astro";
     if (bar && duration_ms) paintRecorded(bar, duration_ms, recorded_ms);
   }
 
-  async function refreshRecordings() {
-    const recordings = await load<Recording[]>("/recorder/recordings");
+  function showRecordings(recordings: Recording[]) {
     recording = recordings.some(({ state }) => state === "recording");
     table(
       "recordings",
@@ -463,8 +462,7 @@ import Admin from "@/layouts/Admin.astro";
     recordings.forEach(paintProgress);
   }
 
-  async function refreshProxies() {
-    const proxies = await load<Proxy[]>("/recorder/proxies");
+  function showProxies(proxies: Proxy[]) {
     table(
       "proxies",
       [proxies, [...botNames]],
@@ -476,7 +474,11 @@ import Admin from "@/layouts/Admin.astro";
 
   async function refresh() {
     clearTimeout(poll);
-    const list = await load<AccountList>("/recorder/accounts");
+    const [list, recordings, proxies] = await Promise.all([
+      load<AccountList>("/recorder/accounts"),
+      load<Recording[]>("/recorder/recordings"),
+      owner ? load<Proxy[]>("/recorder/proxies") : undefined,
+    ]);
     part("online").textContent = `${list.online} of ${list.total} bots online`;
     botNames = new Map(
       list.accounts.flatMap(({ id, minecraft_name }) =>
@@ -495,8 +497,8 @@ import Admin from "@/layouts/Admin.astro";
       list.accounts.map(accountRow),
       "You haven't added an account yet.",
     );
-    await refreshRecordings();
-    if (owner) await refreshProxies();
+    showRecordings(recordings);
+    if (proxies) showProxies(proxies);
     const signingIn = list.accounts.some((account) =>
       SIGNING_IN.includes(account.state),
     );
