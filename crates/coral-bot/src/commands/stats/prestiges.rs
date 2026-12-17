@@ -14,13 +14,16 @@ pub fn register() -> CreateCommand<'static> {
 pub async fn run(ctx: &Context, command: &CommandInteraction, data: &Data) -> Result<()> {
     command.defer(&ctx.http).await?;
 
-    let png = encode_png(&render_prestiges())?;
+    // The card takes no input, so render and encode it once.
+    static PNG: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+        encode_png(&render_prestiges()).expect("prestiges card encodes")
+    });
 
     command
         .edit_response(
             &ctx.http,
             EditInteractionResponse::new()
-                .new_attachment(CreateAttachment::bytes(png, "prestiges.png"))
+                .new_attachment(CreateAttachment::bytes(PNG.as_slice(), "prestiges.png"))
                 .components(vec![CreateComponent::ActionRow(CreateActionRow::buttons(
                     vec![
                         CreateButton::new("prestige_color_codes")
