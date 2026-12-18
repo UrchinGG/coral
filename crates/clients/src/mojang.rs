@@ -28,6 +28,10 @@ const PROFILE_RENDER_TTL_SECS: u64 = 45;
 const PROFILE_METADATA_TTL_SECS: u64 = IDENTITY_TTL_SECS as u64;
 const MAX_USERNAME_LEN: usize = 25;
 
+const NAME_LOOKUP_BUDGET_PREFIX: &str = "mj:budget:names:";
+const NAME_LOOKUP_WINDOW_SECS: i64 = 600;
+const NAME_LOOKUPS_PER_WINDOW: i64 = 550;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlayerIdentity {
     pub uuid: String,
@@ -145,7 +149,23 @@ impl MojangClient {
         Ok(PlayerIdentity { uuid, username })
     }
 
+    async fn reserve_name_lookup(&self) -> bool {
+        let window = chrono::Utc::now().timestamp() / NAME_LOOKUP_WINDOW_SECS;
+        let key = format!("{NAME_LOOKUP_BUDGET_PREFIX}{window}");
+        let mut redis = self.redis.clone();
+        let Ok(count) = redis.incr::<_, _, i64>(&key, 1).await else {
+            return true;
+        };
+        if count == 1 {
+            let _: Result<(), _> = redis.expire(&key, NAME_LOOKUP_WINDOW_SECS * 2).await;
+        }
+        count <= NAME_LOOKUPS_PER_WINDOW
+    }
+
     async fn fetch_identity_by_name(&self, name: &str) -> Result<(String, String), ClientError> {
+        if !self.reserve_name_lookup().await {
+            return Err(ClientError::RateLimited);
+        }
         let url = format!("{}/users/profiles/minecraft/{}", MOJANG_API, name);
         let response = self
             .http
@@ -202,8 +222,18 @@ impl MojangClient {
         if let Some(cached) = self.get_cached::<PlayerProfile>(&cache_key).await {
             return Ok(cached);
         }
+        if self.is_missing(&key).await {
+            return Err(ClientError::PlayerNotFound(uuid.to_string()));
+        }
 
-        let profile = self.fetch_profile_uncached(uuid).await?;
+        let profile = match self.fetch_profile_uncached(uuid).await {
+            Ok(profile) => profile,
+            Err(e @ ClientError::PlayerNotFound(_)) => {
+                self.mark_missing(&key).await;
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         self.set_cached(&cache_key, &profile, ttl_secs).await;
         Ok(profile)
     }

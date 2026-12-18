@@ -13,7 +13,7 @@ use crate::perimeter::MOUNT;
 use crate::security::json_error;
 use crate::state::AppState;
 
-mod accounts;
+pub(crate) mod accounts;
 mod actions;
 mod extensions;
 mod flags;
@@ -39,6 +39,7 @@ const PRIVATE_IMMUTABLE: &str = "private, max-age=31536000, immutable";
 
 #[derive(RustEmbed)]
 #[folder = "../../web/sites/admin/dist/"]
+#[allow_missing = true]
 struct Assets;
 
 pub fn api_router(state: AppState) -> Router {

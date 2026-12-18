@@ -1,5 +1,6 @@
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{Path, Query, State};
 use chrono::{DateTime, Utc};
 use coral_redis::{
     KEY_DISTINCT_UUID_BUDGET, PERSONAL_RATE_LIMIT, RateLimiter, SESSION_UUID_BUDGET,
@@ -14,6 +15,7 @@ use super::AccountTarget;
 use crate::error::{AdminError, Context};
 use crate::state::AppState;
 use crate::waste::{self, WasteStanding};
+use crate::waste_requests::{WasteFilter, WasteRequests};
 use crate::{serde_id, serde_ts};
 
 pub const LIMIT_WINDOW_SECS: i64 = 300;
@@ -125,6 +127,28 @@ pub async fn waste(
     let target = AccountTarget::resolve(&state, &raw).await?;
     Ok(Json(
         waste::standing(&state.redis, target.member_id, Utc::now()).await?,
+    ))
+}
+
+pub async fn waste_requests(
+    State(state): State<AppState>,
+    Path(raw): Path<String>,
+    filter: Result<Query<WasteFilter>, QueryRejection>,
+) -> Result<Json<WasteRequests>, AdminError> {
+    let Query(filter) = filter?;
+    let target = AccountTarget::resolve(&state, &raw).await?;
+    let member_id = target
+        .member_id
+        .ok_or_else(|| AdminError::NotFound("This account has no API key".into()))?;
+    Ok(Json(
+        crate::waste_requests::waste_requests(
+            state.db.pool(),
+            &state.redis,
+            member_id,
+            filter,
+            Utc::now(),
+        )
+        .await?,
     ))
 }
 

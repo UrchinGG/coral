@@ -16,7 +16,7 @@ use crate::utils::discord_media::MessageMedia;
 use crate::utils::text;
 
 const STAFF_ONLY: &str = "Only staff can change evidence posts";
-const ALREADY_ADDED: &str = "You already added this replay";
+const ALREADY_ADDED: &str = "Already on this evidence post";
 const UNREADABLE_REPLAY: &str =
     "That replay could not be read. Paste the /replay command or the replay ID.";
 const UNREADABLE_TIMESTAMPS: &str =
@@ -215,27 +215,51 @@ async fn add_replay(
     let Some(timestamps) = parse_timestamps(timestamps) else {
         return Ok(UNREADABLE_TIMESTAMPS.to_string());
     };
-    let added = EvidencePostRepository::new(data.db.pool())
-        .replays(thread_id)
-        .await?;
-    if added.iter().any(|replay| replay.replay_id == replay_id) {
-        return Ok(ALREADY_ADDED.to_string());
-    }
     let replay = PostReplay {
         replay_id,
         timestamps: Some(format_timestamps(&timestamps)).filter(|marked| !marked.is_empty()),
     };
-    let conversion =
-        ops::add_replays(ctx, data, thread_id, &[replay], staff, Credit::Confirmer).await?;
-    ReplayRecordingRepository::new(data.db.pool())
-        .enqueue_public(replay_id, staff as i64)
+    Ok(attach_replays(ctx, data, thread_id, &[replay], staff).await?)
+}
+
+pub async fn attach_replays(
+    ctx: &Context,
+    data: &Data,
+    thread_id: i64,
+    replays: &[PostReplay],
+    staff: u64,
+) -> Result<String, OpError> {
+    let on_post = EvidencePostRepository::new(data.db.pool())
+        .replays(thread_id)
         .await?;
+    let fresh: Vec<PostReplay> = replays
+        .iter()
+        .filter(|replay| !on_post.iter().any(|old| old.replay_id == replay.replay_id))
+        .cloned()
+        .collect();
+    if fresh.is_empty() {
+        return Ok(ALREADY_ADDED.to_string());
+    }
+    let conversion =
+        ops::add_replays(ctx, data, thread_id, &fresh, staff, Credit::Confirmer).await?;
+    let recordings = ReplayRecordingRepository::new(data.db.pool());
+    for replay in &fresh {
+        recordings
+            .enqueue_public(replay.replay_id, staff as i64)
+            .await?;
+    }
+    let mut added = match fresh.len() {
+        1 => "Added the replay.".to_string(),
+        n => format!("Added {n} replays."),
+    };
+    let skipped = replays.len() - fresh.len();
+    if skipped > 0 {
+        added.push_str(&format!(" {skipped} already on the post."));
+    }
     Ok(match conversion {
-        Conversion::Converted => "Added the replay. The tag is now confirmed.".to_string(),
-        Conversion::Failed(cause) => {
-            format!("Added the replay. The tag could not be confirmed. {cause}")
-        }
-        Conversion::AlreadyConfirmed | Conversion::NotApplicable => "Added the replay.".to_string(),
+        Conversion::Converted => format!("{added} The tag is now confirmed."),
+        Conversion::Failed(cause) => format!("{added} The tag could not be confirmed. {cause}"),
+        Conversion::AlreadyConfirmed | Conversion::NotApplicable => added,
     })
 }
 

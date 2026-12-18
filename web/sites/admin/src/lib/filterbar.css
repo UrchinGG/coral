@@ -121,3 +121,15 @@
   color: var(--color-text-faint);
   font-size: var(--text-2xs);
 }
+
+.fbar-input {
+  display: flex;
+  gap: 6px;
+  padding: 4px;
+
+  & .field {
+    flex: 1;
+    min-width: 0;
+    color-scheme: dark;
+  }
+}

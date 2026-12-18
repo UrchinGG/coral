@@ -11,12 +11,13 @@ use super::{Flag, FlagKind, dismissed, grouped};
 use crate::error::{AdminError, Context};
 use crate::refs::EntityRef;
 use crate::serde_ts;
-use crate::waste::discord_ids;
+use crate::waste::{Charges, charges_of, discord_ids};
 
 const UNTIL_FORMAT: &str = "%b %-d, %H:%M UTC";
 const LOOKBACK: TimeDelta = TimeDelta::hours(24);
 const BUCKET: TimeDelta = TimeDelta::minutes(15);
 const BLOCK_PRECISION: TimeDelta = TimeDelta::seconds(1);
+const CHARGE_DAYS_BEFORE_BLOCK: u64 = 2;
 
 const SUMMARY_SQL: &str = "SELECT count(*) AS lookups,
         count(DISTINCT coalesce(player::text, lower(name))) AS players,
@@ -67,6 +68,8 @@ struct BlockedKey {
     #[serde(flatten)]
     summary: LookupSummary,
     series: Vec<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    charges: Option<Charges>,
 }
 
 #[derive(Serialize, FromRow)]
@@ -141,14 +144,17 @@ fn alt_flag(block: &Block, discord_id: i64, alt: Alt) -> Flag {
 pub async fn blocked_keys(
     pool: &PgPool,
     redis: &RedisPool,
+    with_charges: bool,
     now: DateTime<Utc>,
 ) -> Result<BlockedKeys, AdminError> {
     let (blocked, hidden) = tokio::try_join!(blocked_accounts(pool, redis), dismissed(pool, now))?;
     let shown = blocked
         .into_iter()
         .filter(|(block, _)| !hidden.contains(&flag_key(block)));
-    let items =
-        try_join_all(shown.map(|(block, discord_id)| blocked_key(pool, block, discord_id))).await?;
+    let items = try_join_all(shown.map(|(block, discord_id)| {
+        blocked_key(pool, with_charges.then_some(redis), block, discord_id)
+    }))
+    .await?;
     Ok(BlockedKeys {
         items,
         step_s: BUCKET.num_seconds(),
@@ -172,12 +178,14 @@ async fn blocked_accounts(
 
 async fn blocked_key(
     pool: &PgPool,
+    redis: Option<&RedisPool>,
     block: Block,
     discord_id: i64,
 ) -> Result<BlockedKey, AdminError> {
-    let (summary, buckets) = tokio::try_join!(
+    let (summary, buckets, charges) = tokio::try_join!(
         lookup_summary(pool, block.member_id, block.blocked_at),
         lookup_buckets(pool, block.member_id, block.blocked_at),
+        block_charges(redis, &block),
     )?;
     Ok(BlockedKey {
         flag_key: flag_key(&block),
@@ -189,7 +197,25 @@ async fn blocked_key(
         until: block.until,
         summary,
         series: fill_series(&buckets),
+        charges,
     })
+}
+
+async fn block_charges(
+    redis: Option<&RedisPool>,
+    block: &Block,
+) -> Result<Option<Charges>, AdminError> {
+    match redis {
+        Some(redis) => charges_of(
+            redis,
+            block.member_id,
+            block.blocked_at,
+            CHARGE_DAYS_BEFORE_BLOCK,
+        )
+        .await
+        .map(Some),
+        None => Ok(None),
+    }
 }
 
 async fn lookup_summary(

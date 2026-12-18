@@ -24,6 +24,7 @@ pub enum Permission {
     SignInBlocksWrite,
     KeyLimitsWrite,
     ReviewsManage,
+    KeysLookup,
     KeysManage,
     Traffic,
     Starfish,
@@ -85,8 +86,15 @@ const ROUTES: &[(Option<Method>, &str, Permission)] = &[
     ),
     (GET, "/accounts/*/limits", Permission::KeyLimitsWrite),
     (GET, "/accounts/*/waste", Permission::KeyLimitsWrite),
+    (
+        GET,
+        "/accounts/*/waste-requests",
+        Permission::KeyLimitsWrite,
+    ),
     (GET, "/traffic/hypixel-callers", Permission::KeyLimitsWrite),
     (GET, "/traffic/waste-peaks", Permission::KeyLimitsWrite),
+    (GET, "/traffic/waste-charges", Permission::KeyLimitsWrite),
+    (GET, "/traffic/waste-at-risk", Permission::KeyLimitsWrite),
     (POST, "/accounts/*/limits/reset", Permission::KeyLimitsWrite),
     (
         DELETE,
@@ -101,7 +109,7 @@ const ROUTES: &[(Option<Method>, &str, Permission)] = &[
 ];
 
 impl Permission {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::SignedIn,
         Self::Staff,
         Self::PlayersRead,
@@ -114,6 +122,7 @@ impl Permission {
         Self::SignInBlocksWrite,
         Self::KeyLimitsWrite,
         Self::ReviewsManage,
+        Self::KeysLookup,
         Self::KeysManage,
         Self::Traffic,
         Self::Starfish,
@@ -131,9 +140,10 @@ impl Permission {
             Self::StrikesWrite | Self::PlayerLocksWrite | Self::SignInBlocksWrite => {
                 AccessRank::Moderator
             }
-            Self::AccessLevelWrite | Self::KeyLimitsWrite | Self::ReviewsManage => {
-                AccessRank::Admin
-            }
+            Self::AccessLevelWrite
+            | Self::KeyLimitsWrite
+            | Self::ReviewsManage
+            | Self::KeysLookup => AccessRank::Admin,
             Self::KeysManage | Self::Traffic | Self::Starfish | Self::Owner => AccessRank::Owner,
         }
     }
@@ -245,6 +255,13 @@ mod tests {
             needs(Method::GET, "/traffic/hypixel-callers"),
             AccessRank::Admin
         );
+        for path in [
+            "/accounts/1/waste-requests",
+            "/traffic/waste-charges",
+            "/traffic/waste-at-risk",
+        ] {
+            assert_eq!(needs(Method::GET, path), AccessRank::Admin, "{path}");
+        }
     }
 
     #[test]

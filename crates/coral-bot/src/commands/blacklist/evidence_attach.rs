@@ -1,11 +1,13 @@
 use anyhow::Result;
 use redis::AsyncCommands;
+use serde::{Deserialize, Serialize};
 use serenity::all::*;
+use uuid::Uuid;
 
-use database::{EvidencePost, EvidencePostRepository, PostStatus, ReviewRepository};
+use database::{EvidencePost, EvidencePostRepository, PostReplay, PostStatus, ReviewRepository};
 
 use super::evidence_post::convert::Credit;
-use super::evidence_post::menu::add_sources;
+use super::evidence_post::menu::{add_sources, attach_replays};
 use super::evidence_post::render::face_section;
 use super::evidence_post::{face_attachment, is_media_filename, normalize};
 use super::tag::get_rank;
@@ -20,6 +22,12 @@ const SEARCH_LIMIT: i64 = 25;
 const SOURCE_TTL_SECS: u64 = 30 * 60;
 const EXPIRED: &str = "This picker expired. Run the command again.";
 
+#[derive(Serialize, Deserialize)]
+struct Evidence {
+    media: Vec<(String, String)>,
+    replays: Vec<Uuid>,
+}
+
 pub fn register() -> CreateCommand<'static> {
     CreateCommand::new(COMMAND_NAME).kind(CommandType::Message)
 }
@@ -31,25 +39,28 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, data: &Data) -> Re
     let Some(ResolvedTarget::Message(message)) = command.data.target() else {
         return interact::send_error(ctx, command, "Error", "Could not read that message").await;
     };
-    let sources: Vec<(String, String)> = message
-        .attachments
-        .iter()
-        .filter(|a| is_media_filename(&a.filename))
-        .map(|a| (a.filename.to_string(), a.url.to_string()))
-        .collect();
-    if sources.is_empty() {
+    let evidence = Evidence {
+        media: message
+            .attachments
+            .iter()
+            .filter(|a| is_media_filename(&a.filename))
+            .map(|a| (a.filename.to_string(), a.url.to_string()))
+            .collect(),
+        replays: replay_ids(&message.content),
+    };
+    if evidence.media.is_empty() && evidence.replays.is_empty() {
         return interact::send_error(
             ctx,
             command,
-            "No Media",
-            "That message has no image or video attachments",
+            "No Evidence",
+            "That message has no image or video attachments or /replay commands",
         )
         .await;
     }
 
     if let Some(post) = detect_target(data, command.channel_id.get() as i64).await? {
         command.defer_ephemeral(&ctx.http).await?;
-        let view = add_to(ctx, data, &post, &sources, command.user.id.get()).await;
+        let view = add_to(ctx, data, &post, &evidence, command.user.id.get()).await;
         command
             .edit_response(
                 &ctx.http,
@@ -63,7 +74,7 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, data: &Data) -> Re
     }
 
     let key = command.id.get();
-    remember_sources(data, key, &sources).await?;
+    remember_evidence(data, key, &evidence).await?;
     let recent = EvidencePostRepository::new(data.db.pool())
         .recent_coral(RECENT_LIMIT)
         .await?;
@@ -75,7 +86,7 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, data: &Data) -> Re
                     .flags(MessageFlags::IS_COMPONENTS_V2 | MessageFlags::EPHEMERAL)
                     .components(picker(
                         key,
-                        sources.len(),
+                        &evidence,
                         &recent,
                         "No evidence posts yet. Try searching.",
                     )),
@@ -114,7 +125,7 @@ pub async fn handle_search_modal(
     let Some(key) = parse_key(&modal.data.custom_id, "evid_query:") else {
         return Ok(());
     };
-    let Some(sources) = recall_sources(data, key).await? else {
+    let Some(evidence) = recall_evidence(data, key).await? else {
         return interact::update_modal(ctx, modal, simple(EXPIRED)).await;
     };
     let query = interact::extract_modal_value(&modal.data.components, "query");
@@ -127,7 +138,7 @@ pub async fn handle_search_modal(
         hits.push(post);
     }
     let empty = format!("No evidence posts matched `{}`.", sanitize(&query));
-    interact::update_modal(ctx, modal, picker(key, sources.len(), &hits, &empty)).await
+    interact::update_modal(ctx, modal, picker(key, &evidence, &hits, &empty)).await
 }
 
 pub async fn handle_pick(
@@ -160,15 +171,15 @@ pub async fn handle_pick(
         .create_response(&ctx.http, CreateInteractionResponse::Acknowledge)
         .await?;
     let view = match (
-        recall_sources(data, key).await?,
+        recall_evidence(data, key).await?,
         EvidencePostRepository::new(data.db.pool())
             .get(thread_id)
             .await?,
     ) {
         (None, _) => simple(EXPIRED),
         (_, None) => error_view("That evidence post no longer exists."),
-        (Some(sources), Some(post)) => {
-            add_to(ctx, data, &post, &sources, component.user.id.get()).await
+        (Some(evidence), Some(post)) => {
+            add_to(ctx, data, &post, &evidence, component.user.id.get()).await
         }
     };
     component
@@ -200,7 +211,7 @@ async fn add_to(
     ctx: &Context,
     data: &Data,
     post: &EvidencePost,
-    sources: &[(String, String)],
+    evidence: &Evidence,
     actor: u64,
 ) -> Vec<CreateComponent<'static>> {
     if post.status == Some(PostStatus::Archived) {
@@ -208,7 +219,36 @@ async fn add_to(
             "That evidence post is archived. Run /confirm on the player to restore it.",
         );
     }
-    let summary = add_sources(ctx, data, post.thread_id, sources, actor, Credit::Confirmer).await;
+    let mut lines = Vec::new();
+    if !evidence.media.is_empty() {
+        lines.push(
+            add_sources(
+                ctx,
+                data,
+                post.thread_id,
+                &evidence.media,
+                actor,
+                Credit::Confirmer,
+            )
+            .await,
+        );
+    }
+    if !evidence.replays.is_empty() {
+        let replays: Vec<PostReplay> = evidence
+            .replays
+            .iter()
+            .map(|&replay_id| PostReplay {
+                replay_id,
+                timestamps: None,
+            })
+            .collect();
+        lines.push(
+            attach_replays(ctx, data, post.thread_id, &replays, actor)
+                .await
+                .unwrap_or_else(|e| e.to_string()),
+        );
+    }
+    let summary = lines.join("\n");
     let username = super::evidence_post::ops::username(data, post).await;
     vec![CreateComponent::Container(CreateContainer::new(vec![
         face_section(format!(
@@ -220,16 +260,13 @@ async fn add_to(
 
 fn picker(
     key: u64,
-    count: usize,
+    evidence: &Evidence,
     posts: &[EvidencePost],
     empty_note: &str,
 ) -> Vec<CreateComponent<'static>> {
     let mut parts = vec![
         text("## Add to Evidence Post"),
-        text(format!(
-            "-# {count} attachment{} from that message",
-            if count == 1 { "" } else { "s" }
-        )),
+        text(format!("-# {} from that message", describe(evidence))),
     ];
     if posts.is_empty() {
         parts.push(text(empty_note.to_string()));
@@ -275,8 +312,38 @@ fn status_label(status: Option<PostStatus>) -> &'static str {
     }
 }
 
-async fn remember_sources(data: &Data, key: u64, sources: &[(String, String)]) -> Result<()> {
-    let payload = serde_json::to_string(sources)?;
+fn describe(evidence: &Evidence) -> String {
+    [
+        (evidence.media.len(), "attachment"),
+        (evidence.replays.len(), "replay"),
+    ]
+    .into_iter()
+    .filter(|&(count, _)| count > 0)
+    .map(|(count, noun)| format!("{count} {noun}{}", if count == 1 { "" } else { "s" }))
+    .collect::<Vec<_>>()
+    .join(" and ")
+}
+
+/// Takes the ID after each `/replay`, so player UUIDs elsewhere in the message are ignored.
+fn replay_ids(content: &str) -> Vec<Uuid> {
+    let mut ids = Vec::new();
+    for after in content.split("/replay").skip(1) {
+        let id = after
+            .split_whitespace()
+            .next()
+            .map(|word| word.trim_matches(|c: char| !c.is_ascii_hexdigit() && c != '-'))
+            .and_then(|word| word.parse::<Uuid>().ok());
+        if let Some(id) = id
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+async fn remember_evidence(data: &Data, key: u64, evidence: &Evidence) -> Result<()> {
+    let payload = serde_json::to_string(evidence)?;
     let _: () = data
         .redis
         .connection()
@@ -285,7 +352,7 @@ async fn remember_sources(data: &Data, key: u64, sources: &[(String, String)]) -
     Ok(())
 }
 
-async fn recall_sources(data: &Data, key: u64) -> Result<Option<Vec<(String, String)>>> {
+async fn recall_evidence(data: &Data, key: u64) -> Result<Option<Evidence>> {
     let payload: Option<String> = data.redis.connection().get(source_key(key)).await?;
     Ok(payload.and_then(|raw| serde_json::from_str(&raw).ok()))
 }
@@ -313,4 +380,23 @@ fn sanitize(s: &str) -> String {
         .filter(|c| !matches!(c, '`' | '\n' | '\r'))
         .take(32)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_each_replay_command_once() {
+        let first = "9f2fa87d-ed0b-471b-a2e6-cb42777beec8";
+        let second = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+        let player = "11111111-2222-4333-8444-555555555555";
+        let content = format!(
+            "player {player}\n`/replay {first}` and /replay {second} #120\n/replay {first}\n/replay soon"
+        );
+        assert_eq!(
+            replay_ids(&content),
+            vec![first.parse::<Uuid>().unwrap(), second.parse().unwrap()]
+        );
+    }
 }

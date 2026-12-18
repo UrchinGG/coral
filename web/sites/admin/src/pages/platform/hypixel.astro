@@ -43,6 +43,7 @@ import Admin from "@/layouts/Admin.astro";
   import { WINDOWS, upstream } from "@/lib/traffic";
   import { refLink, type Ref } from "@/lib/refs";
   import { can, session } from "@/lib/session";
+  import { clientText, REASON_NOTES, REASONS } from "@/lib/waste";
 
   interface Upstream {
     series: { requests: number; errors: number }[];
@@ -60,6 +61,30 @@ import Admin from "@/layouts/Admin.astro";
     allowance: number;
     days: number;
     peaks: number[];
+  }
+
+  interface WasteCharges {
+    days: number;
+    reasons: { reason: string; today: number; week: number; keys: number }[];
+    clients: {
+      route: string | null;
+      user_agent: string | null;
+      charges: number;
+      keys: number;
+      blocked_keys: number;
+    }[];
+  }
+
+  interface AtRisk {
+    allowance: number;
+    refill_per_day: number;
+    share: number;
+    keys: {
+      account: Ref;
+      spent: number;
+      strikes: number;
+      next_block_days: number;
+    }[];
   }
 
   const WARN_SHARE = 0.9;
@@ -174,14 +199,88 @@ import Admin from "@/layouts/Admin.astro";
     );
   }
 
+  function reasonsPanel({ days, reasons }: WasteCharges) {
+    return panel(
+      "Waste by reason",
+      ...reasons.map(({ reason, today, week, keys }) =>
+        row(
+          el("span", {
+            textContent: REASONS[reason] ?? reason,
+            title: REASON_NOTES[reason] ?? "",
+          }),
+          `${FORMATS.number(today)} today`,
+          el("span", {
+            className: "dim",
+            textContent: `${FORMATS.number(week)} in ${days} days, ${FORMATS.number(keys)} keys`,
+          }),
+        ),
+      ),
+    );
+  }
+
+  function clientsPanel({ days, clients }: WasteCharges) {
+    if (!clients.length)
+      return panel(
+        "Waste by client",
+        row("Clients", `No waste charged in ${days} days`),
+      );
+    return widePanel(
+      `Waste by client, ${days} days`,
+      ...clients.map((client) =>
+        row(
+          el("span", {
+            className: "mono",
+            title: clientText(client),
+            textContent: clientText(client),
+          }),
+          `${FORMATS.number(client.charges)} charges`,
+          el("span", {
+            className: "dim",
+            textContent: `${FORMATS.number(client.keys)} keys${client.blocked_keys ? `, ${FORMATS.number(client.blocked_keys)} blocked now` : ""}`,
+          }),
+        ),
+      ),
+    );
+  }
+
+  function atRiskPanel({ allowance, share, keys }: AtRisk) {
+    const title = "Keys near a block";
+    const half = `${Math.round(share * 100)}%`;
+    if (!keys.length)
+      return panel(
+        title,
+        row("Keys", `No key has spent ${half} of its allowance`),
+      );
+    return widePanel(
+      title,
+      ...keys.map((key) =>
+        row(
+          refLink(key.account, NO_LABELS),
+          `${FORMATS.number(Math.round(key.spent))} of ${FORMATS.number(allowance)} spent`,
+          el("span", {
+            className: "dim",
+            textContent:
+              (key.strikes ? `${key.strikes} strikes, ` : "") +
+              `next block ${key.next_block_days} days`,
+          }),
+        ),
+      ),
+    );
+  }
+
   session().then(async (viewer) => {
     if (!can(viewer, "key_limits_write")) return;
-    const [callers, peaks] = await Promise.all([
+    const [callers, peaks, charges, risky] = await Promise.all([
       load<HypixelCallers>("/traffic/hypixel-callers"),
       load<WastePeaks>("/traffic/waste-peaks"),
+      load<WasteCharges>("/traffic/waste-charges"),
+      load<AtRisk>("/traffic/waste-at-risk"),
     ]);
     part("callers").replaceChildren(
+      atRiskPanel(risky),
       peaksPanel(peaks),
+      reasonsPanel(charges),
+      clientsPanel(charges),
       ...callers.kinds
         .filter(({ callers }) => callers.length)
         .map(callersPanel),

@@ -89,6 +89,8 @@ import { page } from "@/lib/paths";
     timelineTab,
   } from "@/lib/tabs/member";
   import { refLink, type Ref as EntityRef } from "@/lib/refs";
+  import { NO_CHARGES } from "@/lib/waste";
+  import { wasteTab } from "@/lib/tabs/waste";
   import {
     blocksPanel,
     developerPanel,
@@ -163,6 +165,7 @@ import { page } from "@/lib/paths";
     strikes: 0,
     blocked_until: null,
     hypixel_calls: [],
+    charges: NO_CHARGES,
   };
   const root = document.getElementById("member-page")!;
   const part = <T extends HTMLElement>(name: string) =>
@@ -452,6 +455,7 @@ import { page } from "@/lib/paths";
     ["timeline", "Timeline", "members_read"],
     ["starfish", "Starfish", "starfish"],
     ["requests", "Requests", "traffic"],
+    ["waste", "Waste", "key_limits_write"],
     ["network", "Keys & Network", "keys_manage"],
     ["raw", "Raw", "keys_manage"],
   ];
@@ -468,6 +472,8 @@ import { page } from "@/lib/paths";
         return starfishTab(id!, show);
       case "requests":
         return memberRequestsTab(id!);
+      case "waste":
+        return wasteTab(id!);
       case "network":
         return networkTab(id!);
       case "raw":
@@ -482,7 +488,9 @@ import { page } from "@/lib/paths";
   function tabs(core: Core, blocks: BlockState) {
     const available = TABS.filter(
       ([key, , needs]) =>
-        can(viewer, needs) && (key !== "starfish" || core.starfish),
+        can(viewer, needs) &&
+        (key !== "starfish" || core.starfish) &&
+        (key !== "waste" || core.member),
     );
     if (!available.some(([key]) => key === current)) current = "overview";
     part("tabs").replaceChildren(

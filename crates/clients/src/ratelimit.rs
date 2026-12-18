@@ -5,10 +5,14 @@ use redis::aio::ConnectionManager;
 
 const DEFAULT_LIMIT: i64 = 120;
 const DEFAULT_WINDOW: i64 = 300;
+const MAX_PENALTY_SECS: i64 = 60;
 
 static RESERVE: LazyLock<redis::Script> = LazyLock::new(|| {
     redis::Script::new(
         r"
+        if redis.call('EXISTS', KEYS[3]) == 1 then
+            return 0
+        end
         local cur = tonumber(redis.call('GET', KEYS[1]) or '0')
         local lim = tonumber(redis.call('GET', KEYS[2]) or ARGV[1])
         local cap = math.floor(lim * tonumber(ARGV[2]) / 1000000)
@@ -56,6 +60,7 @@ impl RateBudget {
         RESERVE
             .key(counter)
             .key(limit)
+            .key(penalty_key(api_key))
             .arg(DEFAULT_LIMIT)
             .arg(fill_micro)
             .arg(DEFAULT_WINDOW)
@@ -87,20 +92,27 @@ impl RateBudget {
     }
 
     pub async fn penalize(&self, api_key: &str, retry_secs: i64) {
-        let (counter, _) = bucket_keys(api_key);
         let _: Result<(), _> = redis::cmd("SET")
-            .arg(&counter)
-            .arg(i64::MAX)
+            .arg(penalty_key(api_key))
+            .arg(1)
             .arg("EX")
-            .arg(retry_secs.max(1))
+            .arg(retry_secs.clamp(1, MAX_PENALTY_SECS))
             .query_async(&mut self.redis.clone())
             .await;
     }
 }
 
-fn bucket_keys(api_key: &str) -> (String, String) {
+fn bucket_id(api_key: &str) -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     api_key.hash(&mut hasher);
-    let id = format!("{:016x}", hasher.finish());
+    format!("{:016x}", hasher.finish())
+}
+
+fn bucket_keys(api_key: &str) -> (String, String) {
+    let id = bucket_id(api_key);
     (format!("hp:rl:{id}:n"), format!("hp:rl:{id}:lim"))
+}
+
+fn penalty_key(api_key: &str) -> String {
+    format!("hp:rl:{}:penalty", bucket_id(api_key))
 }

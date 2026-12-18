@@ -1,9 +1,9 @@
 use std::time::Duration;
 
 use chrono::Utc;
-use coral_redis::waste::{self, Charge};
+use coral_redis::waste::{self, Charge, Reason, Waste};
 use moka::future::Cache;
-use reqlog::{KeyKind, current_caller};
+use reqlog::{KeyKind, Origin, current_caller, current_origin};
 
 use crate::state::AppState;
 
@@ -25,19 +25,41 @@ pub async fn remembered_block(state: &AppState, api_key: &str) -> Option<i64> {
     state.blocked_keys.get(api_key).await
 }
 
-pub fn calling_personal_key() -> Option<i64> {
+#[derive(Debug, Clone)]
+pub struct PersonalCaller {
+    member_id: i64,
+    origin: Origin,
+}
+
+pub fn calling_personal_key() -> Option<PersonalCaller> {
     let caller = current_caller()?;
     match caller.key_kind {
-        KeyKind::Personal => caller.member_id,
+        KeyKind::Personal => Some(PersonalCaller {
+            member_id: caller.member_id?,
+            origin: current_origin().unwrap_or_default(),
+        }),
         _ => None,
     }
 }
 
-pub async fn charge_wasted_call(state: &AppState, personal_key: Option<i64>) {
-    let Some(member) = personal_key else {
+pub async fn charge_wasted_call(
+    state: &AppState,
+    caller: Option<PersonalCaller>,
+    reason: Reason,
+    player: &str,
+) {
+    let Some(caller) = caller else {
         return;
     };
-    match waste::charge(&mut state.redis.connection(), member, Utc::now()).await {
+    let member = caller.member_id;
+    let waste = Waste {
+        member_id: member,
+        reason,
+        player,
+        route: caller.origin.route.as_deref(),
+        user_agent: caller.origin.user_agent.as_deref(),
+    };
+    match waste::charge(&mut state.redis.connection(), &waste, Utc::now()).await {
         Ok(Charge::Blocked) => {
             tracing::warn!("blocked member {member}'s personal key for wasting Hypixel calls")
         }

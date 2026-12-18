@@ -106,7 +106,8 @@ use crate::{
     tags(
         (name = "Authentication", description = "Sign in with a Minecraft account instead of an API key, and check what your credentials can do."),
         (name = "Cubelify", description = "Blacklist data formatted for the Cubelify overlay."),
-        (name = "Player", description = "Hypixel player data, including tags, sessions, markers, winstreaks, and batch lookups."),
+        (name = "Player", description = "Hypixel player data, including tags, winstreaks, and batch lookups."),
+        (name = "Sessions", description = "A player's stat changes over a day, week, month, year, or custom range, plus the markers and snapshots behind them."),
         (name = "Guild", description = "Historical guild snapshots and session deltas for guilds you are a member of."),
         (name = "Blacklist", description = "Blacklist write operations: adding, removing, and overwriting tags, and locking players."),
         (name = "Internal", description = "Privileged endpoints that require a developer permission or an Admin key."),
@@ -135,9 +136,26 @@ https://api.urchin.gg
 
 Every endpoint here lives under `/v3`.
 
-## Authentication
+## Minecraft sign-in (recommended for mods)
 
-Every request requires an API key. Send it in the `X-API-Key` header, or as a `key` query parameter where setting a header is impractical:
+**If you are building a Minecraft mod, sign in with the player's own Minecraft account. This is the recommended way for mods to authenticate.** Players do not need to create, copy, or paste an API key, and no key ever ships inside your mod.
+
+Every request, both sign-in calls included, must send a `User-Agent` that names your mod. See the User-Agent section below.
+
+1. Request a challenge from `POST /v3/auth/minecraft/challenge`. The response carries a `server_id`.
+2. Pass that `server_id` to Mojang's `joinServer` with the player's session, within a minute, just as the client does when joining a server.
+3. Exchange it at `POST /v3/auth/minecraft` with a body of `{ "username": "<player>", "server_id": "<server_id>" }`. The response carries a `token`.
+4. Send the token on every request:
+
+```
+Authorization: Bearer <token>
+```
+
+A token lasts 24 hours; sign in again once it expires or a request returns a 401. A token reaches tag lookups and, for accounts linked to an Urchin member, tag writes.
+
+## API keys
+
+Without a Minecraft sign-in, every request requires an API key. Send it in the `X-API-Key` header, or as a `key` query parameter where setting a header is impractical:
 
 ```
 X-API-Key: <your-key>
@@ -146,9 +164,17 @@ X-API-Key: <your-key>
 ?key=<your-key>
 ```
 
-Minecraft mods can sign in with the player's account instead. Request a challenge from `POST /v3/auth/minecraft/challenge`, pass its `server_id` to Mojang's `joinServer`, then exchange it at `POST /v3/auth/minecraft` for a token sent as `Authorization: Bearer <token>`. A token lasts 24 hours and reaches tag lookups and, for accounts linked to an Urchin member, tag writes.
-
 A personal key is issued through the Discord bot and carries the access rank of your Urchin account. A developer key carries an explicit set of permissions: Player Data, Hypixel, All Sessions, Link Accounts, and Tags. Adding, removing, overwriting, and locking tags with a developer key requires the Tags permission, and the key then acts with the access rank of the account it belongs to. Tag writes with a personal key, a Minecraft sign-in, or a Starfish session also require the account to have a linked Minecraft account and to be in the Urchin Discord server. A developer key with the Tags permission does not. Each endpoint states the rank or permission it requires. An endpoint without such a note accepts any valid key. A locked key is rejected with a 403, and a missing or unknown key returns a 401.
+
+## User-Agent
+
+Every request must send a `User-Agent` header that names your application and its version, with a link where its developer can be reached:
+
+```
+User-Agent: ModName/1.2.3 (+https://example.com/your-mod)
+```
+
+This matters most for Minecraft sign-in. A sign-in token identifies the player, not the mod, so the `User-Agent` is how Urchin tells mods apart and can reach a mod's developer about a problem instead of blocking its players. Do not send a library default such as `Java/21` or `okhttp/4.12.0`.
 
 ## Rate limits
 
@@ -180,7 +206,7 @@ Errors are returned as JSON with a single `error` field:
 | Status | Meaning |
 | --- | --- |
 | 400 | The request is malformed, such as a bad parameter, body, or identifier. |
-| 401 | The API key is missing or unrecognized. |
+| 401 | The API key or sign-in token is missing, unrecognized, or expired. |
 | 403 | The key is locked, or your rank or permission is insufficient. |
 | 404 | No resource matches the request. |
 | 409 | The request conflicts with the current state, such as a tag the player already has. |

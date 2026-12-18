@@ -400,7 +400,7 @@ async fn compute_shared(data: &Data) -> Result<Shared> {
     ) = tokio::try_join!(
         boards.ranking(Leaderboard::Taggers, window.start, window.end),
         boards.ranking(Leaderboard::Requesters, window.start, window.end),
-        boards.ranking(Leaderboard::Voters, window.start, window.end),
+        wrapped.voter_ranking(window),
         boards.ranking(Leaderboard::AcceptedReviews, window.start, window.end),
         boards.ranking(Leaderboard::StaffResolutions, window.start, window.end),
         rules_and_votes,

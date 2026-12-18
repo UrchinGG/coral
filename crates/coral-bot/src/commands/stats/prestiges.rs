@@ -1,10 +1,20 @@
 use anyhow::Result;
 use serenity::all::*;
+use tokio::sync::OnceCell;
 
 use super::bedwars::cards::prestiges::{prestige_color_codes, render_prestiges};
-use super::encode_png;
+use super::{encode_png, render_blocking};
 use crate::framework::Data;
 use crate::utils::text;
+
+static PRESTIGES_PNG: OnceCell<Vec<u8>> = OnceCell::const_new();
+
+async fn prestiges_png() -> Result<&'static [u8]> {
+    let png = PRESTIGES_PNG
+        .get_or_try_init(|| render_blocking(|| encode_png(&render_prestiges())))
+        .await?;
+    Ok(png.as_slice())
+}
 
 pub fn register() -> CreateCommand<'static> {
     CreateCommand::new("prestiges").description("View Bed Wars star prestiges 100-10000")
@@ -14,7 +24,7 @@ pub fn register() -> CreateCommand<'static> {
 pub async fn run(ctx: &Context, command: &CommandInteraction, data: &Data) -> Result<()> {
     command.defer(&ctx.http).await?;
 
-    let png = encode_png(&render_prestiges())?;
+    let png = prestiges_png().await?;
 
     command
         .edit_response(

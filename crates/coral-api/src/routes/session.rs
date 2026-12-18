@@ -1,7 +1,7 @@
 use axum::extract::{Path, Query, State};
 use axum::routing::{get, patch};
 use axum::{Extension, Json, Router};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Datelike, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use utoipa::{IntoParams, ToSchema};
@@ -126,7 +126,7 @@ macro_rules! period_handler {
             description = "Returns the change in a player's stats since the start of the period: the latest snapshot diffed against the most recent snapshot at or before the period's reset. The `delta` is a recursive diff: unchanged fields are omitted, a changed numeric stat is the bare difference (new minus old, e.g. `50` or `-3`), and a field that appeared, disappeared, or changed non-numerically is `{ \"old\": <previous or null>, \"new\": <current or null> }`, with `old` null for a stat absent from the baseline snapshot. A player not snapshotted near the period's reset (e.g. one returning after a long absence) is diffed against an older, possibly partial snapshot, which can surface lifetime totals as `{ \"old\": null, \"new\": <total> }`.",
             params(PlayerQuery),
             responses((status = 200, body = SessionDeltaResponse), (status = 404, body = crate::error::ErrorResponse)),
-            tag = "Player",
+            tag = "Sessions",
             security(("api_key" = []))
         )]
         pub async fn $name(
@@ -154,7 +154,7 @@ period_handler!(session_yearly, Yearly, "/v3/player/sessions/yearly");
         (status = 403, body = crate::error::ErrorResponse),
         (status = 404, body = crate::error::ErrorResponse),
     ),
-    tag = "Player",
+    tag = "Sessions",
     security(("api_key" = []))
 )]
 pub async fn session_custom(
@@ -217,6 +217,7 @@ async fn delta_response(
     from: DateTime<Utc>,
 ) -> Result<Json<SessionDeltaResponse>, ApiError> {
     let (uuid, _) = player::resolve_identifier(state, player).await?;
+    let _permit = crate::heavy::reconstruction_permit().await?;
     let cache = CacheRepository::new(state.db.pool());
 
     let snapshot = cache
@@ -241,18 +242,21 @@ async fn delta_response(
     }))
 }
 
+const MAX_DURATION: Duration = Duration::days(365 * 1000);
+
 pub(crate) fn parse_duration(s: &str) -> Option<Duration> {
-    let (digits, unit) = s.split_at(s.len().checked_sub(1)?);
-    let n: i64 = digits.parse().ok()?;
+    let unit = s.chars().next_back()?;
+    let n: i64 = s[..s.len() - unit.len_utf8()].parse().ok()?;
     if n <= 0 {
         return None;
     }
-    match unit {
-        "h" => Some(Duration::hours(n)),
-        "d" => Some(Duration::days(n)),
-        "w" => Some(Duration::weeks(n)),
-        _ => None,
-    }
+    let duration = match unit {
+        'h' => Duration::try_hours(n)?,
+        'd' => Duration::try_days(n)?,
+        'w' => Duration::try_weeks(n)?,
+        _ => return None,
+    };
+    (duration <= MAX_DURATION).then_some(duration)
 }
 
 #[utoipa::path(
@@ -264,7 +268,7 @@ pub(crate) fn parse_duration(s: &str) -> Option<Duration> {
         (status = 200, body = MarkerListResponse),
         (status = 403, body = crate::error::ErrorResponse),
     ),
-    tag = "Player",
+    tag = "Sessions",
     security(("api_key" = []))
 )]
 pub async fn list_markers(
@@ -304,7 +308,7 @@ pub async fn list_markers(
         (status = 200, body = MarkerResponse),
         (status = 403, body = crate::error::ErrorResponse),
     ),
-    tag = "Player",
+    tag = "Sessions",
     security(("api_key" = []))
 )]
 pub async fn create_marker(
@@ -346,7 +350,7 @@ pub async fn create_marker(
         (status = 403, body = crate::error::ErrorResponse),
         (status = 404, body = crate::error::ErrorResponse),
     ),
-    tag = "Player",
+    tag = "Sessions",
     security(("api_key" = []))
 )]
 pub async fn rename_marker(
@@ -387,7 +391,7 @@ pub async fn rename_marker(
         (status = 403, body = crate::error::ErrorResponse),
         (status = 404, body = crate::error::ErrorResponse),
     ),
-    tag = "Player",
+    tag = "Sessions",
     security(("api_key" = []))
 )]
 pub async fn delete_marker(
@@ -426,7 +430,7 @@ pub async fn delete_marker(
         (status = 403, body = crate::error::ErrorResponse),
         (status = 404, body = crate::error::ErrorResponse),
     ),
-    tag = "Player",
+    tag = "Sessions",
     security(("api_key" = []))
 )]
 pub async fn list_snapshots(
@@ -533,13 +537,21 @@ fn is_unowned_duration_allowed(s: &str) -> bool {
 }
 
 pub(crate) fn parse_timestamp(s: &str) -> Result<DateTime<Utc>, ApiError> {
-    if let Ok(millis) = s.parse::<i64>() {
-        return DateTime::from_timestamp_millis(millis)
-            .ok_or_else(|| ApiError::BadRequest("invalid timestamp".into()));
+    let parsed = match s.parse::<i64>() {
+        Ok(millis) => DateTime::from_timestamp_millis(millis)
+            .ok_or_else(|| ApiError::BadRequest("invalid timestamp".into()))?,
+        Err(_) => DateTime::parse_from_rfc3339(s)
+            .map(|dt| dt.with_timezone(&Utc))
+            .map_err(|_| {
+                ApiError::BadRequest("timestamp must be unix millis or RFC 3339".into())
+            })?,
+    };
+    if !(1970..=9999).contains(&parsed.year()) {
+        return Err(ApiError::BadRequest(
+            "timestamp must be between 1970 and 9999".into(),
+        ));
     }
-    DateTime::parse_from_rfc3339(s)
-        .map(|dt| dt.with_timezone(&Utc))
-        .map_err(|_| ApiError::BadRequest("timestamp must be unix millis or RFC 3339".into()))
+    Ok(parsed)
 }
 
 fn validate_marker_name(name: &str) -> Result<(), ApiError> {
@@ -600,5 +612,60 @@ mod tests {
         assert!(!is_unowned_duration_allowed("1m"));
         assert!(!is_unowned_duration_allowed("-1h"));
         assert!(!is_unowned_duration_allowed("1.5d"));
+        assert!(!is_unowned_duration_allowed("5\u{e4}"));
+    }
+
+    #[test]
+    fn rejects_timestamps_outside_supported_years() {
+        assert!(parse_timestamp("0").is_ok());
+        assert!(parse_timestamp("2026-12-18T00:00:00Z").is_ok());
+        for s in [
+            "-1",
+            "8210298412799999",
+            "-8210298412799999",
+            "+10000-01-01T00:00:00Z",
+        ] {
+            assert!(parse_timestamp(s).is_err(), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn parses_durations() {
+        assert_eq!(parse_duration("48h"), Some(Duration::hours(48)));
+        assert_eq!(parse_duration("10d"), Some(Duration::days(10)));
+        assert_eq!(parse_duration("2w"), Some(Duration::weeks(2)));
+    }
+
+    #[test]
+    fn rejects_malformed_durations_without_panicking() {
+        for s in [
+            "",
+            "h",
+            "0h",
+            "-1h",
+            "1m",
+            "1.5d",
+            "5\u{e4}",
+            "\u{e4}",
+            "5\u{1f600}",
+            "\u{e4}h",
+        ] {
+            assert_eq!(parse_duration(s), None, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_durations_that_would_overflow_dates() {
+        for s in [
+            "9223372036854775807h",
+            "9223372036854775807d",
+            "9223372036854775807w",
+            "999999999w",
+        ] {
+            assert_eq!(parse_duration(s), None, "{s:?}");
+        }
+        let longest = parse_duration("52000w").unwrap();
+        let now = Utc::now();
+        let _ = (now - longest, now + longest);
     }
 }

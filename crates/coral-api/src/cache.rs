@@ -2,6 +2,7 @@ use chrono::{DateTime, Duration, Utc};
 use clients::{ClientError, HypixelClient};
 use coral_redis::hypixel_calls::Caller;
 use coral_redis::minute_history::{CHANGED_SNAPSHOTS, FIRST_SNAPSHOTS, SNAPSHOT_HISTORY};
+use coral_redis::waste::Reason;
 use database::{CacheRepository, GuildCacheRepository, GuildCurrentRepository, SnapshotResult};
 use redis::aio::ConnectionManager;
 use reqlog::current_caller;
@@ -21,6 +22,8 @@ const REFRESH_CLAIM: Duration = Duration::seconds(30);
 const NOT_ON_HYPIXEL_FRESH: Duration = Duration::hours(1);
 const REFRESH_CLAIM_PREFIX: &str = "refresh:claim:";
 
+const MAX_CACHE_AGE: Duration = Duration::days(365 * 100);
+
 pub fn parse_cache_age(raw: &str) -> Result<Duration, ApiError> {
     let invalid = || {
         ApiError::BadRequest(
@@ -28,23 +31,27 @@ pub fn parse_cache_age(raw: &str) -> Result<Duration, ApiError> {
         )
     };
     let raw = raw.trim();
-    if let Ok(secs) = raw.parse::<i64>() {
-        return (secs >= 0)
-            .then(|| Duration::seconds(secs))
-            .ok_or_else(invalid);
-    }
-    let (value, unit) = raw.split_at(raw.len().checked_sub(1).ok_or_else(invalid)?);
-    let n: i64 = value.parse().map_err(|_| invalid())?;
+    let (n, unit) = match raw.parse::<i64>() {
+        Ok(secs) => (secs, 's'),
+        Err(_) => {
+            let unit = raw.chars().next_back().ok_or_else(invalid)?;
+            let n = raw[..raw.len() - unit.len_utf8()]
+                .parse::<i64>()
+                .map_err(|_| invalid())?;
+            (n, unit)
+        }
+    };
     if n < 0 {
         return Err(invalid());
     }
-    match unit {
-        "s" => Ok(Duration::seconds(n)),
-        "m" => Ok(Duration::minutes(n)),
-        "h" => Ok(Duration::hours(n)),
-        "d" => Ok(Duration::days(n)),
-        _ => Err(invalid()),
-    }
+    let age = match unit {
+        's' => Duration::try_seconds(n),
+        'm' => Duration::try_minutes(n),
+        'h' => Duration::try_hours(n),
+        'd' => Duration::try_days(n),
+        _ => return Err(invalid()),
+    };
+    Ok(age.map_or(MAX_CACHE_AGE, |age| age.min(MAX_CACHE_AGE)))
 }
 
 pub fn spawn_guild_refresh(state: &AppState, uuid: &str) {
@@ -127,15 +134,15 @@ pub fn spawn_background_refresh(state: &AppState, uuid: &str) {
         let wasted = match fetched.value {
             Some(data) => {
                 let stored = store_player_snapshot(&state, &uuid, &data, None).await;
-                wasted_on_offline_player(&data, stored)
+                wasted_on_offline_player(&data, stored).then_some(Reason::Refresh)
             }
             None => {
                 hold_refresh(&state, &uuid, NOT_ON_HYPIXEL_FRESH).await;
-                true
+                Some(Reason::Unknown)
             }
         };
-        if wasted {
-            charge_wasted_call(&state, personal_key).await;
+        if let Some(reason) = wasted {
+            charge_wasted_call(&state, personal_key, reason, &uuid).await;
         }
     });
 }
@@ -152,7 +159,7 @@ pub fn spawn_snapshot_store(
     tokio::spawn(async move {
         let stored = store_player_snapshot(&state, &uuid, &data, username.as_deref()).await;
         if wasted_on_offline_player(&data, stored) {
-            charge_wasted_call(&state, personal_key).await;
+            charge_wasted_call(&state, personal_key, Reason::Lookup, &uuid).await;
         }
     });
 }
@@ -390,5 +397,42 @@ mod tests {
             counts,
             HashMap::from([("f9".to_string(), 1), ("d9".to_string(), 1)])
         );
+    }
+
+    #[test]
+    fn parses_cache_ages() {
+        assert_eq!(parse_cache_age("90").unwrap(), Duration::seconds(90));
+        assert_eq!(parse_cache_age("30s").unwrap(), Duration::seconds(30));
+        assert_eq!(parse_cache_age("5m").unwrap(), Duration::minutes(5));
+        assert_eq!(parse_cache_age(" 1h ").unwrap(), Duration::hours(1));
+        assert_eq!(parse_cache_age("2d").unwrap(), Duration::days(2));
+    }
+
+    #[test]
+    fn rejects_malformed_cache_ages_without_panicking() {
+        for raw in [
+            "",
+            "s",
+            "-1",
+            "-1h",
+            "1w",
+            "1.5h",
+            "5\u{e4}",
+            "\u{e4}",
+            "5\u{1f600}",
+        ] {
+            assert!(parse_cache_age(raw).is_err(), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn caps_huge_cache_ages() {
+        for raw in [
+            "9223372036854775807",
+            "9223372036854775807s",
+            "99999999999999d",
+        ] {
+            assert_eq!(parse_cache_age(raw).unwrap(), MAX_CACHE_AGE, "{raw:?}");
+        }
     }
 }

@@ -16,6 +16,7 @@ mod history;
 mod leaderboards;
 mod members;
 mod minecraft_blocks;
+mod minecraft_clients;
 mod periods;
 mod plugin_registry;
 mod pool;
@@ -59,6 +60,7 @@ pub use guild_subscriptions::{GuildSubscription, GuildSubscriptionRepository};
 pub use leaderboards::{Leaderboard, LeaderboardRepository, LeaderboardRow};
 pub use members::{Member, MemberRepository, ReviewCounterDelta};
 pub use minecraft_blocks::{MinecraftBlock, MinecraftBlockRepository};
+pub use minecraft_clients::{CLIENT_RETENTION_DAYS, MinecraftClient, MinecraftClientRepository};
 pub use periods::{Period, to_eastern, yearly_reset};
 pub use plugin_registry::{
     DisabledEntry, InstalledWithLatest, NewPlugin, NewRelease, OwnedPluginSummary, Plugin,

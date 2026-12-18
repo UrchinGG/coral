@@ -51,7 +51,7 @@ pub async fn challenge(
         &state,
         &format!(
             "mcchallenge:{}",
-            client_ip(&headers).map_or_else(|| "unknown".into(), |ip| ip.to_string())
+            crate::reqlog::limit_key(client_ip(&headers))
         ),
         CHALLENGES_PER_IP,
     )

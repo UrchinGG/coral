@@ -8,7 +8,7 @@ use database::permissions;
 
 use crate::auth::DeveloperKeyAuth;
 use crate::error::ApiError;
-use crate::routes::player::player_display_name;
+use crate::routes::player::{player_display_name, stored_display_name};
 use crate::state::AppState;
 
 #[derive(Serialize, ToSchema)]
@@ -49,7 +49,10 @@ pub async fn resolve_player(
         dev.require(permissions::PLAYER_DATA)?;
     }
     let id = state.mojang.resolve(&identifier).await?;
-    let displayname = player_display_name(&state, &id.uuid).await;
+    let displayname = match dev_auth {
+        Some(_) => stored_display_name(&state, &id.uuid).await,
+        None => player_display_name(&state, &id.uuid).await,
+    };
     Ok(Json(ResolveResponse {
         uuid: id.uuid,
         username: id.username,

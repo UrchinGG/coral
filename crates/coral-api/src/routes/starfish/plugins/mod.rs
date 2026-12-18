@@ -30,7 +30,14 @@ pub async fn backfill_release_content_hashes(db: std::sync::Arc<database::Databa
     };
 
     for (release_id, zip_bytes) in releases {
-        match content_hash::compute_content_sha256(&zip_bytes) {
+        let hashed =
+            tokio::task::spawn_blocking(move || content_hash::compute_content_sha256(&zip_bytes))
+                .await;
+        let Ok(hashed) = hashed else {
+            tracing::warn!("content hash compute panicked for release {release_id}");
+            continue;
+        };
+        match hashed {
             Ok(hash) => match repo.set_release_content_hash(release_id, &hash).await {
                 Ok(()) => tracing::info!("backfilled content hash for release {release_id}"),
                 Err(e) => {

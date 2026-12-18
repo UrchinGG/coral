@@ -7,6 +7,7 @@ use flate2::write::ZlibEncoder;
 
 use crate::codec::{PacketRead, PacketWrite, var_int_len};
 use crate::error::{ProtocolError, Result};
+use crate::io::MAX_PACKET_SIZE;
 
 const COMPRESSION_LEVEL: u32 = 1;
 
@@ -60,7 +61,12 @@ impl CompressionHandler {
             let packet_id = data.read_var_int()?;
             Ok((packet_id, data))
         } else {
-            let mut body = Bytes::from(decompress(&data, uncompressed_size as usize)?);
+            let declared = usize::try_from(uncompressed_size)
+                .map_err(|_| ProtocolError::Compression("negative uncompressed size".into()))?;
+            if declared > MAX_PACKET_SIZE {
+                return Err(ProtocolError::PacketTooLarge(declared));
+            }
+            let mut body = Bytes::from(decompress(&data, declared)?);
             let packet_id = body.read_var_int()?;
             Ok((packet_id, body))
         }
@@ -101,6 +107,17 @@ mod tests {
         let original = b"Hello, Minecraft! This is some test data that should compress well.";
         let compressed = compress(original).unwrap();
         assert_eq!(decompress(&compressed, 1024).unwrap(), original);
+    }
+
+    #[test]
+    fn decompress_rejects_negative_and_oversized_declared_sizes() {
+        let handler = CompressionHandler::new(0);
+        for declared in [-1, (MAX_PACKET_SIZE + 1) as i32] {
+            let mut buf = BytesMut::new();
+            buf.write_var_int(declared);
+            buf.put_slice(&compress(b"\x00data").unwrap());
+            assert!(handler.decompress_packet(buf.freeze()).is_err());
+        }
     }
 
     #[test]

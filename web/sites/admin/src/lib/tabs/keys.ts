@@ -1,6 +1,7 @@
 import { el, panel, row } from "@/lib/dom";
 import { FORMATS, titleCase } from "@/lib/format";
 import { day } from "@/lib/time";
+import { chargeRows, type Charges } from "@/lib/waste";
 
 const LABEL_MAX_CHARS = 64;
 const MAX_RATE_LIMIT = 100_000;
@@ -40,6 +41,7 @@ export interface WasteStanding {
   strikes: number;
   blocked_until: string | null;
   hypixel_calls: HypixelCalls[];
+  charges: Charges;
 }
 
 export interface Budget {
@@ -193,6 +195,7 @@ export function blocksPanel(state: BlockState, change: Change) {
         textContent: `last ${waste.peak_days} days`,
       }),
     ),
+    ...chargeRows(waste.charges, `in ${waste.charges.days} days`),
     ...(waste.strikes > 0
       ? [
           row(
