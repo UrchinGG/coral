@@ -136,7 +136,7 @@ async fn authorize_developer_or_internal(
         return Ok(());
     }
 
-    match authenticate_key(state, api_key).await? {
+    match authenticate_key(state, api_key, crate::reqlog::client_ip(request.headers())).await? {
         AuthResult::Personal(_) => Err(StatusCode::FORBIDDEN.into()),
         AuthResult::Developer(member, permissions) => {
             request.extensions_mut().insert(AuthenticatedMember(member));
@@ -186,7 +186,8 @@ pub async fn require_moderator(
     next: Next,
 ) -> Result<Response, KeyRefusal> {
     let api_key = extract_api_key(&request).ok_or(StatusCode::UNAUTHORIZED)?;
-    let member = match authenticate_key(&state, &api_key).await? {
+    let client = crate::reqlog::client_ip(request.headers());
+    let member = match authenticate_key(&state, &api_key, client).await? {
         AuthResult::Personal(member) => member,
         AuthResult::Developer(member, permissions) => {
             require_tag_permission(permissions)?;
@@ -251,7 +252,7 @@ async fn authorize_with_key(
         return Ok(());
     }
 
-    match authenticate_key(state, api_key).await? {
+    match authenticate_key(state, api_key, crate::reqlog::client_ip(request.headers())).await? {
         AuthResult::Personal(member) => {
             request.extensions_mut().insert(AuthenticatedMember(member));
         }
@@ -410,7 +411,8 @@ fn verify_attestation(
     session_token: &str,
     attestation: &PluginAttestation,
 ) -> Result<(), ApiError> {
-    if (Utc::now().timestamp() - attestation.timestamp).abs() > ATTEST_MAX_SKEW_SECS {
+    if Utc::now().timestamp().abs_diff(attestation.timestamp) > ATTEST_MAX_SKEW_SECS.unsigned_abs()
+    {
         return Err(ApiError::Unauthorized("attestation expired".into()));
     }
 
@@ -560,7 +562,56 @@ fn session_header(request: &Request, name: &str) -> Option<String> {
     request.headers().get(name)?.to_str().ok().map(String::from)
 }
 
-async fn authenticate_key(state: &AppState, api_key: &str) -> Result<AuthResult, KeyRefusal> {
+const MAX_API_KEY_LEN: usize = 128;
+const INVALID_KEY_PREFIX: &str = "auth:invalid:";
+const INVALID_KEY_WINDOW_SECS: i64 = 300;
+const INVALID_KEYS_PER_WINDOW: i64 = 60;
+
+fn is_plausible_api_key(api_key: &str) -> bool {
+    (1..=MAX_API_KEY_LEN).contains(&api_key.len()) && api_key.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn invalid_key_bucket(client: Option<std::net::IpAddr>) -> String {
+    let client = client.map_or_else(|| "unknown".to_string(), |ip| ip.to_string());
+    format!("{INVALID_KEY_PREFIX}{client}")
+}
+
+async fn too_many_invalid_keys(state: &AppState, client: Option<std::net::IpAddr>) -> bool {
+    use redis::AsyncCommands;
+    state
+        .redis
+        .connection()
+        .get::<_, Option<i64>>(invalid_key_bucket(client))
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|count| count >= INVALID_KEYS_PER_WINDOW)
+}
+
+async fn refuse_invalid_key(state: &AppState, client: Option<std::net::IpAddr>) -> KeyRefusal {
+    use redis::AsyncCommands;
+    record_caller(Caller::anonymous(KeyKind::Invalid));
+    let bucket = invalid_key_bucket(client);
+    let mut redis = state.redis.connection();
+    if let Ok(1) = redis.incr::<_, _, i64>(&bucket, 1).await {
+        let _: Result<(), _> = redis.expire(&bucket, INVALID_KEY_WINDOW_SECS).await;
+    }
+    StatusCode::UNAUTHORIZED.into()
+}
+
+async fn authenticate_key(
+    state: &AppState,
+    api_key: &str,
+    client: Option<std::net::IpAddr>,
+) -> Result<AuthResult, KeyRefusal> {
+    if too_many_invalid_keys(state, client).await {
+        record_caller(Caller::anonymous(KeyKind::Invalid));
+        record_cause(Cause::CallerLimit);
+        return Err(StatusCode::TOO_MANY_REQUESTS.into());
+    }
+    if !is_plausible_api_key(api_key) {
+        return Err(refuse_invalid_key(state, client).await);
+    }
     if let Some(member) = remembered_block(state, api_key).await {
         record_caller(Caller::member(KeyKind::Personal, member));
         record_outcome(WASTING_HYPIXEL_CALLS);
@@ -617,8 +668,7 @@ async fn authenticate_key(state: &AppState, api_key: &str) -> Result<AuthResult,
         return Ok(AuthResult::Developer(member, dev_key.permissions));
     }
 
-    record_caller(Caller::anonymous(KeyKind::Invalid));
-    Err(StatusCode::UNAUTHORIZED.into())
+    Err(refuse_invalid_key(state, client).await)
 }
 
 async fn refuse_wasteful_key(

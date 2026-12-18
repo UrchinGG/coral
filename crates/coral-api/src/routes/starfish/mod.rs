@@ -30,7 +30,8 @@ pub(crate) fn require_starfish(state: &AppState) -> Result<Arc<StarfishConfig>, 
 }
 
 pub(crate) async fn rate_limit(state: &AppState, key: &str, limit: i64) -> Result<(), ApiError> {
-    match state.rate_limiter.check_and_record(key, limit).await {
+    let key = bounded_key(key);
+    match state.rate_limiter.check_and_record(&key, limit).await {
         Ok(result) if crate::rate_limit_headers::admit(result) => Ok(()),
         Ok(_) => Err(ApiError::RateLimited),
         Err(e) => {
@@ -39,6 +40,19 @@ pub(crate) async fn rate_limit(state: &AppState, key: &str, limit: i64) -> Resul
             Ok(())
         }
     }
+}
+
+fn bounded_key(key: &str) -> std::borrow::Cow<'_, str> {
+    use sha2::{Digest, Sha256};
+    const MAX_KEY_LEN: usize = 128;
+    if key.len() <= MAX_KEY_LEN {
+        return key.into();
+    }
+    format!("sf:hashed:{}", hex::encode(Sha256::digest(key.as_bytes()))).into()
+}
+
+pub(crate) fn is_session_token(token: &str) -> bool {
+    token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 pub(crate) fn is_owner(discord_id: i64) -> bool {
@@ -66,18 +80,52 @@ pub(crate) fn require_owner(
 
 pub(crate) async fn resolve_discord_user(
     state: &AppState,
+    headers: &axum::http::HeaderMap,
     bearer_token: &str,
 ) -> Result<Option<database::starfish::StarfishUser>, ApiError> {
-    let discord_user = auth::fetch_discord_user(bearer_token).await?;
-    let discord_id: i64 = discord_user
-        .id
-        .parse()
-        .map_err(|_| ApiError::Internal("Invalid Discord ID".into()))?;
+    let discord_id = bearer_discord_id(state, headers, bearer_token).await?;
 
     database::StarfishRepository::new(state.db.pool())
         .get_user_by_discord_id(discord_id)
         .await
         .map_err(Into::into)
+}
+
+const BEARER_CACHE_TTL_SECS: u64 = 300;
+const INVALID_BEARER: &str = "invalid";
+
+async fn bearer_discord_id(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    bearer_token: &str,
+) -> Result<i64, ApiError> {
+    use redis::AsyncCommands;
+    use sha2::{Digest, Sha256};
+
+    let invalid = || ApiError::Unauthorized("Invalid Discord token".into());
+    let cache_key = format!(
+        "sf:bearer:{}",
+        hex::encode(Sha256::digest(bearer_token.as_bytes()))
+    );
+    let mut redis = state.redis.connection();
+    if let Ok(Some(cached)) = redis.get::<_, Option<String>>(&cache_key).await {
+        return cached.parse().map_err(|_| invalid());
+    }
+
+    let ip = crate::reqlog::client_ip(headers)
+        .map_or_else(|| "unknown".to_string(), |ip| ip.to_string());
+    rate_limit(state, &format!("sf:bearer-lookup:{ip}"), 30).await?;
+
+    let discord_id = match auth::fetch_discord_user(bearer_token).await {
+        Ok(user) => user.id.parse::<i64>().ok(),
+        Err(ApiError::Unauthorized(_)) => None,
+        Err(e) => return Err(e),
+    };
+    let cached = discord_id.map_or_else(|| INVALID_BEARER.to_string(), |id| id.to_string());
+    let _: Result<(), _> = redis
+        .set_ex(&cache_key, cached, BEARER_CACHE_TTL_SECS)
+        .await;
+    discord_id.ok_or_else(invalid)
 }
 
 pub fn router(state: AppState) -> Router<AppState> {

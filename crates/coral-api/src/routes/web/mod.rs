@@ -85,9 +85,13 @@ pub fn router() -> Router<AppState> {
 
 async fn sign_in(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(query): Query<SignInQuery>,
 ) -> Result<Response, ApiError> {
     let config = require_starfish(&state)?;
+    let ip = crate::reqlog::client_ip(&headers)
+        .map_or_else(|| "unknown".to_string(), |ip| ip.to_string());
+    crate::routes::starfish::rate_limit(&state, &format!("web:signin:{ip}"), 30).await?;
     let nonce = session::random_token();
     let return_to = session::return_address(query.return_to.as_deref());
     session::start_sign_in(&state, &nonce, &return_to).await?;
@@ -200,7 +204,7 @@ async fn start_session(state: &AppState, code: Option<&str>) -> Result<String, A
 }
 
 async fn discord_user(config: &StarfishConfig, code: &str) -> Result<DiscordUser, ApiError> {
-    let http = reqwest::Client::new();
+    let http = crate::http::client();
     let token: DiscordToken = http
         .post(DISCORD_TOKEN)
         .form(&[

@@ -23,6 +23,9 @@ pub use reqlog::RequestLog;
 
 use crate::state::AppState;
 
+const MAX_PATH_BYTES: usize = 1024;
+const MAX_QUERY_BYTES: usize = 2048;
+const MAX_USER_AGENT_BYTES: usize = 512;
 const HEALTH_PATH: &str = "/health";
 const REQUEST_ID_HEADER: &str = "x-request-id";
 const API_KEY_HEADER: &str = "x-api-key";
@@ -137,16 +140,17 @@ impl RequestFacts {
         let key = api_key(request);
         Self {
             method: request.method().as_str().to_owned(),
-            path: request.uri().path().to_owned(),
+            path: bounded(request.uri().path(), MAX_PATH_BYTES),
             route: request
                 .extensions()
                 .get::<MatchedPath>()
                 .map(|matched| matched.as_str().to_owned()),
-            query: request.uri().query().map(str::to_owned),
+            query: request.uri().query().map(|q| bounded(q, MAX_QUERY_BYTES)),
             client: Client {
                 ip: client_ip(headers),
                 country: header_text(headers, COUNTRY_HEADER),
-                user_agent: header_text(headers, USER_AGENT_HEADER),
+                user_agent: header_text(headers, USER_AGENT_HEADER)
+                    .map(|agent| bounded(&agent, MAX_USER_AGENT_BYTES)),
                 key_prefix: key
                     .as_deref()
                     .map(|key| key.chars().take(KEY_PREFIX_CHARS).collect()),
@@ -269,6 +273,10 @@ async fn capture_error_body(response: Response) -> (Response, Option<String>) {
             (Response::from_parts(parts, Body::empty()), None)
         }
     }
+}
+
+fn bounded(text: &str, limit: usize) -> String {
+    text[..text.floor_char_boundary(limit)].to_owned()
 }
 
 fn header_json(headers: &HeaderMap) -> Value {

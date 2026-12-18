@@ -72,7 +72,7 @@ pub struct ReleaseInfo {
     pub platforms: HashMap<String, PlatformAsset>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(super) struct GitHubRelease {
     pub(super) tag_name: String,
     name: Option<String>,
@@ -83,7 +83,7 @@ pub(super) struct GitHubRelease {
     assets: Vec<GitHubAsset>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct GitHubAsset {
     name: String,
     size: u64,
@@ -206,7 +206,7 @@ async fn download_latest(
             .ok_or_else(|| ApiError::NotFound(format!("No {platform:?} asset in release")))?
     };
 
-    let response = reqwest::Client::new()
+    let response = crate::http::streaming_client()
         .get(&asset.url)
         .bearer_auth(&config.github_token)
         .header("Accept", "application/octet-stream")
@@ -221,21 +221,19 @@ async fn download_latest(
         ));
     }
 
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|e| ApiError::Upstream(format!("Failed to download release: {e}")))?;
-
-    Ok(Response::builder()
+    let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .header(
             header::CONTENT_DISPOSITION,
             format!("attachment; filename=\"{}\"", asset.name),
-        )
-        .header(header::CONTENT_LENGTH, bytes.len())
-        .body(Body::from(bytes.to_vec()))
-        .map_err(|e| ApiError::Internal(format!("Failed to build response: {e}")))?)
+        );
+    if let Some(length) = response.content_length() {
+        builder = builder.header(header::CONTENT_LENGTH, length);
+    }
+    builder
+        .body(Body::from_stream(response.bytes_stream()))
+        .map_err(|e| ApiError::Internal(format!("Failed to build response: {e}")))
 }
 
 /// The desktop app authenticates with its starfish session headers, the Urchin sites with
@@ -266,7 +264,7 @@ async fn authorize_download(
         .or(query.token.as_deref())
         .ok_or_else(|| ApiError::Unauthorized("Missing authorization".into()))?;
 
-    require_license(super::resolve_discord_user(state, discord_token).await?)
+    require_license(super::resolve_discord_user(state, headers, discord_token).await?)
 }
 
 fn require_license(user: Option<StarfishUser>) -> Result<(), ApiError> {
@@ -313,10 +311,28 @@ pub(super) async fn fetch_latest_release(
         .ok_or_else(|| ApiError::NotFound("No releases found".into()))
 }
 
+const RELEASES_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+type CachedReleases = Option<(std::time::Instant, Vec<GitHubRelease>)>;
+
+static RELEASES: tokio::sync::Mutex<CachedReleases> = tokio::sync::Mutex::const_new(None);
+
 async fn fetch_releases(config: &StarfishConfig) -> Result<Vec<GitHubRelease>, ApiError> {
+    let mut cached = RELEASES.lock().await;
+    if let Some((fetched_at, releases)) = cached.as_ref()
+        && fetched_at.elapsed() < RELEASES_CACHE_TTL
+    {
+        return Ok(releases.clone());
+    }
+    let releases = fetch_releases_uncached(config).await?;
+    *cached = Some((std::time::Instant::now(), releases.clone()));
+    Ok(releases)
+}
+
+async fn fetch_releases_uncached(config: &StarfishConfig) -> Result<Vec<GitHubRelease>, ApiError> {
     let url = format!("{GITHUB_API_URL}/repos/{}/releases", config.github_repo);
 
-    let response = reqwest::Client::new()
+    let response = crate::http::client()
         .get(&url)
         .bearer_auth(&config.github_token)
         .header("Accept", "application/vnd.github+json")

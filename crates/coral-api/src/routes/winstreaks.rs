@@ -77,6 +77,7 @@ pub async fn player_winstreaks(
 ) -> Result<Json<WinstreakResponse>, ApiError> {
     let (uuid, _) = player::resolve_identifier(&state, &query.player).await?;
 
+    let _permit = crate::heavy::reconstruction_permit().await?;
     let snapshots = CacheRepository::new(state.db.pool())
         .get_all_snapshots_mapped(&uuid, extract_winstreak_snapshot)
         .await?;

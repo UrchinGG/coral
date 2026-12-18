@@ -46,6 +46,15 @@ fn session_router(state: AppState) -> Router<AppState> {
         ))
 }
 
+async fn rate_limit_client(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+) -> Result<(), ApiError> {
+    let ip = crate::reqlog::client_ip(headers)
+        .map_or_else(|| "unknown".to_string(), |ip| ip.to_string());
+    rate_limit(state, &format!("sf:auth-ip:{ip}"), 30).await
+}
+
 pub fn validate_hwid(hwid: &str) -> Result<(), ApiError> {
     if hwid.len() != HWID_LEN {
         return Err(ApiError::BadRequest("Invalid HWID format".into()));
@@ -83,13 +92,15 @@ struct DiscordDeviceCodeResponse {
 
 async fn request_device_code(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<DeviceCodeRequest>,
 ) -> Result<Json<DeviceCodeResponse>, ApiError> {
     let config = require_starfish(&state)?;
     validate_hwid(&req.hwid)?;
+    rate_limit_client(&state, &headers).await?;
     rate_limit(&state, &format!("sf:auth:{}", req.hwid), 10).await?;
 
-    let response = reqwest::Client::new()
+    let response = crate::http::client()
         .post(DISCORD_DEVICE_AUTH_URL)
         .basic_auth(
             &config.discord_client_id,
@@ -258,6 +269,7 @@ async fn poll_for_token(
     Json(req): Json<PollRequest>,
 ) -> Result<Json<PollResponse>, ApiError> {
     let config = require_starfish(&state)?;
+    validate_hwid(&req.hwid)?;
     rate_limit(&state, &format!("sf:poll:{}", req.hwid), 30).await?;
     let repo = StarfishRepository::new(state.db.pool());
 
@@ -276,7 +288,7 @@ async fn poll_for_token(
         }));
     }
 
-    let response = reqwest::Client::new()
+    let response = crate::http::client()
         .post(DISCORD_TOKEN_URL)
         .form(&[
             ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
@@ -334,15 +346,17 @@ pub struct OAuthCallbackRequest {
 
 async fn oauth_callback(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<OAuthCallbackRequest>,
 ) -> Result<Json<PollResponse>, ApiError> {
     let config = require_starfish(&state)?;
     validate_hwid(&req.hwid)?;
+    rate_limit_client(&state, &headers).await?;
     rate_limit(&state, &format!("sf:auth:{}", req.hwid), 10).await?;
 
     let redirect_uri = format!("http://localhost:{}/callback", req.redirect_port);
 
-    let response = reqwest::Client::new()
+    let response = crate::http::client()
         .post(DISCORD_TOKEN_URL)
         .form(&[
             ("grant_type", "authorization_code"),
@@ -384,7 +398,7 @@ async fn oauth_callback(
 }
 
 pub async fn fetch_discord_user(access_token: &str) -> Result<DiscordUser, ApiError> {
-    let response = reqwest::Client::new()
+    let response = crate::http::client()
         .get(DISCORD_USER_URL)
         .bearer_auth(access_token)
         .send()

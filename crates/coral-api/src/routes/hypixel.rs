@@ -18,6 +18,8 @@ use crate::{
 
 use super::player::{PlayerData, pick_identifier, resolve_identifier, resolve_player_data};
 
+const MAX_GUILD_NAME_CHARS: usize = 32;
+
 #[derive(Deserialize)]
 pub(crate) struct PlayerQuery {
     pub player: Option<String>,
@@ -156,6 +158,11 @@ pub async fn guild(
         query.name.as_deref(),
     ) {
         (Some(id), _, _) => {
+            if id.len() != 24 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(ApiError::BadRequest(
+                    "'id' must be a 24-character hex guild id".into(),
+                ));
+            }
             serve_guild(
                 max_cache_age,
                 current.get(id).await?,
@@ -177,6 +184,11 @@ pub async fn guild(
             .await?
         }
         (_, _, Some(name)) => {
+            if name.is_empty() || name.chars().count() > MAX_GUILD_NAME_CHARS {
+                return Err(ApiError::BadRequest(format!(
+                    "'name' must be 1-{MAX_GUILD_NAME_CHARS} characters"
+                )));
+            }
             serve_guild(
                 max_cache_age,
                 current.get_by_name(name).await?,

@@ -179,14 +179,10 @@ pub(crate) async fn player_display_name(state: &AppState, uuid: &str) -> Option<
         .and_then(format_display_name)
 }
 
-async fn stored_display_name(state: &AppState, uuid: &str) -> Option<String> {
-    match cached_display_name(state, uuid).await {
-        Some(name) => {
-            spawn_background_refresh(state, uuid);
-            Some(name)
-        }
-        None => player_display_name(state, uuid).await,
-    }
+pub(crate) async fn stored_display_name(state: &AppState, uuid: &str) -> Option<String> {
+    let name = cached_display_name(state, uuid).await;
+    spawn_background_refresh(state, uuid);
+    name
 }
 
 pub(crate) async fn cached_display_name(state: &AppState, uuid: &str) -> Option<String> {
@@ -360,15 +356,7 @@ pub async fn player_skin(
         .await
         .ok_or_else(|| ApiError::NotFound("skin not found".into()))?;
 
-    let mut buf = Cursor::new(Vec::new());
-    skin.data
-        .write_to(&mut buf, image::ImageFormat::Png)
-        .map_err(|e| ApiError::Internal(format!("failed to encode png: {e}")))?;
-    Ok((
-        [(header::CONTENT_TYPE, "image/png")],
-        Body::from(buf.into_inner()),
-    )
-        .into_response())
+    png_response(skin.data).await
 }
 
 #[utoipa::path(
@@ -452,13 +440,18 @@ pub async fn player_body(
         .ok_or_else(|| ApiError::NotFound("skin not found".into()))?
         .data;
 
-    let mut buf = Cursor::new(Vec::new());
-    image
-        .write_to(&mut buf, image::ImageFormat::Png)
-        .map_err(|e| ApiError::Internal(format!("failed to encode png: {e}")))?;
-    Ok((
-        [(header::CONTENT_TYPE, "image/png")],
-        Body::from(buf.into_inner()),
-    )
-        .into_response())
+    png_response(image).await
+}
+
+async fn png_response(image: image::DynamicImage) -> Result<Response, ApiError> {
+    let png = tokio::task::spawn_blocking(move || {
+        let mut buf = Cursor::new(Vec::new());
+        image
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .map(|()| buf.into_inner())
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("png encoding failed: {e}")))?
+    .map_err(|e| ApiError::Internal(format!("failed to encode png: {e}")))?;
+    Ok(([(header::CONTENT_TYPE, "image/png")], Body::from(png)).into_response())
 }

@@ -1,7 +1,7 @@
 use axum::extract::{Path, Query, State};
 use axum::routing::{get, patch};
 use axum::{Extension, Json, Router};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Datelike, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use utoipa::{IntoParams, ToSchema};
@@ -536,13 +536,21 @@ fn is_unowned_duration_allowed(s: &str) -> bool {
 }
 
 pub(crate) fn parse_timestamp(s: &str) -> Result<DateTime<Utc>, ApiError> {
-    if let Ok(millis) = s.parse::<i64>() {
-        return DateTime::from_timestamp_millis(millis)
-            .ok_or_else(|| ApiError::BadRequest("invalid timestamp".into()));
+    let parsed = match s.parse::<i64>() {
+        Ok(millis) => DateTime::from_timestamp_millis(millis)
+            .ok_or_else(|| ApiError::BadRequest("invalid timestamp".into()))?,
+        Err(_) => DateTime::parse_from_rfc3339(s)
+            .map(|dt| dt.with_timezone(&Utc))
+            .map_err(|_| {
+                ApiError::BadRequest("timestamp must be unix millis or RFC 3339".into())
+            })?,
+    };
+    if !(1970..=9999).contains(&parsed.year()) {
+        return Err(ApiError::BadRequest(
+            "timestamp must be between 1970 and 9999".into(),
+        ));
     }
-    DateTime::parse_from_rfc3339(s)
-        .map(|dt| dt.with_timezone(&Utc))
-        .map_err(|_| ApiError::BadRequest("timestamp must be unix millis or RFC 3339".into()))
+    Ok(parsed)
 }
 
 fn validate_marker_name(name: &str) -> Result<(), ApiError> {
@@ -604,6 +612,20 @@ mod tests {
         assert!(!is_unowned_duration_allowed("-1h"));
         assert!(!is_unowned_duration_allowed("1.5d"));
         assert!(!is_unowned_duration_allowed("5\u{e4}"));
+    }
+
+    #[test]
+    fn rejects_timestamps_outside_supported_years() {
+        assert!(parse_timestamp("0").is_ok());
+        assert!(parse_timestamp("2026-12-18T00:00:00Z").is_ok());
+        for s in [
+            "-1",
+            "8210298412799999",
+            "-8210298412799999",
+            "+10000-01-01T00:00:00Z",
+        ] {
+            assert!(parse_timestamp(s).is_err(), "{s:?}");
+        }
     }
 
     #[test]
