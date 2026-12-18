@@ -127,7 +127,13 @@ jobs:
           mv -T "$staging" "$ADMIN_SITES/$key" 2>/dev/null || rm -rf "$staging"
           ls -1td "$ADMIN_SITES"/*/ | tail -n +11 | xargs -r rm -rf
       - name: Install cargo-nextest if the runner lacks it
-        run: command -v cargo-nextest >/dev/null || flock -x "$RUST_LOCK" cargo install cargo-nextest --version 0.9.154 --locked
+        run: |
+          cargo nextest --version 2>/dev/null | grep -q "^cargo-nextest 0.9.154 " && exit 0
+          staging=$(mktemp -d)
+          curl -fsSL https://get.nexte.st/0.9.154/linux | tar -xz -C "$staging"
+          install -m 755 "$staging/cargo-nextest" "$CARGO_HOME/bin/.cargo-nextest.$$"
+          mv -f "$CARGO_HOME/bin/.cargo-nextest.$$" "$CARGO_HOME/bin/cargo-nextest"
+          rm -rf "$staging"
       - run: flock -s "$RUST_LOCK" cargo nextest run --no-tests=pass $(printf -- '-p %s ' $PACKAGES)
 
   replay:
