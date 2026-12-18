@@ -82,6 +82,14 @@ import Admin from "@/layouts/Admin.astro";
       }
     }
 
+    & .panel.alarm {
+      border-color: var(--color-danger-border);
+    }
+
+    & .panel.caution {
+      border-color: rgba(255, 170, 0, 0.4);
+    }
+
     & .table-row.flagged {
       box-shadow: inset 3px 0 0 var(--color-warning);
     }
@@ -178,6 +186,23 @@ import Admin from "@/layouts/Admin.astro";
     previous: number | null;
   }
 
+  interface Recent {
+    last_10m: number;
+    last_1h: number;
+  }
+
+  interface MojangUpstream {
+    endpoints: {
+      endpoint: string;
+      calls: Recent;
+      limited: Recent;
+      missing: Recent;
+      errors: Recent;
+      last_limited: string | null;
+    }[];
+    refused: Recent;
+  }
+
   interface Budgets {
     hypixel: {
       capacity: { used: number; limit: number; at: string } | null;
@@ -185,6 +210,7 @@ import Admin from "@/layouts/Admin.astro";
       scanned_all: boolean;
     } | null;
     mojang: WindowBudget | null;
+    mojang_upstream: MojangUpstream | null;
     discord: { scope: string; ttl_s: number | null }[] | null;
     starfish_bearer: WindowBudget | null;
     failures: Failure[];
@@ -281,6 +307,11 @@ import Admin from "@/layouts/Admin.astro";
   const WINDOW_WORDS: Record<string, string> = {
     "15m": "the last 15 minutes",
     "1h": "the last hour",
+  };
+  const ENDPOINT_NAMES: Record<string, string> = {
+    names: "Name lookups",
+    profile: "Profiles and skins",
+    session: "Join checks",
   };
   const DISCORD_SCOPES: Record<string, string> = {
     global: "Global",
@@ -511,6 +542,7 @@ import Admin from "@/layouts/Admin.astro";
     title: string,
     budget: WindowBudget | null,
     unit: string,
+    extra: Node[] = [],
   ) {
     if (!budget) return panel(title, row("Budget", "Couldn't be read"));
     const tone = budgetTone(budget.used, budget.limit);
@@ -534,7 +566,76 @@ import Admin from "@/layouts/Admin.astro";
       ...(budget.previous === null
         ? []
         : [row("Last window", FORMATS.number(budget.previous))]),
+      ...extra,
     );
+  }
+
+  const recentText = (recent: Recent) =>
+    `${FORMATS.number(recent.last_10m)} in 10 min, ${FORMATS.number(recent.last_1h)} in 1 h`;
+
+  /** Marks a card red or amber with a short reason in its title. */
+  function alarm(card: HTMLElement, text: string, severe: boolean) {
+    card.classList.add(severe ? "alarm" : "caution");
+    card.querySelector(".panel-title")?.append(flag(text, severe));
+    return card;
+  }
+
+  function refusalsRow(upstream: MojangUpstream | null) {
+    if (!upstream) return [];
+    const { refused } = upstream;
+    return [
+      row(
+        "Refused by our cap",
+        span(recentText(refused), refused.last_10m ? "warn" : "dim"),
+      ),
+    ];
+  }
+
+  function mojangUpstreamPanel(upstream: MojangUpstream | null) {
+    const title = "Mojang upstream";
+    if (!upstream) return panel(title, row("Calls", "Couldn't be read"));
+    const card = panel(
+      title,
+      ...upstream.endpoints.map((endpoint) =>
+        row(
+          ENDPOINT_NAMES[endpoint.endpoint] ?? endpoint.endpoint,
+          el(
+            "span",
+            {},
+            `${FORMATS.number(endpoint.calls.last_10m)} calls / 10 min, ${FORMATS.number(endpoint.calls.last_1h)} / 1 h`,
+            el("br"),
+            span(
+              `429s: ${recentText(endpoint.limited)}`,
+              endpoint.limited.last_10m
+                ? "bad"
+                : endpoint.limited.last_1h
+                  ? "warn"
+                  : "dim",
+            ),
+            el("br"),
+            span(
+              endpoint.last_limited
+                ? `Last 429 ${ago(endpoint.last_limited)}`
+                : "No 429 in 7 days",
+              "dim",
+            ),
+          ),
+        ),
+      ),
+    );
+    const limited = upstream.endpoints.reduce(
+      (sum, endpoint) => sum + endpoint.limited.last_10m,
+      0,
+    );
+    if (limited)
+      return alarm(card, `Mojang sent ${FORMATS.number(limited)} 429s`, true);
+    if (upstream.refused.last_10m)
+      return alarm(
+        card,
+        `cap refused ${FORMATS.number(upstream.refused.last_10m)}`,
+        false,
+      );
+    return card;
   }
 
   async function budgetsSection() {
@@ -597,7 +698,13 @@ import Admin from "@/layouts/Admin.astro";
         "div",
         { className: "status-grid" },
         hypixelPanel,
-        windowPanel("Mojang name lookups", budgets.mojang, "lookups"),
+        windowPanel(
+          "Mojang name lookups",
+          budgets.mojang,
+          "lookups",
+          refusalsRow(budgets.mojang_upstream),
+        ),
+        mojangUpstreamPanel(budgets.mojang_upstream),
         discordPanel,
         windowPanel(
           "Starfish Discord sign-in lookups",

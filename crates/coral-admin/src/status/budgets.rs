@@ -2,8 +2,9 @@ use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
 use clients::{
-    HypixelBudget, NAME_LOOKUP_BUDGET_PREFIX, NAME_LOOKUP_WINDOW_SECS, NAME_LOOKUPS_PER_WINDOW,
-    PENALTY_KEY_PATTERN,
+    HypixelBudget, MojangEndpoint, MojangOutcome, NAME_LOOKUP_BUDGET_PREFIX,
+    NAME_LOOKUP_WINDOW_SECS, NAME_LOOKUPS_PER_WINDOW, PENALTY_KEY_PATTERN, mojang_call_key,
+    mojang_last_limited_key, mojang_refused_key, unix_minute,
 };
 use coral_redis::{LIMIT_WINDOW_SECS, RedisPool};
 use redis::aio::ConnectionManager;
@@ -26,11 +27,14 @@ const SCAN_COUNT: usize = 5_000;
 const MAX_SCAN_STEPS: usize = 40;
 const BUCKET_CHARS: usize = 8;
 const NO_KEY: i64 = -2;
+const RECENT_MINUTES: usize = 10;
+const HOUR_MINUTES: usize = 60;
 
 #[derive(Debug, Serialize)]
 pub struct Budgets {
     pub hypixel: Option<HypixelStatus>,
     pub mojang: Option<WindowBudget>,
+    pub mojang_upstream: Option<MojangUpstream>,
     pub discord: Option<Vec<Backoff>>,
     pub starfish_bearer: Option<WindowBudget>,
     pub failures: Failures,
@@ -61,6 +65,30 @@ pub struct WindowBudget {
     pub previous: Option<i64>,
 }
 
+/// Real calls to Mojang, and how often our own name lookup budget refused one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MojangUpstream {
+    pub endpoints: Vec<EndpointCalls>,
+    pub refused: Recent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EndpointCalls {
+    pub endpoint: &'static str,
+    pub calls: Recent,
+    pub limited: Recent,
+    pub missing: Recent,
+    pub errors: Recent,
+    #[serde(serialize_with = "serde_ts::micros_opt")]
+    pub last_limited: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Recent {
+    pub last_10m: i64,
+    pub last_1h: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Backoff {
     pub scope: &'static str,
@@ -68,9 +96,10 @@ pub struct Backoff {
 }
 
 pub async fn budgets(redis: &RedisPool, now: DateTime<Utc>) -> Budgets {
-    let (hypixel, mojang, discord, bearer) = tokio::join!(
+    let (hypixel, mojang, upstream, discord, bearer) = tokio::join!(
         hypixel(redis),
         mojang(redis.connection(), now),
+        mojang_upstream(redis.connection(), now),
         discord(redis.connection()),
         bearer_lookups(redis.connection(), now),
     );
@@ -78,6 +107,7 @@ pub async fn budgets(redis: &RedisPool, now: DateTime<Utc>) -> Budgets {
     Budgets {
         hypixel: failures.read("hypixel", hypixel),
         mojang: failures.read("mojang", mojang),
+        mojang_upstream: failures.read("mojang upstream", upstream),
         discord: failures.read("discord", discord),
         starfish_bearer: failures.read("starfish bearer lookups", bearer),
         failures,
@@ -165,6 +195,75 @@ async fn mojang(
     })
 }
 
+/// Reads every minute counter of the last hour, newest minute first, in one MGET.
+async fn mojang_upstream(
+    mut conn: ConnectionManager,
+    now: DateTime<Utc>,
+) -> Result<MojangUpstream, AdminError> {
+    let minute = unix_minute(now.timestamp());
+    let minutes = || (0..HOUR_MINUTES as i64).map(move |back| minute - back);
+    let mut keys = Vec::new();
+    for endpoint in MojangEndpoint::ALL {
+        for outcome in MojangOutcome::ALL {
+            keys.extend(minutes().map(|at| mojang_call_key(endpoint, outcome, at)));
+        }
+    }
+    keys.extend(minutes().map(mojang_refused_key));
+    keys.extend(MojangEndpoint::ALL.map(mojang_last_limited_key));
+    let values: Vec<Option<i64>> = redis::cmd("MGET")
+        .arg(&keys)
+        .query_async(&mut conn)
+        .await
+        .context("read the Mojang call counters")?;
+    Ok(fold_upstream(&values))
+}
+
+fn fold_upstream(values: &[Option<i64>]) -> MojangUpstream {
+    let mut series = values.chunks(HOUR_MINUTES);
+    let mut endpoints: Vec<EndpointCalls> = MojangEndpoint::ALL
+        .into_iter()
+        .map(|endpoint| {
+            let mut calls = EndpointCalls {
+                endpoint: endpoint.label(),
+                calls: Recent::default(),
+                limited: Recent::default(),
+                missing: Recent::default(),
+                errors: Recent::default(),
+                last_limited: None,
+            };
+            for outcome in MojangOutcome::ALL {
+                let counts = recent(series.next().unwrap_or_default());
+                calls.calls.last_10m += counts.last_10m;
+                calls.calls.last_1h += counts.last_1h;
+                match outcome {
+                    MojangOutcome::Ok => {}
+                    MojangOutcome::Missing => calls.missing = counts,
+                    MojangOutcome::Limited => calls.limited = counts,
+                    MojangOutcome::Error => calls.errors = counts,
+                }
+            }
+            calls
+        })
+        .collect();
+    let refused = recent(series.next().unwrap_or_default());
+    let last_limited = values
+        .iter()
+        .skip((MojangEndpoint::ALL.len() * MojangOutcome::ALL.len() + 1) * HOUR_MINUTES);
+    for (calls, at) in endpoints.iter_mut().zip(last_limited) {
+        calls.last_limited = at.and_then(|secs| DateTime::from_timestamp(secs, 0));
+    }
+    MojangUpstream { endpoints, refused }
+}
+
+/// Sums minute counts given newest first.
+fn recent(counts: &[Option<i64>]) -> Recent {
+    let total = |minutes: usize| counts.iter().take(minutes).flatten().sum();
+    Recent {
+        last_10m: total(RECENT_MINUTES),
+        last_1h: total(HOUR_MINUTES),
+    }
+}
+
 pub fn name_lookup_key(window: i64) -> String {
     format!("{NAME_LOOKUP_BUDGET_PREFIX}{window}")
 }
@@ -238,6 +337,65 @@ mod tests {
     #[test]
     fn name_lookup_keys_follow_the_mojang_client() {
         assert_eq!(name_lookup_key(10), "mj:budget:names:10");
+    }
+
+    #[test]
+    fn minute_counts_sum_into_the_last_ten_minutes_and_hour() {
+        let mut counts = vec![None; HOUR_MINUTES];
+        counts[0] = Some(2);
+        counts[9] = Some(3);
+        counts[10] = Some(5);
+        counts[59] = Some(7);
+        assert_eq!(
+            recent(&counts),
+            Recent {
+                last_10m: 5,
+                last_1h: 17
+            }
+        );
+        assert_eq!(recent(&[]), Recent::default());
+    }
+
+    #[test]
+    fn upstream_counters_fold_by_endpoint_outcome_and_refusal() {
+        let series = MojangEndpoint::ALL.len() * MojangOutcome::ALL.len();
+        let mut values = vec![None; (series + 1) * HOUR_MINUTES + MojangEndpoint::ALL.len()];
+        let at = |endpoint: usize, outcome: usize, back: usize| {
+            (endpoint * MojangOutcome::ALL.len() + outcome) * HOUR_MINUTES + back
+        };
+        values[at(0, 0, 0)] = Some(40);
+        values[at(0, 2, 3)] = Some(4);
+        values[at(0, 2, 30)] = Some(1);
+        values[at(2, 3, 20)] = Some(6);
+        values[series * HOUR_MINUTES + 1] = Some(9);
+        values[(series + 1) * HOUR_MINUTES] = Some(1_766_000_000);
+        let folded = fold_upstream(&values);
+        let names = &folded.endpoints[0];
+        assert_eq!(names.endpoint, "names");
+        assert_eq!((names.calls.last_10m, names.calls.last_1h), (44, 45));
+        assert_eq!((names.limited.last_10m, names.limited.last_1h), (4, 5));
+        assert_eq!(
+            names.last_limited.map(|at| at.timestamp()),
+            Some(1_766_000_000)
+        );
+        let session = &folded.endpoints[2];
+        assert_eq!((session.errors.last_10m, session.errors.last_1h), (0, 6));
+        assert_eq!(session.last_limited, None);
+        assert_eq!(
+            folded.refused,
+            Recent {
+                last_10m: 9,
+                last_1h: 9
+            }
+        );
+    }
+
+    #[test]
+    fn mojang_counter_keys_match_the_client() {
+        assert_eq!(
+            mojang_call_key(MojangEndpoint::Profile, MojangOutcome::Ok, 5),
+            "mj:upstream:profile:ok:5"
+        );
     }
 
     #[test]
