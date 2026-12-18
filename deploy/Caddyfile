@@ -1,5 +1,12 @@
 {
     auto_https off
+    servers {
+        timeouts {
+            read_header 10s
+            read_body 30s
+            idle 2m
+        }
+    }
 }
 
 (coral-api) {
