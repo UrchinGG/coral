@@ -147,14 +147,14 @@ async fn abuse_tables_group_the_raw_log_by_caller_network_agent_and_upload() {
         uploads(&pool, from, to),
     );
     clear_log(&pool).await;
-    let ((callers, total), (networks, _), agents, uploads) = (
+    let ((callers, scanned), (networks, _), (agents, _), (uploads, _)) = (
         found.0.unwrap(),
         found.1.unwrap(),
         found.2.unwrap(),
         found.3.unwrap(),
     );
 
-    assert_eq!(total, 40);
+    assert_eq!(scanned, Some(40));
     let top = &callers[0];
     assert_eq!(top.caller.key_kind, KeyKind::Unverified);
     assert_eq!(top.caller.key_prefix.as_deref(), Some("abcd1234"));

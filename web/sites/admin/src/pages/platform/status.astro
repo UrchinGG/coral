@@ -244,12 +244,17 @@ import Admin from "@/layouts/Admin.astro";
     last_seen: string;
   }
 
+  interface Section<T> {
+    rows: T[];
+    sampled_from: number | null;
+  }
+
   interface Abuse {
     total: number | null;
-    callers: CallerSignal[] | null;
-    networks: NetworkSignal[] | null;
-    agents: AgentSignal[] | null;
-    uploads: UploadSignal[] | null;
+    callers: Section<CallerSignal> | null;
+    networks: Section<NetworkSignal> | null;
+    agents: Section<AgentSignal> | null;
+    uploads: Section<UploadSignal> | null;
     failures: Failure[];
   }
 
@@ -317,29 +322,30 @@ import Admin from "@/layouts/Admin.astro";
     );
   }
 
-  function table(
+  const sampledNote = (sampled: number) =>
+    `Based on the latest ${FORMATS.number(sampled)} requests`;
+
+  function table<T>(
     title: string,
     head: HTMLElement,
-    rows: HTMLElement[] | null,
+    section: Section<T> | null,
+    draw: (rows: T[]) => HTMLElement[],
     empty: string,
   ) {
-    const body = rows
-      ? rows.length
-        ? rows
-        : [el("p", { className: "muted table-empty", textContent: empty })]
-      : [
+    const body = !section
+      ? [
           el("p", {
             className: "muted table-empty",
             textContent: "This table couldn't be read just now.",
           }),
-        ];
-    return el(
-      "div",
-      { className: "table" },
-      el("div", { className: "table-title", textContent: title }),
-      head,
-      ...body,
-    );
+        ]
+      : section.rows.length
+        ? draw(section.rows)
+        : [el("p", { className: "muted table-empty", textContent: empty })];
+    const heading = el("div", { className: "table-title", textContent: title });
+    if (section?.sampled_from)
+      heading.append(span(` ${sampledNote(section.sampled_from)}`, "muted"));
+    return el("div", { className: "table" }, heading, head, ...body);
   }
 
   function meter(used: number, limit: number) {
@@ -741,12 +747,13 @@ import Admin from "@/layouts/Admin.astro";
 
   function signalCount(abuse: Abuse) {
     return (
-      (abuse.callers?.filter((caller) => caller.loud || caller.failing)
+      (abuse.callers?.rows.filter((caller) => caller.loud || caller.failing)
         .length ?? 0) +
-      (abuse.networks?.filter((network) => network.loud || network.throttled)
-        .length ?? 0) +
-      (abuse.agents?.length ?? 0) +
-      (abuse.uploads?.length ?? 0)
+      (abuse.networks?.rows.filter(
+        (network) => network.loud || network.throttled,
+      ).length ?? 0) +
+      (abuse.agents?.rows.length ?? 0) +
+      (abuse.uploads?.rows.length ?? 0)
     );
   }
 
@@ -766,7 +773,9 @@ import Admin from "@/layouts/Admin.astro";
       span(
         abuse.total === null
           ? "Total traffic couldn't be read"
-          : `${FORMATS.number(abuse.total)} requests in all`,
+          : abuse.callers?.sampled_from
+            ? `${sampledNote(abuse.callers.sampled_from)}; the window held more`
+            : `${FORMATS.number(abuse.total)} requests in all`,
         "muted",
       ),
     );
@@ -782,7 +791,8 @@ import Admin from "@/layouts/Admin.astro";
           ["Requester", "Via", "Requests", "Share", "Failed", "Agents", "Last"],
           [2, 3, 4, 5],
         ),
-        abuse.callers && callerRows(abuse.callers),
+        abuse.callers,
+        callerRows,
         `No requests in ${words}`,
       ),
       table(
@@ -802,7 +812,8 @@ import Admin from "@/layouts/Admin.astro";
           ],
           [1, 2, 3, 4, 5, 6],
         ),
-        abuse.networks && networkRows(abuse.networks),
+        abuse.networks,
+        networkRows,
         `No requests in ${words}`,
       ),
       table(
@@ -812,7 +823,8 @@ import Admin from "@/layouts/Admin.astro";
           ["User agent", "Requester", "Requests", "Failed", "Networks", "Last"],
           [2, 3, 4],
         ),
-        abuse.agents && agentRows(abuse.agents),
+        abuse.agents,
+        agentRows,
         `No scripts or load tools seen in ${words}`,
       ),
       table(
@@ -822,7 +834,8 @@ import Admin from "@/layouts/Admin.astro";
           ["Network", "Requester", "408 stalled", "413 too big", "Last"],
           [2, 3],
         ),
-        abuse.uploads && uploadRows(abuse.uploads),
+        abuse.uploads,
+        uploadRows,
         `No stalled or oversized uploads in ${words}`,
       ),
     );

@@ -21,6 +21,9 @@ pub const TOP_CALLERS: i64 = 25;
 pub const TOP_NETWORKS: i64 = 25;
 pub const TOP_AGENTS: i64 = 50;
 pub const TOP_UPLOADS: i64 = 50;
+/// The most log rows one abuse table reads, newest first, so a flood cannot outlast the
+/// statement timeout.
+pub const RECENT_ROWS: i64 = 100_000;
 
 const REQUEST_TIMEOUT: i16 = 408;
 const PAYLOAD_TOO_LARGE: i16 = 413;
@@ -40,8 +43,23 @@ const KEY_PREFIX: &str = "CASE WHEN l.member_id IS NULL \
 const STATUS: &str = "coalesce(l.outcome_status, l.status)";
 const ANONYMOUS_KINDS: &str = "('none', 'invalid', 'unverified')";
 const CALLER_GROUP: &str = "l.key_kind, l.member_id, l.actor_id";
+const RECENT_COLUMNS: &str = "l.ts, l.ip, l.key_kind, l.member_id, l.actor_id, l.key_prefix, \
+     l.user_agent, l.status, l.outcome_status";
 const IDENTITY_COLUMNS: &str =
     "grouped.*, requester.discord_id AS member_discord_id, acting.id AS actor_member_id";
+
+/// The newest rows of the window (walking the ts index backwards), each carrying how many
+/// were read as `scanned`.
+fn recent(filter: &str) -> String {
+    format!(
+        "(SELECT r.*, count(*) OVER () AS scanned FROM (
+    SELECT {RECENT_COLUMNS} FROM api_request_log l
+    WHERE {filter}l.ts >= $1 AND l.ts < $2
+    ORDER BY l.ts DESC
+    LIMIT $3
+  ) r) l"
+    )
+}
 
 static CALLERS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -52,15 +70,15 @@ static CALLERS_SQL: LazyLock<String> = LazyLock::new(|| {
          count(*) FILTER (WHERE {STATUS} = 429) AS rate_limited,
          count(DISTINCT l.user_agent) AS agents,
          max(l.ts) AS last_seen,
-         (sum(count(*)) OVER ())::bigint AS total
-  FROM api_request_log l
-  WHERE l.ts >= $1 AND l.ts < $2
+         max(l.scanned) AS scanned
+  FROM {recent}
   GROUP BY 1, 2, 3, 4, 5
   ORDER BY requests DESC
-  LIMIT $3
+  LIMIT $4
 )
 SELECT {IDENTITY_COLUMNS} FROM grouped {CALLER_IDENTITY_JOINS}
-ORDER BY grouped.requests DESC"
+ORDER BY grouped.requests DESC",
+        recent = recent("")
     )
 });
 
@@ -80,16 +98,16 @@ static NETWORKS_SQL: LazyLock<String> = LazyLock::new(|| {
          mode() WITHIN GROUP (ORDER BY l.user_agent) AS top_agent,
          mode() WITHIN GROUP (ORDER BY l.member_id) AS top_member,
          max(l.ts) AS last_seen,
-         (sum(count(*)) OVER ())::bigint AS total
-  FROM api_request_log l
-  WHERE l.ts >= $1 AND l.ts < $2
+         max(l.scanned) AS scanned
+  FROM {recent}
   GROUP BY 1
   ORDER BY requests DESC
-  LIMIT $3
+  LIMIT $4
 )
 SELECT grouped.*, top.discord_id AS top_member_discord_id
 FROM grouped LEFT JOIN members top ON top.id = grouped.top_member
-ORDER BY grouped.requests DESC"
+ORDER BY grouped.requests DESC",
+        recent = recent("")
     )
 });
 
@@ -100,15 +118,17 @@ static AGENTS_SQL: LazyLock<String> = LazyLock::new(|| {
          count(*) AS requests,
          count(*) FILTER (WHERE {STATUS} >= 400) AS failures,
          count(DISTINCT {NETWORK}) AS networks,
-         max(l.ts) AS last_seen
-  FROM api_request_log l
-  WHERE l.ts >= $1 AND l.ts < $2 AND l.user_agent ~* $3
+         max(l.ts) AS last_seen,
+         max(l.scanned) AS scanned
+  FROM {recent}
+  WHERE l.user_agent ~* $4
   GROUP BY 1, 2, 3, 4, 5, 6
   ORDER BY requests DESC
-  LIMIT $4
+  LIMIT $5
 )
 SELECT {IDENTITY_COLUMNS} FROM grouped {CALLER_IDENTITY_JOINS}
-ORDER BY grouped.requests DESC"
+ORDER BY grouped.requests DESC",
+        recent = recent("")
     )
 });
 
@@ -118,15 +138,18 @@ static UPLOADS_SQL: LazyLock<String> = LazyLock::new(|| {
   SELECT {NETWORK} AS network, {CALLER_GROUP}, {KEY_PREFIX} AS key_prefix, {PRODUCT} AS product,
          count(*) FILTER (WHERE l.status = {REQUEST_TIMEOUT}) AS stalled,
          count(*) FILTER (WHERE l.status = {PAYLOAD_TOO_LARGE}) AS oversized,
-         max(l.ts) AS last_seen
-  FROM api_request_log l
-  WHERE l.status IN ({REQUEST_TIMEOUT}, {PAYLOAD_TOO_LARGE}) AND l.ts >= $1 AND l.ts < $2
+         max(l.ts) AS last_seen,
+         max(l.scanned) AS scanned
+  FROM {recent}
   GROUP BY 1, 2, 3, 4, 5, 6
   ORDER BY count(*) DESC
-  LIMIT $3
+  LIMIT $4
 )
 SELECT {IDENTITY_COLUMNS} FROM grouped {CALLER_IDENTITY_JOINS}
-ORDER BY grouped.stalled + grouped.oversized DESC"
+ORDER BY grouped.stalled + grouped.oversized DESC",
+        recent = recent(&format!(
+            "l.status IN ({REQUEST_TIMEOUT}, {PAYLOAD_TOO_LARGE}) AND "
+        ))
     )
 });
 
@@ -153,15 +176,26 @@ pub struct Abuse {
     pub window: AbuseWindow,
     #[serde(flatten)]
     pub range: RangeBounds,
+    /// Requests the callers table read: the window's total unless it was sampled.
     pub total: Option<i64>,
-    pub callers: Option<Vec<CallerSignal>>,
-    pub networks: Option<Vec<NetworkSignal>>,
-    pub agents: Option<Vec<AgentSignal>>,
-    pub uploads: Option<Vec<UploadSignal>>,
+    pub callers: Option<Section<CallerSignal>>,
+    pub networks: Option<Section<NetworkSignal>>,
+    pub agents: Option<Section<AgentSignal>>,
+    pub uploads: Option<Section<UploadSignal>>,
     pub failures: Failures,
     #[serde(serialize_with = "serde_ts::micros")]
     pub generated_at: DateTime<Utc>,
 }
+
+#[derive(Debug, Serialize)]
+pub struct Section<T> {
+    pub rows: Vec<T>,
+    /// The row cap, when the window held more requests and only the newest were read.
+    pub sampled_from: Option<i64>,
+}
+
+/// A table's rows and how many log rows it read, unknown when it found nothing.
+type Scanned<T> = (Vec<T>, Option<i64>);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Caller {
@@ -253,7 +287,7 @@ struct CallerRow {
     rate_limited: i64,
     agents: i64,
     last_seen: DateTime<Utc>,
-    total: i64,
+    scanned: i64,
 }
 
 #[derive(Debug, FromRow)]
@@ -272,7 +306,7 @@ struct NetworkRow {
     top_member: Option<i64>,
     top_member_discord_id: Option<i64>,
     last_seen: DateTime<Utc>,
-    total: i64,
+    scanned: i64,
 }
 
 #[derive(Debug, FromRow)]
@@ -284,6 +318,7 @@ struct AgentRow {
     failures: i64,
     networks: i64,
     last_seen: DateTime<Utc>,
+    scanned: i64,
 }
 
 #[derive(Debug, FromRow)]
@@ -294,6 +329,7 @@ struct UploadRow {
     stalled: i64,
     oversized: i64,
     last_seen: DateTime<Utc>,
+    scanned: i64,
 }
 
 pub async fn abuse(
@@ -312,47 +348,69 @@ pub async fn abuse(
     let mut failures = Failures::default();
     let callers = failures.read("callers", callers);
     let mut networks = failures.read("networks", networks);
-    if let Some(networks) = networks.as_mut() {
+    if let Some((networks, _)) = networks.as_mut() {
         failures.read(
             "invalid-key throttle",
             mark_throttled(redis, networks).await,
         );
     }
-    let total = callers
+    let agents = failures.read("user agents", agents);
+    let uploads = failures.read("uploads", uploads);
+    let window_scanned = callers
         .as_ref()
-        .map(|(_, total)| *total)
-        .or_else(|| networks.as_ref().map(|(_, total)| *total));
+        .map(|(_, scanned)| scanned.unwrap_or_default())
+        .or_else(|| {
+            networks
+                .as_ref()
+                .map(|(_, scanned)| scanned.unwrap_or_default())
+        });
     Abuse {
         window,
         range: RangeBounds { from, to: now },
-        total,
-        callers: callers.map(|(callers, _)| callers),
-        networks: networks.map(|(networks, _)| networks),
-        agents: failures.read("user agents", agents),
-        uploads: failures.read("uploads", uploads),
+        total: window_scanned,
+        callers: callers.map(|read| section(read, None)),
+        networks: networks.map(|read| section(read, None)),
+        agents: agents.map(|read| section(read, window_scanned)),
+        uploads: uploads.map(|read| section(read, None)),
         failures,
         generated_at: now,
     }
+}
+
+/// A table that found nothing falls back to what the whole window read, when that is known.
+fn section<T>((rows, scanned): Scanned<T>, window_scanned: Option<i64>) -> Section<T> {
+    Section {
+        rows,
+        sampled_from: sampled_from(scanned.or(window_scanned)),
+    }
+}
+
+fn sampled_from(scanned: Option<i64>) -> Option<i64> {
+    scanned
+        .filter(|scanned| *scanned >= RECENT_ROWS)
+        .map(|_| RECENT_ROWS)
 }
 
 pub(super) async fn callers(
     pool: &PgPool,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
-) -> Result<(Vec<CallerSignal>, i64), AdminError> {
+) -> Result<Scanned<CallerSignal>, AdminError> {
     let rows: Vec<CallerRow> = sqlx::query_as(&CALLERS_SQL)
         .bind(from)
         .bind(to)
+        .bind(RECENT_ROWS)
         .bind(TOP_CALLERS)
         .fetch_all(pool)
         .await
         .context("rank the recent callers")?;
-    let total = rows.first().map_or(0, |row| row.total);
+    let scanned = rows.first().map(|row| row.scanned);
+    let total = scanned.unwrap_or_default();
     Ok((
         rows.into_iter()
             .map(|row| caller_signal(row, total))
             .collect(),
-        total,
+        scanned,
     ))
 }
 
@@ -377,20 +435,22 @@ pub(super) async fn networks(
     pool: &PgPool,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
-) -> Result<(Vec<NetworkSignal>, i64), AdminError> {
+) -> Result<Scanned<NetworkSignal>, AdminError> {
     let rows: Vec<NetworkRow> = sqlx::query_as(&NETWORKS_SQL)
         .bind(from)
         .bind(to)
+        .bind(RECENT_ROWS)
         .bind(TOP_NETWORKS)
         .fetch_all(pool)
         .await
         .context("rank the recent client networks")?;
-    let total = rows.first().map_or(0, |row| row.total);
+    let scanned = rows.first().map(|row| row.scanned);
+    let total = scanned.unwrap_or_default();
     Ok((
         rows.into_iter()
             .map(|row| network_signal(row, total))
             .collect(),
-        total,
+        scanned,
     ))
 }
 
@@ -424,10 +484,9 @@ fn network_signal(row: NetworkRow, total: i64) -> NetworkSignal {
 
 async fn mark_throttled(
     redis: &RedisPool,
-    networks: &mut (Vec<NetworkSignal>, i64),
+    networks: &mut [NetworkSignal],
 ) -> Result<(), AdminError> {
     let buckets: Vec<(usize, String)> = networks
-        .0
         .iter()
         .enumerate()
         .filter_map(|(index, network)| {
@@ -448,7 +507,7 @@ async fn mark_throttled(
         .context("read the invalid-key throttle")?;
     for ((index, _), count) in buckets.into_iter().zip(counts) {
         let strikes = count.unwrap_or_default();
-        let network = &mut networks.0[index];
+        let network = &mut networks[index];
         network.invalid_strikes = Some(strikes);
         network.throttled = is_throttled(strikes);
     }
@@ -459,16 +518,18 @@ pub(super) async fn agents(
     pool: &PgPool,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
-) -> Result<Vec<AgentSignal>, AdminError> {
+) -> Result<Scanned<AgentSignal>, AdminError> {
     let rows: Vec<AgentRow> = sqlx::query_as(&AGENTS_SQL)
         .bind(from)
         .bind(to)
+        .bind(RECENT_ROWS)
         .bind(agent_pattern())
         .bind(TOP_AGENTS)
         .fetch_all(pool)
         .await
         .context("find suspicious user agents")?;
-    Ok(rows
+    let scanned = rows.first().map(|row| row.scanned);
+    let rows = rows
         .into_iter()
         .map(|row| AgentSignal {
             words: suspicious_words(&row.user_agent),
@@ -479,22 +540,25 @@ pub(super) async fn agents(
             networks: row.networks,
             last_seen: row.last_seen,
         })
-        .collect())
+        .collect();
+    Ok((rows, scanned))
 }
 
 pub(super) async fn uploads(
     pool: &PgPool,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
-) -> Result<Vec<UploadSignal>, AdminError> {
+) -> Result<Scanned<UploadSignal>, AdminError> {
     let rows: Vec<UploadRow> = sqlx::query_as(&UPLOADS_SQL)
         .bind(from)
         .bind(to)
+        .bind(RECENT_ROWS)
         .bind(TOP_UPLOADS)
         .fetch_all(pool)
         .await
         .context("find stalled and oversized uploads")?;
-    Ok(rows
+    let scanned = rows.first().map(|row| row.scanned);
+    let rows = rows
         .into_iter()
         .map(|row| UploadSignal {
             network: row.network,
@@ -503,7 +567,8 @@ pub(super) async fn uploads(
             oversized: row.oversized,
             last_seen: row.last_seen,
         })
-        .collect())
+        .collect();
+    Ok((rows, scanned))
 }
 
 impl RawCaller {
@@ -598,7 +663,7 @@ mod tests {
             rate_limited,
             agents: 1,
             last_seen: at(),
-            total: 1_000,
+            scanned: 1_000,
         };
         let abuser = caller_signal(row("unverified", 400, 150, 150), 1_000);
         assert!(abuser.loud && abuser.failing);
@@ -611,11 +676,29 @@ mod tests {
     }
 
     #[test]
-    fn the_queries_filter_the_log_by_time_first() {
+    fn the_queries_read_at_most_the_newest_rows_of_the_window() {
         for sql in [&*CALLERS_SQL, &*NETWORKS_SQL, &*AGENTS_SQL, &*UPLOADS_SQL] {
-            assert!(sql.contains("l.ts >= $1 AND l.ts < $2"), "{sql}");
-            assert!(sql.contains("LIMIT $"), "{sql}");
+            assert_eq!(sql.matches("FROM api_request_log").count(), 1, "{sql}");
+            assert!(
+                sql.contains("l.ts >= $1 AND l.ts < $2\n    ORDER BY l.ts DESC\n    LIMIT $3"),
+                "{sql}"
+            );
+            assert!(sql.contains("count(*) OVER () AS scanned"), "{sql}");
+            assert!(sql.contains("max(l.scanned) AS scanned"), "{sql}");
         }
-        assert!(UPLOADS_SQL.contains("l.status IN (408, 413)"));
+        assert!(UPLOADS_SQL.contains("WHERE l.status IN (408, 413) AND l.ts >= $1"));
+        let regex = AGENTS_SQL.find("l.user_agent ~* $4").unwrap();
+        assert!(regex > AGENTS_SQL.find("LIMIT $3").unwrap());
+    }
+
+    #[test]
+    fn a_table_is_sampled_only_when_it_read_the_whole_cap() {
+        assert_eq!(sampled_from(Some(RECENT_ROWS)), Some(RECENT_ROWS));
+        assert_eq!(sampled_from(Some(RECENT_ROWS - 1)), None);
+        assert_eq!(sampled_from(None), None);
+        let empty = section::<()>((Vec::new(), None), Some(RECENT_ROWS));
+        assert_eq!(empty.sampled_from, Some(RECENT_ROWS));
+        let quiet = section::<()>((Vec::new(), None), Some(5));
+        assert_eq!(quiet.sampled_from, None);
     }
 }
