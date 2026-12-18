@@ -28,9 +28,9 @@ const PROFILE_RENDER_TTL_SECS: u64 = 45;
 const PROFILE_METADATA_TTL_SECS: u64 = IDENTITY_TTL_SECS as u64;
 const MAX_USERNAME_LEN: usize = 25;
 
-const NAME_LOOKUP_BUDGET_PREFIX: &str = "mj:budget:names:";
-const NAME_LOOKUP_WINDOW_SECS: i64 = 600;
-const NAME_LOOKUPS_PER_WINDOW: i64 = 550;
+pub const NAME_LOOKUP_BUDGET_PREFIX: &str = "mj:budget:names:";
+pub const NAME_LOOKUP_WINDOW_SECS: i64 = 600;
+pub const NAME_LOOKUPS_PER_WINDOW: i64 = 550;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlayerIdentity {

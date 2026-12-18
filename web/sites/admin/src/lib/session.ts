@@ -14,6 +14,7 @@ export type Permission =
   | "key_limits_write"
   | "reviews_manage"
   | "keys_lookup"
+  | "status_read"
   | "keys_manage"
   | "traffic"
   | "starfish"

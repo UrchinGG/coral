@@ -7,6 +7,9 @@ const DEFAULT_LIMIT: i64 = 120;
 const DEFAULT_WINDOW: i64 = 300;
 const MAX_PENALTY_SECS: i64 = 60;
 
+/// Matches every key's 429 penalty; the key itself is hashed, so readers must scan for it.
+pub const PENALTY_KEY_PATTERN: &str = "hp:rl:*:penalty";
+
 static RESERVE: LazyLock<redis::Script> = LazyLock::new(|| {
     redis::Script::new(
         r"
@@ -115,4 +118,16 @@ fn bucket_keys(api_key: &str) -> (String, String) {
 
 fn penalty_key(api_key: &str) -> String {
     format!("hp:rl:{}:penalty", bucket_id(api_key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn penalty_keys_match_the_published_pattern() {
+        let key = penalty_key("some-api-key");
+        let (head, tail) = PENALTY_KEY_PATTERN.split_once('*').unwrap();
+        assert!(key.starts_with(head) && key.ends_with(tail), "{key}");
+    }
 }

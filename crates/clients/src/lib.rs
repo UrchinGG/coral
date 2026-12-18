@@ -19,7 +19,8 @@ pub use extension::{
 };
 pub use hypixel::{BACKGROUND_FILL, Fetched, HypixelClient};
 pub use mojang::{
-    MojangClient, PlayerIdentity, PlayerProfile, has_joined, is_uuid, normalize_uuid,
+    MojangClient, NAME_LOOKUP_BUDGET_PREFIX, NAME_LOOKUP_WINDOW_SECS, NAME_LOOKUPS_PER_WINDOW,
+    PlayerIdentity, PlayerProfile, has_joined, is_uuid, normalize_uuid,
 };
-pub use ratelimit::RateBudget;
+pub use ratelimit::{PENALTY_KEY_PATTERN, RateBudget};
 pub use skin::{LocalSkinProvider, SkinImage, SkinProvider};

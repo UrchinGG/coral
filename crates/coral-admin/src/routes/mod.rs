@@ -28,6 +28,7 @@ mod ref_labels;
 mod request_log;
 mod search;
 mod session;
+mod status;
 mod streams;
 mod top_players;
 mod traffic;
@@ -59,6 +60,7 @@ pub fn api_router(state: AppState) -> Router {
         .merge(platform::router())
         .nest("/accounts", accounts::router())
         .nest("/traffic", traffic::router())
+        .nest("/status", status::router())
         .nest("/flags", flags::router())
         .nest("/recorder", recorder::router())
         .nest("/actions", actions::router())
