@@ -126,7 +126,7 @@ macro_rules! period_handler {
             description = "Returns the change in a player's stats since the start of the period: the latest snapshot diffed against the most recent snapshot at or before the period's reset. The `delta` is a recursive diff: unchanged fields are omitted, a changed numeric stat is the bare difference (new minus old, e.g. `50` or `-3`), and a field that appeared, disappeared, or changed non-numerically is `{ \"old\": <previous or null>, \"new\": <current or null> }`, with `old` null for a stat absent from the baseline snapshot. A player not snapshotted near the period's reset (e.g. one returning after a long absence) is diffed against an older, possibly partial snapshot, which can surface lifetime totals as `{ \"old\": null, \"new\": <total> }`.",
             params(PlayerQuery),
             responses((status = 200, body = SessionDeltaResponse), (status = 404, body = crate::error::ErrorResponse)),
-            tag = "Sessions",
+            tag = "Player",
             security(("api_key" = []))
         )]
         pub async fn $name(
@@ -154,7 +154,7 @@ period_handler!(session_yearly, Yearly, "/v3/player/sessions/yearly");
         (status = 403, body = crate::error::ErrorResponse),
         (status = 404, body = crate::error::ErrorResponse),
     ),
-    tag = "Sessions",
+    tag = "Player",
     security(("api_key" = []))
 )]
 pub async fn session_custom(
@@ -264,7 +264,7 @@ pub(crate) fn parse_duration(s: &str) -> Option<Duration> {
         (status = 200, body = MarkerListResponse),
         (status = 403, body = crate::error::ErrorResponse),
     ),
-    tag = "Sessions",
+    tag = "Player",
     security(("api_key" = []))
 )]
 pub async fn list_markers(
@@ -304,7 +304,7 @@ pub async fn list_markers(
         (status = 200, body = MarkerResponse),
         (status = 403, body = crate::error::ErrorResponse),
     ),
-    tag = "Sessions",
+    tag = "Player",
     security(("api_key" = []))
 )]
 pub async fn create_marker(
@@ -346,7 +346,7 @@ pub async fn create_marker(
         (status = 403, body = crate::error::ErrorResponse),
         (status = 404, body = crate::error::ErrorResponse),
     ),
-    tag = "Sessions",
+    tag = "Player",
     security(("api_key" = []))
 )]
 pub async fn rename_marker(
@@ -387,7 +387,7 @@ pub async fn rename_marker(
         (status = 403, body = crate::error::ErrorResponse),
         (status = 404, body = crate::error::ErrorResponse),
     ),
-    tag = "Sessions",
+    tag = "Player",
     security(("api_key" = []))
 )]
 pub async fn delete_marker(
@@ -426,7 +426,7 @@ pub async fn delete_marker(
         (status = 403, body = crate::error::ErrorResponse),
         (status = 404, body = crate::error::ErrorResponse),
     ),
-    tag = "Sessions",
+    tag = "Player",
     security(("api_key" = []))
 )]
 pub async fn list_snapshots(
