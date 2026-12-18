@@ -24,6 +24,7 @@ pub enum Permission {
     SignInBlocksWrite,
     KeyLimitsWrite,
     ReviewsManage,
+    KeysLookup,
     KeysManage,
     Traffic,
     Starfish,
@@ -108,7 +109,7 @@ const ROUTES: &[(Option<Method>, &str, Permission)] = &[
 ];
 
 impl Permission {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::SignedIn,
         Self::Staff,
         Self::PlayersRead,
@@ -121,6 +122,7 @@ impl Permission {
         Self::SignInBlocksWrite,
         Self::KeyLimitsWrite,
         Self::ReviewsManage,
+        Self::KeysLookup,
         Self::KeysManage,
         Self::Traffic,
         Self::Starfish,
@@ -138,9 +140,10 @@ impl Permission {
             Self::StrikesWrite | Self::PlayerLocksWrite | Self::SignInBlocksWrite => {
                 AccessRank::Moderator
             }
-            Self::AccessLevelWrite | Self::KeyLimitsWrite | Self::ReviewsManage => {
-                AccessRank::Admin
-            }
+            Self::AccessLevelWrite
+            | Self::KeyLimitsWrite
+            | Self::ReviewsManage
+            | Self::KeysLookup => AccessRank::Admin,
             Self::KeysManage | Self::Traffic | Self::Starfish | Self::Owner => AccessRank::Owner,
         }
     }
