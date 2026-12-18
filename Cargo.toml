@@ -105,3 +105,10 @@ opt-level = 3
 
 [profile.dev.package.render]
 opt-level = 3
+
+# Rebuild only what changed in release images. Rendering keeps full optimisation.
+[profile.release]
+incremental = true
+
+[profile.release.package.render]
+incremental = false
