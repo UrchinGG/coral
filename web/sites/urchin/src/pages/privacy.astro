@@ -10,7 +10,11 @@ const PRIVACY_EMAIL = "privacy@racon.rip";
   title="Privacy Policy"
   description="What data Urchin collects, why, how long it keeps it, and your rights"
 >
-  <LegalPage title="Privacy Policy" updated="6 December 2026">
+  <LegalPage
+    title="Privacy Policy"
+    updated="18 December 2026"
+    jurisdiction="England & Wales"
+  >
     <p>
       This Privacy Policy explains how <strong>Urchin</strong> ("we", "us" or
       "our"), acting as data controller, collects and uses personal data when
@@ -30,7 +34,8 @@ const PRIVACY_EMAIL = "privacy@racon.rip";
       <p>
         When you use the bot or sign in on urchin.gg, we receive your Discord
         user ID and username. We only ask Discord for the <code>identify</code>{" "}
-        scope: we never see your email address, password or list of servers.
+        scope: through Discord sign-in, we never see your email address,
+        password or list of servers.
       </p>
 
       <h3>Linked Minecraft accounts</h3>
@@ -89,6 +94,16 @@ const PRIVACY_EMAIL = "privacy@racon.rip";
         Session heartbeats and installed plugins are also transmitted to our
         servers.
       </p>
+
+      <h3>Support tickets, security reports and abuse records</h3>
+      <p>
+        When you open a support ticket, report a security issue, or email{" "}
+        <a href={`mailto:${PRIVACY_EMAIL}`}>{PRIVACY_EMAIL}</a>, we collect your
+        contact email address (where provided), message contents, and any
+        attachments you send (such as proof-of-concept files or logs). We also
+        keep records of suspensions, bans, security investigations, and the
+        identifiers used to enforce them.
+      </p>
     </section>
 
     <section>
@@ -126,6 +141,12 @@ const PRIVACY_EMAIL = "privacy@racon.rip";
           including detecting shared API keys, software piracy, abusive reports
           and attacks;
         </li>
+        <li>
+          to investigate suspected security incidents, preserve forensic
+          evidence, enforce bans and prevent evasion, and establish, exercise,
+          or defend legal claims (including reporting unlawful conduct to law
+          enforcement where appropriate);
+        </li>
         <li>to debug problems and understand how the Service is used; and</li>
         <li>
           to respond to you when you contact us, including fulfilling data
@@ -161,6 +182,17 @@ const PRIVACY_EMAIL = "privacy@racon.rip";
           API keys, and Starfish HWIDs and chargeback records.
         </li>
         <li>
+          <strong>
+            Recognised legitimate interests - UK GDPR only (Article 6(1)(ea) and
+            Annex 1, paragraph 5)
+          </strong>{" "}
+          - where strictly necessary to detect, investigate, or prevent crime
+          (such as computer misuse, denial-of-service attacks, fraud, or
+          extortion) or to assist in apprehending or prosecuting offenders. We
+          do not rely on this basis for solely automated decisions producing
+          significant effects.
+        </li>
+        <li>
           <strong>Legal obligation (Article 6(1)(c))</strong> - responding to
           statutory data protection requests, handling formal data protection
           complaints, and complying with binding legal orders.
@@ -189,8 +221,11 @@ const PRIVACY_EMAIL = "privacy@racon.rip";
         server hosting provider (application and database hosting), PayNow
         (Starfish purchase and entitlement notifications), the Hypixel API
         (public player data), and Mojang (account verification). We share only
-        what each needs to do its job. We may also disclose information if
-        required by law or where necessary to protect the Service and its users.
+        what each needs to do its job. We may also disclose relevant information
+        to law enforcement, regulators, courts, or our legal advisers where
+        required by law, to investigate or report suspected unlawful activity
+        (such as attacks on the Service), or to establish, exercise, or defend
+        legal claims.
       </p>
       <p>
         Our servers and several of our providers are located in the United
@@ -228,7 +263,12 @@ const PRIVACY_EMAIL = "privacy@racon.rip";
       <ul>
         <li>
           <strong>Raw API and website request logs</strong> (IP addresses,
-          headers and bodies): <strong>14 days</strong>.
+          headers and bodies): <strong>14 days</strong>, <strong>except</strong>{" "}
+          where specific logs are preserved under a security-incident hold to
+          investigate a suspected attack, abuse, or Terms breach, prevent repeat
+          attacks, or establish, exercise, or defend legal claims (retained only
+          for as long as reasonably necessary for that investigation, dispute,
+          or statutory limitation period).
         </li>
         <li>
           <strong>Aggregated API usage statistics</strong>: up to{" "}
@@ -241,7 +281,9 @@ const PRIVACY_EMAIL = "privacy@racon.rip";
           </strong>
           : kept while your account remains active, including after you revoke
           or regenerate an API key, and erased within <strong>30 days</strong>{" "}
-          of account deletion.
+          of account deletion, <strong>unless</strong> reasonably required to
+          enforce an active suspension or ban, prevent evasion or repeat abuse,
+          or establish, exercise, or defend legal claims.
         </li>
         <li>
           <strong>Starfish licensing records and HWIDs</strong>: retained for
@@ -267,6 +309,17 @@ const PRIVACY_EMAIL = "privacy@racon.rip";
           evasion, after removal or appeal. Active tags are subject to periodic
           review and removal upon successful appeal or verified account
           transfer.
+        </li>
+        <li>
+          <strong>
+            Security reports, incident files, and ban-evasion records
+          </strong>{" "}
+          (support tickets, vulnerability reports, proof-of-concept submissions,
+          security investigation records, and minimal identifiers retained to
+          enforce a suspension or ban): kept for as long as needed to resolve
+          the issue, prevent repeat abuse or ban evasion, meet regulatory or
+          legal obligations, or establish, exercise, or defend legal claims, and
+          reviewed periodically.
         </li>
       </ul>
     </section>
@@ -307,19 +360,26 @@ const PRIVACY_EMAIL = "privacy@racon.rip";
         Discord ID or Minecraft UUID) before acting on a request. We respond
         within <strong>one month</strong> (extendable by up to two further
         months for complex or numerous requests, in which case we will notify
-        you within the first month).
+        you within the first month). When responding to access requests, we may
+        redact or withhold material where disclosure would adversely affect the
+        rights and freedoms of others (including staff or other users),
+        compromise active security investigations or detection methods, or fall
+        under legal privilege or crime-prevention exemptions.
       </p>
       <p>
         Some records may be retained after an erasure or objection request where
-        we have a compelling legitimate interest in doing so, in particular,
-        verified tags on Minecraft players and the moderation history behind
-        them, since automatic deletion would allow the blacklist to be evaded.
-        We assess every request individually, including from Minecraft players
-        who do not use Urchin, balancing your rights against the purpose of the
-        blacklist, and we will provide our written reasons if we decline to
-        erase a record. If you believe a tag about you is factually wrong, you
-        may also appeal it as described in our{" "}
-        <a href="/terms">Terms of Service</a>.
+        we have a compelling legitimate interest or lawful exception in doing
+        so, in particular, confirmed tags on Minecraft players and the
+        moderation history behind them, as well as security-incident logs,
+        ban-evasion records, and evidence retained to detect or prevent abuse or
+        establish, exercise, or defend legal claims (including under Article
+        17(3)(e) of the UK and EU GDPR), since automatic deletion would allow
+        the blacklist, bans, or legal accountability to be evaded. We assess
+        every request individually, including from Minecraft players who do not
+        use Urchin, balancing your rights against these grounds, and we will
+        provide our written reasons if we decline to erase a record. If you
+        believe a tag about you is factually wrong, you may also appeal it as
+        described in our <a href="/terms">Terms of Service</a>.
       </p>
       <p>
         <strong>Data protection complaints:</strong> If you are unhappy with how
