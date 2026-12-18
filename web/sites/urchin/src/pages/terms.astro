@@ -101,7 +101,7 @@ const SECURITY_EMAIL = PRIVACY_EMAIL;
         of the Service, including to other users through the bot, the Coral API
         and Starfish. Subject to your statutory rights under our{" "}
         <a href="/privacy">Privacy Policy</a>, this licence continues after your
-        account is deleted so that verified tags and the moderation records
+        account is deleted so that confirmed tags and the moderation records
         behind them remain accurate.
       </p>
     </section>
@@ -162,21 +162,21 @@ const SECURITY_EMAIL = PRIVACY_EMAIL;
 
       <h3>Security testing and vulnerability reports</h3>
       <p>
-        Public availability of any Urchin source code does not authorise testing
-        against our live infrastructure. All security testing, fuzzing, load
-        testing, or proof-of-concept reproduction must take place solely on an
-        isolated instance you control. Without our prior written permission, you
-        must not send malformed, automated, repeated, or exploit payloads to{" "}
+        Public availability of any Urchin source code does not authorise
+        security testing against our live infrastructure. All security testing,
+        fuzzing, load testing, or proof-of-concept reproduction must take place
+        solely on an isolated instance you control. Without our prior written
+        permission, you must not send malformed, fuzzing, or exploit payloads to{" "}
         <code>api.urchin.gg</code>, <code>urchin.gg</code>, the Discord bot, or
-        any other live Service endpoint, even to verify impact or prepare a bug
-        report.
+        any other live Service endpoint to probe for vulnerabilities, verify
+        impact, or prepare a bug report.
       </p>
       <p>
-        We do not operate a bug bounty programme and owe no payment, reward, or
-        acknowledgement for vulnerability submissions unless agreed in writing
-        beforehand. Nothing in these Terms grants safe harbour for unauthorised
-        testing. Do not make demands conditioned on disclosing or withholding a
-        vulnerability.
+        We welcome good-faith vulnerability reports based on our public source
+        code or local testing; see Section 16 for how to report privately. We do
+        not operate a bug bounty programme and do not offer financial rewards
+        unless agreed in writing beforehand. Do not make demands conditioned on
+        disclosing or withholding a vulnerability.
       </p>
     </section>
 
@@ -224,9 +224,11 @@ const SECURITY_EMAIL = PRIVACY_EMAIL;
       </p>
       <p>
         Termination does not affect any rights or remedies we have in respect of
-        breaches occurring before termination, and Sections 4, 5 (restrictions
-        on data and keys), 7 (ban evasion), 12, 13, 15, and 17 survive
-        termination. Any illegal activity renders you liable to prosecution.
+        breaches occurring before termination. Provisions that by their nature
+        should survive termination continue to apply, including licences for
+        submitted content and vulnerability reports, API and ban-evasion
+        restrictions, disclaimers, limitations of liability, severability, and
+        governing law.
       </p>
     </section>
 
@@ -296,9 +298,8 @@ const SECURITY_EMAIL = PRIVACY_EMAIL;
         <strong>Security vulnerabilities:</strong> Report privately by email to{" "}
         <a href={`mailto:${SECURITY_EMAIL}`}>{SECURITY_EMAIL}</a>. Please do not
         post exploit payloads, proof-of-concept scripts, or API keys in Discord
-        channels or support tickets. Submitting a report grants us permission to
-        use it to remediate the issue without compensation, and does not waive
-        any breach arising from unauthorised testing.
+        channels or support tickets. Submitting a report gives us permission to
+        use it to fix the issue without compensation.
       </p>
     </section>
 
@@ -307,9 +308,9 @@ const SECURITY_EMAIL = PRIVACY_EMAIL;
       <p>
         These Terms are governed by the laws of England and Wales, and the
         courts of England and Wales have exclusive jurisdiction over any dispute
-        arising out of or relating to them, except that consumers resident in
-        the UK, EEA, or elsewhere retain any mandatory statutory protections and
-        forum rights of their country of residence.
+        arising out of or relating to them, except that consumers retain any
+        mandatory statutory protections and forum rights of their country of
+        residence.
       </p>
     </section>
   </LegalPage>
