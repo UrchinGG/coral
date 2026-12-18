@@ -107,11 +107,28 @@ jobs:
         if: contains(env.PACKAGES, 'coral-admin')
         with:
           node-version: 22
-      - name: Build the admin site that coral-admin's tests serve
+      - name: Build the admin site that coral-admin's tests serve, or reuse the build of the same sources
         if: contains(env.PACKAGES, 'coral-admin')
         working-directory: web
-        run: npm ci && npm run build:admin
-      - run: flock -s "$RUST_LOCK" cargo test $(printf -- '-p %s ' $PACKAGES)
+        env:
+          ADMIN_SITES: /srv/ci/coral/admin-site
+        run: |
+          dist=sites/admin/dist
+          key=$(git ls-tree -r HEAD . | grep -v -e $'\tsites/urchin/' -e $'\tsites/starfish/' | sha256sum | cut -c1-32)
+          if [ -d "$ADMIN_SITES/$key" ]; then
+            mkdir -p "$dist"
+            cp -a "$ADMIN_SITES/$key/." "$dist/"
+            exit 0
+          fi
+          npm ci && npm run build:admin
+          mkdir -p "$ADMIN_SITES"
+          staging=$(mktemp -d "$ADMIN_SITES/.staging.XXXXXX")
+          cp -a "$dist/." "$staging/"
+          mv -T "$staging" "$ADMIN_SITES/$key" 2>/dev/null || rm -rf "$staging"
+          ls -1td "$ADMIN_SITES"/*/ | tail -n +11 | xargs -r rm -rf
+      - name: Install cargo-nextest if the runner lacks it
+        run: command -v cargo-nextest >/dev/null || flock -x "$RUST_LOCK" cargo install cargo-nextest --version 0.9.154 --locked
+      - run: flock -s "$RUST_LOCK" cargo nextest run --no-tests=pass $(printf -- '-p %s ' $PACKAGES)
 
   replay:
     needs: changes

@@ -96,6 +96,10 @@ aes = "0.8"
 rsa = "0.9"
 sha1 = "0.10"
 
+# Panics keep file and line, but debuggers cannot show variables. Builds and links much faster.
+[profile.dev]
+debug = "line-tables-only"
+
 # Optimize rendering pipeline in debug builds
 [profile.dev.package.image]
 opt-level = 3
