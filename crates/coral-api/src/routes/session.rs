@@ -241,18 +241,21 @@ async fn delta_response(
     }))
 }
 
+const MAX_DURATION: Duration = Duration::days(365 * 1000);
+
 pub(crate) fn parse_duration(s: &str) -> Option<Duration> {
-    let (digits, unit) = s.split_at(s.len().checked_sub(1)?);
-    let n: i64 = digits.parse().ok()?;
+    let unit = s.chars().next_back()?;
+    let n: i64 = s[..s.len() - unit.len_utf8()].parse().ok()?;
     if n <= 0 {
         return None;
     }
-    match unit {
-        "h" => Some(Duration::hours(n)),
-        "d" => Some(Duration::days(n)),
-        "w" => Some(Duration::weeks(n)),
-        _ => None,
-    }
+    let duration = match unit {
+        'h' => Duration::try_hours(n)?,
+        'd' => Duration::try_days(n)?,
+        'w' => Duration::try_weeks(n)?,
+        _ => return None,
+    };
+    (duration <= MAX_DURATION).then_some(duration)
 }
 
 #[utoipa::path(
@@ -600,5 +603,46 @@ mod tests {
         assert!(!is_unowned_duration_allowed("1m"));
         assert!(!is_unowned_duration_allowed("-1h"));
         assert!(!is_unowned_duration_allowed("1.5d"));
+        assert!(!is_unowned_duration_allowed("5\u{e4}"));
+    }
+
+    #[test]
+    fn parses_durations() {
+        assert_eq!(parse_duration("48h"), Some(Duration::hours(48)));
+        assert_eq!(parse_duration("10d"), Some(Duration::days(10)));
+        assert_eq!(parse_duration("2w"), Some(Duration::weeks(2)));
+    }
+
+    #[test]
+    fn rejects_malformed_durations_without_panicking() {
+        for s in [
+            "",
+            "h",
+            "0h",
+            "-1h",
+            "1m",
+            "1.5d",
+            "5\u{e4}",
+            "\u{e4}",
+            "5\u{1f600}",
+            "\u{e4}h",
+        ] {
+            assert_eq!(parse_duration(s), None, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_durations_that_would_overflow_dates() {
+        for s in [
+            "9223372036854775807h",
+            "9223372036854775807d",
+            "9223372036854775807w",
+            "999999999w",
+        ] {
+            assert_eq!(parse_duration(s), None, "{s:?}");
+        }
+        let longest = parse_duration("52000w").unwrap();
+        let now = Utc::now();
+        let _ = (now - longest, now + longest);
     }
 }

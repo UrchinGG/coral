@@ -190,6 +190,7 @@ fn build_router(state: AppState, request_log: reqlog::RequestLog) -> Router {
             routes::starfish::router(state.clone()),
         )
         .merge(routes::web::router())
+        .layer(tower_http::catch_panic::CatchPanicLayer::new())
         .layer(axum::middleware::from_fn_with_state(
             request_log,
             reqlog::log_requests,
