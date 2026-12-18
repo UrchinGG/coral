@@ -2,8 +2,13 @@ use std::net::IpAddr;
 
 use reqlog::KeyKind;
 
-/// Words in a user agent that point at scripts, load tools or someone probing the limits.
-pub const SUSPICIOUS_AGENT_WORDS: [&str; 17] = [
+/// Words in a user agent that name a load or attack tool. These rows are flagged.
+pub const ATTACK_AGENT_WORDS: [&str; 8] = [
+    "siege", "slow", "down", "flood", "stress", "attack", "bench", "test",
+];
+
+/// Generic HTTP tooling. Many honest apps send these, so they are listed but not flagged.
+pub const TOOLING_AGENT_WORDS: [&str; 9] = [
     "curl",
     "python",
     "go-http",
@@ -13,15 +18,11 @@ pub const SUSPICIOUS_AGENT_WORDS: [&str; 17] = [
     "httpx",
     "aiohttp",
     "powershell",
-    "siege",
-    "slow",
-    "down",
-    "flood",
-    "stress",
-    "attack",
-    "bench",
-    "test",
 ];
+
+fn suspicious_agent_words() -> impl Iterator<Item = &'static str> {
+    TOOLING_AGENT_WORDS.into_iter().chain(ATTACK_AGENT_WORDS)
+}
 
 /// A caller above this share of all traffic stands out.
 pub const LOUD_SHARE: f64 = 0.10;
@@ -38,15 +39,24 @@ const V6_NETWORK_SEGMENTS: usize = 4;
 
 /// A case-insensitive Postgres regex (for `~*`) matching any suspicious word.
 pub fn agent_pattern() -> String {
-    SUSPICIOUS_AGENT_WORDS.join("|")
+    suspicious_agent_words().collect::<Vec<_>>().join("|")
+}
+
+/// A case-insensitive Postgres regex (for `~*`) matching only attack words.
+pub fn attack_pattern() -> String {
+    ATTACK_AGENT_WORDS.join("|")
 }
 
 pub fn suspicious_words(agent: &str) -> Vec<&'static str> {
     let agent = agent.to_ascii_lowercase();
-    SUSPICIOUS_AGENT_WORDS
-        .into_iter()
+    suspicious_agent_words()
         .filter(|word| agent.contains(word))
         .collect()
+}
+
+pub fn is_attack_agent(agent: &str) -> bool {
+    let agent = agent.to_ascii_lowercase();
+    ATTACK_AGENT_WORDS.iter().any(|word| agent.contains(word))
 }
 
 pub fn share(part: i64, total: i64) -> f64 {
@@ -128,13 +138,18 @@ mod tests {
             assert_eq!(suspicious_words(agent), words, "{agent}");
         }
         assert!(suspicious_words("Starfish/2.4.1 (Minecraft 1.8.9)").is_empty());
+        assert!(is_attack_agent("urchin-siege/1.0"));
+        assert!(is_attack_agent("budget-TEST"));
+        assert!(!is_attack_agent("node"));
+        assert!(!is_attack_agent("axios/1.20.0"));
+        assert!(!is_attack_agent("Python/3.11 aiohttp/3.14.5"));
         assert!(suspicious_words("coral-bot/1.0").is_empty());
     }
 
     #[test]
     fn the_sql_pattern_lists_every_word() {
         let pattern = agent_pattern();
-        for word in SUSPICIOUS_AGENT_WORDS {
+        for word in suspicious_agent_words() {
             assert!(pattern.split('|').any(|listed| listed == word), "{word}");
         }
         assert!(!pattern.contains(['(', '[', '.', '*']));

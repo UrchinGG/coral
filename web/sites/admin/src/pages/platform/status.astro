@@ -257,6 +257,7 @@ import Admin from "@/layouts/Admin.astro";
   interface AgentSignal extends Caller {
     user_agent: string;
     words: string[];
+    flagged: boolean;
     requests: number;
     failures: number;
     networks: number;
@@ -834,7 +835,9 @@ import Admin from "@/layouts/Admin.astro";
       for (const word of agent.words) name.append(flag(word));
       return el(
         "div",
-        { className: "table-row status-agent flagged" },
+        {
+          className: `table-row status-agent${agent.flagged ? " flagged" : ""}`,
+        },
         name,
         requesterCell(agent),
         requestsCell(agent, agent.requests),
@@ -866,7 +869,7 @@ import Admin from "@/layouts/Admin.astro";
       (abuse.networks?.rows.filter(
         (network) => network.loud || network.throttled,
       ).length ?? 0) +
-      (abuse.agents?.rows.length ?? 0) +
+      (abuse.agents?.rows.filter((agent) => agent.flagged).length ?? 0) +
       (abuse.uploads?.rows.length ?? 0)
     );
   }

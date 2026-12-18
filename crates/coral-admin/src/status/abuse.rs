@@ -8,8 +8,8 @@ use sqlx::{FromRow, PgPool};
 
 use super::Failures;
 use super::signals::{
-    INVALID_KEY_PREFIX, agent_pattern, is_failing, is_loud, is_throttled, network_limit_key, share,
-    suspicious_words,
+    INVALID_KEY_PREFIX, agent_pattern, attack_pattern, is_attack_agent, is_failing, is_loud,
+    is_throttled, network_limit_key, share, suspicious_words,
 };
 use crate::error::{AdminError, Context};
 use crate::refs::EntityRef;
@@ -23,7 +23,7 @@ pub const TOP_AGENTS: i64 = 50;
 pub const TOP_UPLOADS: i64 = 50;
 /// The most log rows one abuse table reads, newest first, so a flood cannot outlast the
 /// statement timeout.
-pub const RECENT_ROWS: i64 = 100_000;
+pub const RECENT_ROWS: i64 = 50_000;
 
 const REQUEST_TIMEOUT: i16 = 408;
 const PAYLOAD_TOO_LARGE: i16 = 413;
@@ -123,11 +123,11 @@ static AGENTS_SQL: LazyLock<String> = LazyLock::new(|| {
   FROM {recent}
   WHERE l.user_agent ~* $4
   GROUP BY 1, 2, 3, 4, 5, 6
-  ORDER BY requests DESC
+  ORDER BY (l.user_agent ~* $6) DESC, requests DESC
   LIMIT $5
 )
 SELECT {IDENTITY_COLUMNS} FROM grouped {CALLER_IDENTITY_JOINS}
-ORDER BY grouped.requests DESC",
+ORDER BY (grouped.user_agent ~* $6) DESC, grouped.requests DESC",
         recent = recent("")
     )
 });
@@ -247,6 +247,7 @@ pub struct NetworkSignal {
 pub struct AgentSignal {
     pub user_agent: String,
     pub words: Vec<&'static str>,
+    pub flagged: bool,
     #[serde(flatten)]
     pub caller: Caller,
     pub requests: i64,
@@ -525,6 +526,7 @@ pub(super) async fn agents(
         .bind(RECENT_ROWS)
         .bind(agent_pattern())
         .bind(TOP_AGENTS)
+        .bind(attack_pattern())
         .fetch_all(pool)
         .await
         .context("find suspicious user agents")?;
@@ -533,6 +535,7 @@ pub(super) async fn agents(
         .into_iter()
         .map(|row| AgentSignal {
             words: suspicious_words(&row.user_agent),
+            flagged: is_attack_agent(&row.user_agent),
             caller: row.caller.caller(),
             user_agent: row.user_agent,
             requests: row.requests,
