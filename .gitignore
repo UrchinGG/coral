@@ -28,3 +28,4 @@ postgres_data/
 # Claude
 .claude/
 CLAUDE.md
+/AGENTS.md
