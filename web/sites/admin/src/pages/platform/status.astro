@@ -364,13 +364,20 @@ import Admin from "@/layouts/Admin.astro";
     return share >= BUDGET_BAD ? "bad" : share >= BUDGET_WARN ? "warn" : "ok";
   }
 
-  /** Keeps the last answer on screen when a refresh fails, so an incident never blanks the page. */
+  const latest = new WeakMap<HTMLElement, number>();
+
+  /** Keeps the last answer on screen when a refresh fails, so an incident never blanks the page.
+   *  Only the newest request for a section may draw it, so a slow older answer never wins. */
   async function refresh(holder: HTMLElement, content: () => Promise<Node>) {
+    const ticket = (latest.get(holder) ?? 0) + 1;
+    latest.set(holder, ticket);
     try {
       const node = await content();
+      if (latest.get(holder) !== ticket) return;
       holder.replaceChildren(node);
       holder.dataset.loaded = "1";
     } catch (error) {
+      if (latest.get(holder) !== ticket) return;
       const message = (error as Error).message;
       const retry = () => refresh(holder, content);
       if (!holder.dataset.loaded)
@@ -893,7 +900,19 @@ import Admin from "@/layouts/Admin.astro";
     );
   }
 
+  let refreshing = false;
+
   async function refreshAll() {
+    if (refreshing) return;
+    refreshing = true;
+    try {
+      await refreshSections();
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  async function refreshSections() {
     const loads = [
       refresh(part("health"), healthSection),
       refresh(part("budgets"), budgetsSection),

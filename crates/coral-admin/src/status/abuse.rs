@@ -93,7 +93,7 @@ static NETWORKS_SQL: LazyLock<String> = LazyLock::new(|| {
          count(*) FILTER (WHERE l.key_kind = 'internal') AS internal,
          count(*) FILTER (WHERE {STATUS} = 429) AS rate_limited,
          count(*) FILTER (WHERE {STATUS} >= 400 AND {STATUS} <> 429) AS errors,
-         count(DISTINCT ({CALLER_GROUP})) AS callers,
+         count(DISTINCT ({CALLER_GROUP}, l.key_prefix)) AS callers,
          mode() WITHIN GROUP (ORDER BY l.ip) AS top_ip,
          mode() WITHIN GROUP (ORDER BY l.user_agent) AS top_agent,
          mode() WITHIN GROUP (ORDER BY l.member_id) AS top_member,
