@@ -185,14 +185,32 @@ pub(crate) async fn stored_display_name(state: &AppState, uuid: &str) -> Option<
     name
 }
 
+const DISPLAY_NAME_TTL_SECS: u64 = 600;
+const NO_DISPLAY_NAME_TTL_SECS: u64 = 60;
+
 pub(crate) async fn cached_display_name(state: &AppState, uuid: &str) -> Option<String> {
-    CacheRepository::new(state.db.pool())
+    use redis::AsyncCommands;
+    let key = format!("cache:displayname:{uuid}");
+    let mut redis = state.redis.connection();
+    if let Ok(Some(cached)) = redis.get::<_, Option<String>>(&key).await {
+        return (!cached.is_empty()).then_some(cached);
+    }
+    let name = CacheRepository::new(state.db.pool())
         .get_latest_snapshot(uuid)
         .await
         .ok()
         .flatten()
         .as_ref()
-        .and_then(format_display_name)
+        .and_then(format_display_name);
+    let ttl = if name.is_some() {
+        DISPLAY_NAME_TTL_SECS
+    } else {
+        NO_DISPLAY_NAME_TTL_SECS
+    };
+    let _: Result<(), _> = redis
+        .set_ex(&key, name.clone().unwrap_or_default(), ttl)
+        .await;
+    name
 }
 
 fn resolve_username(hint: Option<String>, player_data: &Option<Value>, uuid: &str) -> String {

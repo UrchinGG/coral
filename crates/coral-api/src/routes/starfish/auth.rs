@@ -50,8 +50,7 @@ async fn rate_limit_client(
     state: &AppState,
     headers: &axum::http::HeaderMap,
 ) -> Result<(), ApiError> {
-    let ip = crate::reqlog::client_ip(headers)
-        .map_or_else(|| "unknown".to_string(), |ip| ip.to_string());
+    let ip = crate::reqlog::limit_key(crate::reqlog::client_ip(headers));
     rate_limit(state, &format!("sf:auth-ip:{ip}"), 30).await
 }
 
@@ -405,8 +404,14 @@ pub async fn fetch_discord_user(access_token: &str) -> Result<DiscordUser, ApiEr
         .await
         .map_err(|e| ApiError::Upstream(format!("Discord API error: {e}")))?;
 
-    if !response.status().is_success() {
-        return Err(ApiError::Unauthorized("Invalid Discord token".into()));
+    match response.status() {
+        status if status.is_success() => {}
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
+            return Err(ApiError::Unauthorized("Invalid Discord token".into()));
+        }
+        status => {
+            return Err(ApiError::Upstream(format!("Discord API returned {status}")));
+        }
     }
 
     response

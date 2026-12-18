@@ -324,10 +324,27 @@ async fn fetch_releases(config: &StarfishConfig) -> Result<Vec<GitHubRelease>, A
     {
         return Ok(releases.clone());
     }
-    let releases = fetch_releases_uncached(config).await?;
-    *cached = Some((std::time::Instant::now(), releases.clone()));
-    Ok(releases)
+    let stale = cached.as_ref().map(|(_, releases)| releases.clone());
+    let mut failed_at = RELEASES_FAILED_AT.lock().await;
+    if failed_at.is_some_and(|at| at.elapsed() < RELEASES_RETRY_AFTER_FAILURE) {
+        return stale.ok_or_else(|| ApiError::Upstream("GitHub releases are unavailable".into()));
+    }
+    match fetch_releases_uncached(config).await {
+        Ok(releases) => {
+            *failed_at = None;
+            *cached = Some((std::time::Instant::now(), releases.clone()));
+            Ok(releases)
+        }
+        Err(e) => {
+            *failed_at = Some(std::time::Instant::now());
+            stale.ok_or(e)
+        }
+    }
 }
+
+static RELEASES_FAILED_AT: tokio::sync::Mutex<Option<std::time::Instant>> =
+    tokio::sync::Mutex::const_new(None);
+const RELEASES_RETRY_AFTER_FAILURE: std::time::Duration = std::time::Duration::from_secs(15);
 
 async fn fetch_releases_uncached(config: &StarfishConfig) -> Result<Vec<GitHubRelease>, ApiError> {
     let url = format!("{GITHUB_API_URL}/repos/{}/releases", config.github_repo);

@@ -112,9 +112,9 @@ async fn bearer_discord_id(
         return cached.parse().map_err(|_| invalid());
     }
 
-    let ip = crate::reqlog::client_ip(headers)
-        .map_or_else(|| "unknown".to_string(), |ip| ip.to_string());
+    let ip = crate::reqlog::limit_key(crate::reqlog::client_ip(headers));
     rate_limit(state, &format!("sf:bearer-lookup:{ip}"), 30).await?;
+    rate_limit(state, "sf:bearer-lookup:all", BEARER_LOOKUPS_PER_WINDOW).await?;
 
     let discord_id = match auth::fetch_discord_user(bearer_token).await {
         Ok(user) => user.id.parse::<i64>().ok(),
@@ -127,6 +127,10 @@ async fn bearer_discord_id(
         .await;
     discord_id.ok_or_else(invalid)
 }
+
+/// Discord bans an address after 10,000 invalid requests in 10 minutes, so unknown
+/// bearer tokens are checked well below that across every caller together.
+const BEARER_LOOKUPS_PER_WINDOW: i64 = 2_000;
 
 pub fn router(state: AppState) -> Router<AppState> {
     if state.starfish.is_none() {

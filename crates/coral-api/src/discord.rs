@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 
 const CACHE_TTL_SECS: u64 = 900;
 const MISSING_TTL_SECS: u64 = 900;
-const BACKOFF_KEY: &str = "cache:discord:backoff";
+const NOT_MEMBER_TTL_SECS: u64 = 60;
+const BACKOFF_PREFIX: &str = "cache:discord:backoff:";
+const GLOBAL_SCOPE: &str = "global";
 const DEFAULT_BACKOFF_SECS: u64 = 5;
 const MAX_BACKOFF_SECS: u64 = 60;
 
@@ -33,26 +35,45 @@ impl DiscordResolver {
     }
 
     pub async fn is_guild_member(&self, guild_id: u64, user_id: u64) -> Option<bool> {
+        let not_member_key = not_member_cache_key(guild_id, user_id);
+        if self
+            .redis
+            .clone()
+            .exists(&not_member_key)
+            .await
+            .unwrap_or(false)
+        {
+            return Some(false);
+        }
         let response = self
-            .get(&format!(
-                "https://discord.com/api/v10/guilds/{guild_id}/members/{user_id}"
-            ))
+            .get(
+                "guild_member",
+                &format!("https://discord.com/api/v10/guilds/{guild_id}/members/{user_id}"),
+            )
             .await?;
 
         match response.status() {
             StatusCode::OK => Some(true),
-            StatusCode::NOT_FOUND => Some(false),
+            StatusCode::NOT_FOUND => {
+                let _: Result<(), _> = self
+                    .redis
+                    .clone()
+                    .set_ex(&not_member_key, 1, NOT_MEMBER_TTL_SECS)
+                    .await;
+                Some(false)
+            }
             _ => None,
         }
     }
 
-    async fn get(&self, url: &str) -> Option<reqwest::Response> {
+    async fn get(&self, route: &str, url: &str) -> Option<reqwest::Response> {
+        let keys = [backoff_key(GLOBAL_SCOPE), backoff_key(route)];
         if self
             .redis
             .clone()
-            .exists(BACKOFF_KEY)
+            .exists::<_, u32>(&keys)
             .await
-            .unwrap_or(false)
+            .is_ok_and(|backing_off| backing_off > 0)
         {
             return None;
         }
@@ -72,7 +93,13 @@ impl DiscordResolver {
                 .filter(|v| v.is_finite())
                 .map_or(DEFAULT_BACKOFF_SECS, |v| v.ceil() as u64)
                 .clamp(1, MAX_BACKOFF_SECS);
-            let _: Result<(), _> = self.redis.clone().set_ex(BACKOFF_KEY, 1, secs).await;
+            let global = response.headers().get("x-ratelimit-global").is_some()
+                || response
+                    .headers()
+                    .get("x-ratelimit-scope")
+                    .is_some_and(|scope| scope == "global");
+            let key = backoff_key(if global { GLOBAL_SCOPE } else { route });
+            let _: Result<(), _> = self.redis.clone().set_ex(key, 1, secs).await;
             return None;
         }
         Some(response)
@@ -128,7 +155,10 @@ impl DiscordResolver {
     async fn fetch_profile(&self, user_id: u64) -> Option<DiscordProfile> {
         let cache_key = profile_cache_key(user_id);
         let response = self
-            .get(&format!("https://discord.com/api/v10/users/{user_id}"))
+            .get(
+                "user",
+                &format!("https://discord.com/api/v10/users/{user_id}"),
+            )
             .await?;
         if response.status() == StatusCode::NOT_FOUND {
             let _: Result<(), _> = self
@@ -162,6 +192,14 @@ impl DiscordResolver {
 
 fn profile_cache_key(user_id: u64) -> String {
     format!("cache:discord:profile:{user_id}")
+}
+
+fn backoff_key(scope: &str) -> String {
+    format!("{BACKOFF_PREFIX}{scope}")
+}
+
+fn not_member_cache_key(guild_id: u64, user_id: u64) -> String {
+    format!("cache:discord:not_member:{guild_id}:{user_id}")
 }
 
 fn missing_profile_cache_key(user_id: u64) -> String {

@@ -15,7 +15,6 @@
         health_timeout 2s
         health_passes 1
         health_fails 2
-        fail_duration 10s
     }
 }
 

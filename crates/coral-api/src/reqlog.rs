@@ -91,7 +91,9 @@ pub async fn drain(writer: JoinHandle<()>) {
 
 pub async fn log_requests(State(log): State<RequestLog>, request: Request, next: Next) -> Response {
     if request.uri().path() == HEALTH_PATH {
-        return next.run(request).await;
+        let (parts, body) = request.into_parts();
+        discard_body(body.into_data_stream()).await;
+        return next.run(Request::from_parts(parts, Body::empty())).await;
     }
     let started = Instant::now();
     let facts = RequestFacts::capture(&request);
@@ -163,6 +165,17 @@ impl RequestFacts {
     }
 }
 
+/// Reads the rest of a body without keeping it. Answering before the upload
+/// finishes makes hyper close the connection, and the proxy counts a closed
+/// connection against the whole instance.
+async fn discard_body(mut stream: axum::body::BodyDataStream) {
+    while let Some(Ok(_)) = stream.next().await {}
+}
+
+/// Callers who never proved who they are keep only the start of their body, so junk
+/// uploads cannot fill the request log.
+const ANONYMOUS_BODY_BYTES: usize = 1024;
+
 impl ReceivedBody {
     async fn read(body: Body) -> Self {
         let declared = body.size_hint().exact();
@@ -177,7 +190,9 @@ impl ReceivedBody {
                 };
             };
             if buffer.len() + chunk.len() > MAX_REQUEST_BODY {
-                return Self::too_large(buffer, &chunk, declared);
+                let too_large = Self::too_large(buffer, &chunk, declared);
+                discard_body(stream).await;
+                return too_large;
             }
             buffer.extend_from_slice(&chunk);
         }
@@ -231,6 +246,12 @@ impl Exchange {
             _ => outcome.map(|outcome| outcome.reason.to_owned()),
         };
         let accepted = route_matched && semantic_status < FIRST_ERROR_STATUS;
+        let body = self.body.bytes();
+        let identified = caller.member_id.is_some() || caller.key_kind == KeyKind::Internal;
+        let kept_body = match identified {
+            true => &body[..],
+            false => &body[..body.len().min(ANONYMOUS_BODY_BYTES)],
+        };
         LogEntry {
             request_id: reqlog::request_id_for(ts),
             ts,
@@ -249,7 +270,7 @@ impl Exchange {
             error,
             detail: Detail::capture(
                 self.facts.headers,
-                self.body.bytes(),
+                kept_body,
                 self.body.size(),
                 accepted,
                 self.recorded.server_error,
@@ -305,6 +326,25 @@ fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
 }
 
+/// The address a per-client limit is keyed on. One IPv6 subscriber usually holds a whole
+/// /64, so its addresses share one key.
+pub(crate) fn limit_key(ip: Option<IpAddr>) -> String {
+    match ip {
+        Some(IpAddr::V6(v6)) if v6.to_ipv4_mapped().is_none() => {
+            let segments = v6.segments();
+            format!(
+                "{:x}:{:x}:{:x}:{:x}::/64",
+                segments[0], segments[1], segments[2], segments[3]
+            )
+        }
+        Some(IpAddr::V6(v6)) => v6
+            .to_ipv4_mapped()
+            .map_or_else(String::new, |v4| v4.to_string()),
+        Some(ip) => ip.to_string(),
+        None => "unknown".to_string(),
+    }
+}
+
 pub(crate) fn client_ip(headers: &HeaderMap) -> Option<IpAddr> {
     headers
         .get(CLIENT_IP_HEADER)
@@ -340,3 +380,27 @@ fn subject_sources() -> Result<SubjectSources> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod limit_key_tests {
+    use super::limit_key;
+
+    #[test]
+    fn ipv6_addresses_in_one_slash_64_share_a_key() {
+        let a = limit_key(Some("2001:db8:1:2:aaaa::1".parse().unwrap()));
+        let b = limit_key(Some("2001:db8:1:2:ffff:ffff:ffff:ffff".parse().unwrap()));
+        assert_eq!(a, b);
+        assert_eq!(a, "2001:db8:1:2::/64");
+        assert_ne!(a, limit_key(Some("2001:db8:1:3::1".parse().unwrap())));
+    }
+
+    #[test]
+    fn ipv4_and_mapped_ipv4_keep_the_full_address() {
+        assert_eq!(limit_key(Some("1.2.3.4".parse().unwrap())), "1.2.3.4");
+        assert_eq!(
+            limit_key(Some("::ffff:1.2.3.4".parse().unwrap())),
+            "1.2.3.4"
+        );
+        assert_eq!(limit_key(None), "unknown");
+    }
+}

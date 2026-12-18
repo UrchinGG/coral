@@ -14,6 +14,7 @@ use crate::traffic::class::StatusClass;
 
 const PAGE_SIZE: i64 = 50;
 const TOP_CLIENTS: i64 = 50;
+const CLIENT_SAMPLE: i64 = 50_000;
 const HIDDEN: &str = "[hidden]";
 const SHORTEST_SECRET: usize = 8;
 const SECRET_NAME_PARTS: [&str; 11] = [
@@ -55,6 +56,7 @@ pub struct WasteRequests {
     block: Option<Block>,
     retention_days: u64,
     clients: Option<Vec<Client>>,
+    clients_sampled_from: Option<i64>,
     items: Vec<WasteRequest>,
     next_cursor: Option<String>,
 }
@@ -78,6 +80,8 @@ struct Client {
     since_block: Option<i64>,
     #[serde(serialize_with = "serde_ts::micros")]
     last_seen: DateTime<Utc>,
+    #[serde(skip)]
+    sampled: i64,
 }
 
 #[derive(Serialize)]
@@ -153,17 +157,18 @@ pub async fn waste_requests(
         until: filter.to.map_or(now, |to| to.min(now)),
         filter: &filter,
     };
-    let clients = match before {
-        Some(_) => None,
-        None => Some(
-            clients(
+    let (clients, clients_sampled_from) = match before {
+        Some(_) => (None, None),
+        None => {
+            let (clients, capped) = clients(
                 pool,
                 &scope,
                 block.as_ref().map(|block| block.blocked_at),
                 &secrets,
             )
-            .await?,
-        ),
+            .await?;
+            (Some(clients), capped.then_some(CLIENT_SAMPLE))
+        }
     };
     let mut query = QueryBuilder::<Postgres>::new(
         "SELECT l.ts, l.method, l.route, l.path, l.query, l.status,
@@ -195,6 +200,7 @@ pub async fn waste_requests(
         block,
         retention_days: LOG_RETENTION_DAYS,
         clients,
+        clients_sampled_from,
         items: records
             .into_iter()
             .map(|record| scrubbed(record, &secrets))
@@ -264,34 +270,46 @@ async fn clients(
     scope: &Scope<'_>,
     blocked_at: Option<DateTime<Utc>>,
     secrets: &[String],
-) -> Result<Vec<Client>, AdminError> {
+) -> Result<(Vec<Client>, bool), AdminError> {
     let mut query = QueryBuilder::<Postgres>::new(
-        "SELECT l.method, coalesce(l.route, l.path) AS route, l.key_kind, l.user_agent,
+        "SELECT recent.method, recent.route, recent.key_kind, recent.user_agent,
             count(*) AS requests,
-            count(*) FILTER (WHERE l.status >= 400) AS failed,
+            count(*) FILTER (WHERE recent.status >= 400) AS failed,
             CASE WHEN ",
     );
     query
         .push_bind(blocked_at)
-        .push("::timestamptz IS NULL THEN NULL ELSE count(*) FILTER (WHERE l.ts >= ")
+        .push("::timestamptz IS NULL THEN NULL ELSE count(*) FILTER (WHERE recent.ts >= ")
         .push_bind(blocked_at)
-        .push(") END AS since_block, max(l.ts) AS last_seen FROM api_request_log l");
+        .push(
+            ") END AS since_block, max(recent.ts) AS last_seen,
+            (sum(count(*)) OVER ())::bigint AS sampled
+         FROM (SELECT l.method, coalesce(l.route, l.path) AS route, l.key_kind,
+                l.user_agent, l.status, l.ts
+               FROM api_request_log l",
+        );
     scope.push_where(&mut query);
     query
-        .push(" GROUP BY 1, 2, 3, 4 ORDER BY count(*) DESC LIMIT ")
+        .push(" ORDER BY l.ts DESC LIMIT ")
+        .push_bind(CLIENT_SAMPLE)
+        .push(") AS recent GROUP BY 1, 2, 3, 4 ORDER BY count(*) DESC LIMIT ")
         .push_bind(TOP_CLIENTS);
     let clients: Vec<Client> = query
         .build_query_as()
         .fetch_all(pool)
         .await
         .context("count the endpoints and user agents an account called")?;
-    Ok(clients
+    let capped = clients
+        .first()
+        .is_some_and(|client| client.sampled >= CLIENT_SAMPLE);
+    let clients = clients
         .into_iter()
         .map(|client| Client {
             route: client.route.map(|route| hide_secrets(&route, secrets)),
             ..client
         })
-        .collect())
+        .collect();
+    Ok((clients, capped))
 }
 
 fn scrubbed(record: RequestRecord, secrets: &[String]) -> WasteRequest {

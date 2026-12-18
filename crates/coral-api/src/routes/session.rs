@@ -217,6 +217,7 @@ async fn delta_response(
     from: DateTime<Utc>,
 ) -> Result<Json<SessionDeltaResponse>, ApiError> {
     let (uuid, _) = player::resolve_identifier(state, player).await?;
+    let _permit = crate::heavy::reconstruction_permit().await?;
     let cache = CacheRepository::new(state.db.pool());
 
     let snapshot = cache

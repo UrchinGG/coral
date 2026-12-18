@@ -89,8 +89,7 @@ async fn sign_in(
     Query(query): Query<SignInQuery>,
 ) -> Result<Response, ApiError> {
     let config = require_starfish(&state)?;
-    let ip = crate::reqlog::client_ip(&headers)
-        .map_or_else(|| "unknown".to_string(), |ip| ip.to_string());
+    let ip = crate::reqlog::limit_key(crate::reqlog::client_ip(&headers));
     crate::routes::starfish::rate_limit(&state, &format!("web:signin:{ip}"), 30).await?;
     let nonce = session::random_token();
     let return_to = session::return_address(query.return_to.as_deref());

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Result;
@@ -11,7 +12,8 @@ use database::{CacheRepository, MemberRepository};
 use super::bedwars::Bedwars;
 use super::{
     CACHE_TTL_SECS, GameStats, OverallCache, StatsError, disable_components, evict_expired,
-    extract_tag_icons, fetch_skin, map_api_error, resolve_uuid, send_deferred_error, spawn_expiry,
+    extract_tag_icons, fetch_skin, map_api_error, reject_if_throttled, render_blocking,
+    resolve_uuid, send_deferred_error, spawn_expiry,
 };
 use crate::framework::Data;
 
@@ -72,7 +74,7 @@ pub(super) async fn run<G: GameStats>(
     match result {
         Ok(mut cache) => {
             cache.sender_id = sender_id;
-            let png = render_and_encode::<G>(&cache)?;
+            let png = render_blocking(render_job(&cache, cache.mode.clone())).await?;
             debug!(at = ?t.elapsed(), "render done");
 
             let mode_row = CreateActionRow::SelectMenu(G::create_mode_dropdown(
@@ -147,8 +149,11 @@ pub(super) async fn handle_mode_switch<G: GameStats>(
     let Some((cache_key, mode)) = G::parse_mode_interaction(component) else {
         return Ok(());
     };
+    if reject_if_throttled(ctx, component).await? {
+        return Ok(());
+    }
 
-    match resolve_mode_switch::<G>(data, &cache_key, mode.clone(), component.user.id.get()) {
+    match resolve_mode_switch::<G>(data, &cache_key, mode, component.user.id.get()).await {
         CacheResult::Ok(png, mode_row) => {
             component
                 .create_response(
@@ -183,67 +188,60 @@ pub(super) async fn handle_mode_switch<G: GameStats>(
 
 pub async fn bedwars_card(data: &Data, uuid: &str) -> Option<(BedwarsPlayerStats, Vec<u8>)> {
     let cache = fetch_player_data::<Bedwars>(data, uuid).await.ok()?;
-    let png = render_and_encode::<Bedwars>(&cache)
+    let png = render_blocking(render_job(&cache, cache.mode.clone()))
+        .await
         .inspect_err(|e| tracing::warn!("Failed to render the bedwars card for {uuid}: {e}"))
         .ok()?;
     Some((cache.stats, png))
 }
 
-fn resolve_mode_switch<G: GameStats>(
+async fn resolve_mode_switch<G: GameStats>(
     data: &Data,
     cache_key: &str,
     mode: G::ModeSelection,
     user_id: u64,
 ) -> CacheResult<'static> {
-    let mut store = G::overall_cache(data).lock().unwrap();
+    let (job, mode_row) = {
+        let mut store = G::overall_cache(data).lock().unwrap();
 
-    let Some(entry) = store.get_mut(cache_key) else {
-        return CacheResult::Expired;
+        let Some(entry) = store.get_mut(cache_key) else {
+            return CacheResult::Expired;
+        };
+        if entry.last_interaction.elapsed().as_secs() > CACHE_TTL_SECS {
+            store.remove(cache_key);
+            return CacheResult::Expired;
+        }
+        if entry.sender_id != user_id {
+            (render_job(entry, mode), None)
+        } else {
+            entry.mode = mode;
+            entry.last_interaction = Instant::now();
+            let mode_row = CreateActionRow::SelectMenu(G::create_mode_dropdown(
+                G::OVERALL_MODE_ID,
+                cache_key,
+                &entry.mode,
+                &entry.stats,
+            ));
+            (render_job(entry, entry.mode.clone()), Some(mode_row))
+        }
     };
-    if entry.last_interaction.elapsed().as_secs() > CACHE_TTL_SECS {
-        store.remove(cache_key);
-        return CacheResult::Expired;
-    }
-    if entry.sender_id != user_id {
-        return render_ephemeral::<G>(entry, &mode);
-    }
 
-    entry.mode = mode;
-    entry.last_interaction = Instant::now();
-    let mode_row = CreateActionRow::SelectMenu(G::create_mode_dropdown(
-        G::OVERALL_MODE_ID,
-        cache_key,
-        &entry.mode,
-        &entry.stats,
-    ));
-
-    match render_and_encode::<G>(entry) {
-        Ok(png) => CacheResult::Ok(png, mode_row),
-        Err(_) => CacheResult::Expired,
+    match (render_blocking(job).await, mode_row) {
+        (Ok(png), Some(mode_row)) => CacheResult::Ok(png, mode_row),
+        (Ok(png), None) => CacheResult::Ephemeral(png),
+        (Err(_), _) => CacheResult::Expired,
     }
 }
 
-fn render_ephemeral<G: GameStats>(
-    entry: &mut OverallCache<G>,
-    mode: &G::ModeSelection,
-) -> CacheResult<'static> {
-    let original = std::mem::replace(&mut entry.mode, mode.clone());
-    let result = render_and_encode::<G>(entry);
-    entry.mode = original;
-    match result {
-        Ok(png) => CacheResult::Ephemeral(png),
-        Err(_) => CacheResult::Expired,
-    }
-}
-
-fn render_and_encode<G: GameStats>(cache: &OverallCache<G>) -> Result<Vec<u8>> {
-    G::render_overall(
-        &cache.stats,
-        &cache.mode,
-        cache.skin.as_ref(),
-        &cache.snapshots,
-        &cache.tag_icons,
-    )
+fn render_job<G: GameStats>(
+    cache: &OverallCache<G>,
+    mode: G::ModeSelection,
+) -> impl FnOnce() -> Result<Vec<u8>> + Send + use<G> {
+    let stats = cache.stats.clone();
+    let skin = cache.skin.clone();
+    let snapshots = cache.snapshots.clone();
+    let tag_icons = cache.tag_icons.clone();
+    move || G::render_overall(&stats, &mode, skin.as_deref(), &snapshots, &tag_icons)
 }
 
 async fn fetch_player_data<G: GameStats>(
@@ -310,9 +308,9 @@ async fn fetch_player_data<G: GameStats>(
 
     Ok(OverallCache {
         stats,
-        skin: skin_result.map(|s| s.data),
+        skin: skin_result.map(|s| Arc::new(s.data)),
         tag_icons: extract_tag_icons(&resp.tags),
-        snapshots,
+        snapshots: Arc::new(snapshots),
         mode,
         sender_id: 0,
         last_interaction: Instant::now(),

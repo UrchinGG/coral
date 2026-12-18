@@ -350,10 +350,18 @@ async fn authorize_with_minecraft(
     Ok(())
 }
 
+const MEMBERSHIP_CHECKS_PER_WINDOW: i64 = 120;
+
 async fn require_home_guild_membership(state: &AppState, discord_id: i64) -> Result<(), ApiError> {
     let guild_id = state
         .home_guild_id
         .ok_or_else(|| ApiError::ServiceUnavailable("home guild not configured".into()))?;
+    crate::routes::starfish::rate_limit(
+        state,
+        &format!("tag:membership:{discord_id}"),
+        MEMBERSHIP_CHECKS_PER_WINDOW,
+    )
+    .await?;
     match state
         .discord
         .is_guild_member(guild_id, discord_id as u64)
@@ -572,11 +580,14 @@ fn is_plausible_api_key(api_key: &str) -> bool {
 }
 
 fn invalid_key_bucket(client: Option<std::net::IpAddr>) -> String {
-    let client = client.map_or_else(|| "unknown".to_string(), |ip| ip.to_string());
+    let client = crate::reqlog::limit_key(client);
     format!("{INVALID_KEY_PREFIX}{client}")
 }
 
-async fn too_many_invalid_keys(state: &AppState, client: Option<std::net::IpAddr>) -> bool {
+pub(crate) async fn too_many_invalid_keys(
+    state: &AppState,
+    client: Option<std::net::IpAddr>,
+) -> bool {
     use redis::AsyncCommands;
     state
         .redis
@@ -589,14 +600,18 @@ async fn too_many_invalid_keys(state: &AppState, client: Option<std::net::IpAddr
 }
 
 async fn refuse_invalid_key(state: &AppState, client: Option<std::net::IpAddr>) -> KeyRefusal {
-    use redis::AsyncCommands;
     record_caller(Caller::anonymous(KeyKind::Invalid));
+    count_invalid_key(state, client).await;
+    StatusCode::UNAUTHORIZED.into()
+}
+
+pub(crate) async fn count_invalid_key(state: &AppState, client: Option<std::net::IpAddr>) {
+    use redis::AsyncCommands;
     let bucket = invalid_key_bucket(client);
     let mut redis = state.redis.connection();
     if let Ok(1) = redis.incr::<_, _, i64>(&bucket, 1).await {
         let _: Result<(), _> = redis.expire(&bucket, INVALID_KEY_WINDOW_SECS).await;
     }
-    StatusCode::UNAUTHORIZED.into()
 }
 
 async fn authenticate_key(
