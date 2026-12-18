@@ -80,15 +80,6 @@ jobs:
           fetch-depth: 0
       - run: python3 .github/policy.py "${{ github.event.pull_request.base.sha }}"
 
-  fmt:
-    needs: changes
-    if: needs.changes.outputs.rust == 'true'
-    runs-on: [self-hosted, linux, coral]
-    steps:
-      - uses: actions/checkout@v6
-      - run: echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
-      - run: flock -s "$RUST_LOCK" cargo fmt --all -- --check
-
   clippy:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
@@ -99,6 +90,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - run: echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+      - run: flock -s "$RUST_LOCK" cargo fmt --all -- --check
       - run: flock -s "$RUST_LOCK" cargo clippy --all-targets $(printf -- '-p %s ' $PACKAGES)
 
   test:
@@ -160,17 +152,34 @@ jobs:
       - run: npm ci
       - run: npx prettier --check .
       - run: echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
-      - name: Build the replay viewer
+      - name: Build the replay viewer, or reuse the build of the same replay sources
         env:
           CARGO_TARGET_DIR: /srv/ci/coral/replay
+          VIEWERS: /srv/ci/coral/viewer
         run: |
+          pkg=sites/urchin/src/viewer/pkg
+          key="$(git rev-parse HEAD:replay)-$(rustc -V | sha256sum | cut -c1-12)"
+          if [ -d "$VIEWERS/$key" ]; then
+            cp -a "$VIEWERS/$key/." "$pkg/"
+            exit 0
+          fi
           command -v wasm-pack >/dev/null || flock -x "$RUST_LOCK" cargo install wasm-pack --version 0.13.1 --locked
           flock -s "$RUST_LOCK" npm run build:viewer
+          mkdir -p "$VIEWERS"
+          staging=$(mktemp -d "$VIEWERS/.staging.XXXXXX")
+          cp -a "$pkg/." "$staging/"
+          mv -T "$staging" "$VIEWERS/$key" 2>/dev/null || rm -rf "$staging"
+          ls -1td "$VIEWERS"/*/ | tail -n +11 | xargs -r rm -rf
+      # The admin site ships inside coral-admin, whose test job checks and builds it.
       - name: Build
         env:
           URCHIN_URL: ${{ github.event_name == 'pull_request' && format('https://pr-{0}.urchin.gg', github.event.pull_request.number) || 'https://urchin.gg' }}
           STARFISH_URL: ${{ github.event_name == 'pull_request' && format('https://pr-{0}-starfish.urchin.gg', github.event.pull_request.number) || 'https://starfish.urchin.gg' }}
-        run: npm run build
+        run: |
+          npm run build:urchin &
+          urchin=$!
+          npm run build:starfish
+          wait "$urchin"
 
       - name: Publish
         if: env.LIVE == 'true'
@@ -241,7 +250,7 @@ jobs:
           docker push --all-tags "$REGISTRY/$RECORDER"
 
   deploy:
-    needs: [changes, fmt, clippy, test, web, images]
+    needs: [changes, clippy, test, web, images]
     if: >-
       !cancelled() && !contains(needs.*.result, 'failure')
       && github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
