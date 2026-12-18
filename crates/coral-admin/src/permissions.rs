@@ -25,6 +25,7 @@ pub enum Permission {
     KeyLimitsWrite,
     ReviewsManage,
     KeysLookup,
+    StatusRead,
     KeysManage,
     Traffic,
     Starfish,
@@ -45,6 +46,7 @@ const ROUTES: &[(Option<Method>, &str, Permission)] = &[
     (POST, "/labels", Permission::Staff),
     (GET, "/overview", Permission::Staff),
     (GET, "/traffic/upstream", Permission::Staff),
+    (GET, "/status/*", Permission::StatusRead),
     (GET, "/moderation/recent", Permission::Staff),
     (ANY, "/recorder/recordings", Permission::Staff),
     (POST, "/recorder/recordings/*/access", Permission::Staff),
@@ -109,7 +111,7 @@ const ROUTES: &[(Option<Method>, &str, Permission)] = &[
 ];
 
 impl Permission {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::SignedIn,
         Self::Staff,
         Self::PlayersRead,
@@ -123,6 +125,7 @@ impl Permission {
         Self::KeyLimitsWrite,
         Self::ReviewsManage,
         Self::KeysLookup,
+        Self::StatusRead,
         Self::KeysManage,
         Self::Traffic,
         Self::Starfish,
@@ -143,7 +146,8 @@ impl Permission {
             Self::AccessLevelWrite
             | Self::KeyLimitsWrite
             | Self::ReviewsManage
-            | Self::KeysLookup => AccessRank::Admin,
+            | Self::KeysLookup
+            | Self::StatusRead => AccessRank::Admin,
             Self::KeysManage | Self::Traffic | Self::Starfish | Self::Owner => AccessRank::Owner,
         }
     }
@@ -259,6 +263,9 @@ mod tests {
             "/accounts/1/waste-requests",
             "/traffic/waste-charges",
             "/traffic/waste-at-risk",
+            "/status/health",
+            "/status/budgets",
+            "/status/abuse",
         ] {
             assert_eq!(needs(Method::GET, path), AccessRank::Admin, "{path}");
         }
@@ -274,6 +281,8 @@ mod tests {
             (Method::POST, "/accounts/1/dev-key"),
             (Method::POST, "/accounts/1/lock"),
             (Method::GET, "/traffic/summary"),
+            (Method::POST, "/status/health"),
+            (Method::GET, "/status"),
             (Method::GET, "/sync/servers"),
             (Method::GET, "/extensions"),
             (Method::GET, "/starfish/users"),

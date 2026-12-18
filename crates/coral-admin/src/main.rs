@@ -41,6 +41,7 @@ mod serde_id;
 mod serde_ts;
 mod session;
 mod state;
+mod status;
 mod sync_settings;
 mod traffic;
 mod views;
