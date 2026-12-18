@@ -50,6 +50,8 @@ export const recordingSource = (id: string, key: string | null) => {
     const fetched = ready(waiting).then(() =>
       download(`${address}/download${access}`),
     );
+    // read() reports the failure; this only stops it surfacing as unhandled before then.
+    fetched.catch(() => {});
     return {
       name: `${id}.mcpr`,
       link,
