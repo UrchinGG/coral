@@ -22,6 +22,7 @@ chrono.workspace = true
 dotenvy = "0.15"
 sha2 = "0.10"
 hex = "0.4"
+zstd-safe = { version = "7.2", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 reqlog = { path = "../reqlog" }

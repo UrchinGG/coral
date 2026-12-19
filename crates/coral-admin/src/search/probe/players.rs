@@ -218,10 +218,10 @@ async fn snapshot_holders(
         "SELECT uuid::uuid AS uuid, bool_or(newest) AS recent,
                 coalesce(max(timestamp) FILTER (WHERE newest), min(timestamp)) AS seen
          FROM (
-           (SELECT uuid, timestamp, true AS newest FROM player_snapshots
+           (SELECT uuid, timestamp, true AS newest FROM player_history
             WHERE lower(username) = $1 ORDER BY timestamp DESC LIMIT $2)
            UNION ALL
-           (SELECT uuid, timestamp, false FROM player_snapshots
+           (SELECT uuid, timestamp, false FROM player_history
             WHERE lower(username) = $1 ORDER BY timestamp LIMIT $2)
          ) scanned
          GROUP BY uuid
@@ -263,7 +263,7 @@ async fn current_names(
             "SELECT v.uuid, s.username
              FROM unnest($1::text[]) AS v(uuid)
              CROSS JOIN LATERAL (
-               SELECT username FROM player_snapshots
+               SELECT username FROM player_history
                WHERE uuid = v.uuid AND username IS NOT NULL
                ORDER BY timestamp DESC
                LIMIT 1

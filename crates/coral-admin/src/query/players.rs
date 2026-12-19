@@ -213,7 +213,7 @@ fn cached_uuid(raw: &str) -> Option<Uuid> {
 async fn snapshot_owners(db: &Database, name: &str) -> Result<Vec<Uuid>, AdminError> {
     let mut tx = begin_bounded(db.pool(), EXPANSION_TIMEOUT).await?;
     let owners = sqlx::query_scalar(
-        "SELECT DISTINCT uuid::uuid FROM player_snapshots WHERE lower(username) = $1 LIMIT $2",
+        "SELECT DISTINCT uuid::uuid FROM player_history WHERE lower(username) = $1 LIMIT $2",
     )
     .bind(name)
     .bind(MAX_UUIDS_PER_NAME)
@@ -232,7 +232,7 @@ async fn name_history(
     let spans: Vec<NameSpan> = sqlx::query_as(
         "SELECT uuid::text AS uuid, lower(username) AS name,
                 min(timestamp) AS first_seen, max(timestamp) AS last_seen
-         FROM player_snapshots
+         FROM player_history
          WHERE uuid = ANY($1) AND username IS NOT NULL
          GROUP BY uuid, lower(username)",
     )
@@ -405,15 +405,15 @@ mod tests {
     }
 
     async fn seed_snapshots(db: &Database, uuid: &str, names: &[(&str, &str)]) {
-        sqlx::query("DELETE FROM player_snapshots WHERE uuid = $1")
+        sqlx::query("DELETE FROM player_history WHERE uuid = $1")
             .bind(uuid)
             .execute(db.pool())
             .await
             .unwrap();
         for (name, at) in names {
             sqlx::query(
-                "INSERT INTO player_snapshots (uuid, timestamp, username, is_baseline, data)
-                 VALUES ($1, $2::timestamptz, $3, true, '{}')",
+                "INSERT INTO player_history (uuid, timestamp, username, data)
+                 VALUES ($1, $2::timestamptz, $3, '{}')",
             )
             .bind(uuid)
             .bind(at)

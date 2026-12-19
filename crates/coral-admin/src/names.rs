@@ -381,7 +381,7 @@ async fn latest_snapshot_names(
         "SELECT v.uuid, s.username
          FROM unnest($1::text[]) AS v(uuid)
          CROSS JOIN LATERAL (
-           SELECT username FROM player_snapshots
+           SELECT username FROM player_history
            WHERE uuid = v.uuid AND username IS NOT NULL
            ORDER BY timestamp DESC
            LIMIT 1
@@ -582,16 +582,16 @@ mod tests {
             .query_async(&mut service.names.redis.connection())
             .await
             .unwrap();
-        sqlx::query("DELETE FROM player_snapshots WHERE uuid = $1")
+        sqlx::query("DELETE FROM player_history WHERE uuid = $1")
             .bind(&snapshotted)
             .execute(db.pool())
             .await
             .unwrap();
         sqlx::query(
-            "INSERT INTO player_snapshots (uuid, timestamp, username, is_baseline, data) VALUES
-             ($1, now() - interval '2 days', 'OldName', true, '{}'),
-             ($1, now() - interval '1 day', 'NewName', false, '{}'),
-             ($1, now(), NULL, false, '{}')",
+            "INSERT INTO player_history (uuid, timestamp, username, data) VALUES
+             ($1, now() - interval '2 days', 'OldName', '{}'),
+             ($1, now() - interval '1 day', 'NewName', '{}'),
+             ($1, now(), NULL, '{}')",
         )
         .bind(&snapshotted)
         .execute(db.pool())

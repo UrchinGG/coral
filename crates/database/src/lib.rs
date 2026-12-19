@@ -14,10 +14,12 @@ mod guild_current;
 mod guild_subscriptions;
 mod history;
 mod leaderboards;
+mod legacy_snapshots;
 mod members;
 mod minecraft_blocks;
 mod minecraft_clients;
 mod periods;
+mod player_stats;
 mod plugin_registry;
 mod pool;
 mod recorder;
@@ -44,7 +46,7 @@ pub use blacklist::{
     AddOutcome, AuthoredTag, BlacklistRepository, LockState, OverwriteOutcome, PlayerEvent,
     TagOutcomes, TagState,
 };
-pub use cache::{CacheRepository, SnapshotResult, calculate_delta, reconstruct};
+pub use cache::{CacheRepository, SnapshotResult, calculate_delta, deep_merge_mut};
 pub use delta::session_delta;
 pub use developer_keys::{DeveloperKey, DeveloperKeyRepository, permissions};
 pub use discord_cache::{CachedDiscordUsername, DiscordUsernameCacheRepository};
@@ -58,10 +60,15 @@ pub use guild_config::{GuildConfig, GuildConfigRepository, GuildRoleRule};
 pub use guild_current::GuildCurrentRepository;
 pub use guild_subscriptions::{GuildSubscription, GuildSubscriptionRepository};
 pub use leaderboards::{Leaderboard, LeaderboardRepository, LeaderboardRow};
+pub use legacy_snapshots::convert_legacy_snapshots;
 pub use members::{Member, MemberRepository, ReviewCounterDelta};
 pub use minecraft_blocks::{MinecraftBlock, MinecraftBlockRepository};
 pub use minecraft_clients::{CLIENT_RETENTION_DAYS, MinecraftClient, MinecraftClientRepository};
 pub use periods::{Period, to_eastern, yearly_reset};
+pub use player_stats::{
+    Comparison, Direction, Filter, PlayerStatsRepository, Position, Search, Start, Stat, StatKind,
+    StatValue, backfill_player_stats,
+};
 pub use plugin_registry::{
     DisabledEntry, InstalledWithLatest, NewPlugin, NewRelease, OwnedPluginSummary, Plugin,
     PluginInstall, PluginRating, PluginRegistryRepository, PluginRelease, PluginSortConfig,

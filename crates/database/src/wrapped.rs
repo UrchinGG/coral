@@ -291,7 +291,7 @@ impl<'a> WrappedRepository<'a> {
     ) -> Result<Vec<(String, i64)>, sqlx::Error> {
         sqlx::query_as(
             "SELECT s.uuid, COUNT(*) FROM unnest($1::text[]) AS t(uuid)
-             JOIN player_snapshots s ON s.uuid = t.uuid
+             JOIN player_history s ON s.uuid = t.uuid
              WHERE s.timestamp >= $2 AND s.timestamp < $3
                AND s.source IS DISTINCT FROM 'migration'
              GROUP BY s.uuid
@@ -340,13 +340,9 @@ impl<'a> WrappedRepository<'a> {
         uuids: &[String],
     ) -> Result<Vec<(String, i64)>, sqlx::Error> {
         sqlx::query_as(
-            "SELECT uuid, experience FROM (
-                 SELECT DISTINCT ON (uuid) uuid,
-                        (data->'stats'->'Bedwars'->>'Experience')::numeric::bigint AS experience
-                 FROM player_snapshots
-                 WHERE uuid = ANY($1) AND is_baseline
-                 ORDER BY uuid, timestamp DESC
-             ) latest WHERE experience IS NOT NULL",
+            "SELECT uuid, (data->'stats'->'Bedwars'->>'Experience')::numeric::bigint
+             FROM player_current
+             WHERE uuid = ANY($1) AND data->'stats'->'Bedwars'->>'Experience' IS NOT NULL",
         )
         .bind(uuids)
         .fetch_all(self.pool)
@@ -1185,28 +1181,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn catch_experience_reads_latest_baseline() {
+    async fn catch_experience_reads_the_latest_snapshot() {
         let Some(pool) = test_pool().await else {
             return;
         };
         let seed = unique(968_000_000_000_000_000);
         let (a, b) = (player(seed, "a"), player(seed, "b"));
-        for (uuid, exp, ts) in [
-            (&a, 1000, "2026-02-01T00:00:00Z"),
-            (&a, 5000, "2026-09-01T00:00:00Z"),
-            (&b, 9000, "2026-03-01T00:00:00Z"),
-        ] {
-            sqlx::query(
-                "INSERT INTO player_snapshots (uuid, timestamp, is_baseline, data)
-                 VALUES ($1, $2, TRUE, jsonb_build_object('stats',
-                     jsonb_build_object('Bedwars', jsonb_build_object('Experience', $3::bigint))))",
-            )
-            .bind(uuid)
-            .bind(at(ts))
-            .bind(exp)
-            .execute(&pool)
-            .await
-            .unwrap();
+        let cache = crate::CacheRepository::new(&pool);
+        for (uuid, exp) in [(&a, 1000), (&a, 5000), (&b, 9000)] {
+            let data = serde_json::json!({"stats": {"Bedwars": {"Experience": exp}}});
+            cache.store_snapshot(uuid, &data, None, None).await.unwrap();
         }
         let mut rows = WrappedRepository::new(&pool)
             .catch_experience(&[a.clone(), b.clone(), "missing".into()])
@@ -1336,8 +1320,8 @@ mod tests {
             (&b, "2026-06-01T00:00:00Z", None),
         ] {
             sqlx::query(
-                "INSERT INTO player_snapshots (uuid, timestamp, source, is_baseline, data)
-                 VALUES ($1, $2, $3, FALSE, '{}')",
+                "INSERT INTO player_history (uuid, timestamp, source, data)
+                 VALUES ($1, $2, $3, '{}')",
             )
             .bind(uuid)
             .bind(at(ts))
