@@ -68,7 +68,7 @@ pub fn router() -> Router<AppState> {
 #[utoipa::path(
     get,
     path = "/v3/hypixel/player",
-    description = "Returns Hypixel's player payload unchanged, wrapped in a `player` field. Look up a player by `player`. Set `max_cache_age` (for example `5m`, `1h`, or a number of seconds) to serve a stored snapshot within that age instead of calling Hypixel, and to fall back to the latest snapshot when Hypixel is unreachable; such responses set `stale` to true. Use `/v3/player/profile` instead unless you specifically require the unmodified response. Requires the `Hypixel` permission or an Admin key.",
+    description = "Returns Hypixel's player payload unchanged, wrapped in a `player` field. Look up a player by `player`. Set `max_cache_age` (for example `5m`, `1h`, or a number of seconds) to serve a stored snapshot within that age instead of calling Hypixel, and to fall back to the latest snapshot when Hypixel is unreachable; such responses set `stale` to true. Use `/v3/player/profile` instead unless you specifically require the unmodified response. Internal: for Urchin's own developers only.",
     params(
         ("player" = String, Query, description = "Player identifier: username, dashed UUID, or undashed UUID"),
         ("max_cache_age" = Option<String>, Query, description = "Accept a stored snapshot up to this age (e.g. `5m`, `1h`, `30s`)"),
@@ -80,7 +80,7 @@ pub fn router() -> Router<AppState> {
         (status = 404, description = "Player not found", body = crate::error::ErrorResponse),
         (status = 502, description = "External API error", body = crate::error::ErrorResponse),
     ),
-    tag = "Hypixel",
+    tag = "Internal",
     security(("api_key" = []))
 )]
 pub async fn player(
@@ -120,7 +120,7 @@ pub async fn player(
 #[utoipa::path(
     get,
     path = "/v3/hypixel/guild",
-    description = "Returns Hypixel's guild payload unchanged, wrapped in a `guild` field. Look up a guild by `id`, by `player` (a member's UUID or username), or by `name` (the guild's name). Set `max_cache_age` (for example `5m`, `1h`, or a number of seconds) to serve the latest stored guild within that age instead of calling Hypixel, and to fall back to it when Hypixel is unreachable; such responses set `stale` to true. Requires the `Hypixel` permission or an Admin key.",
+    description = "Returns Hypixel's guild payload unchanged, wrapped in a `guild` field. Look up a guild by `id`, by `player` (a member's UUID or username), or by `name` (the guild's name). Set `max_cache_age` (for example `5m`, `1h`, or a number of seconds) to serve the latest stored guild within that age instead of calling Hypixel, and to fall back to it when Hypixel is unreachable; such responses set `stale` to true. Internal: for Urchin's own developers only.",
     params(
         ("id" = Option<String>, Query, description = "Guild id"),
         ("player" = Option<String>, Query, description = "A member's UUID or username"),
@@ -133,7 +133,7 @@ pub async fn player(
         (status = 401, description = "Unauthorized", body = crate::error::ErrorResponse),
         (status = 502, description = "External API error", body = crate::error::ErrorResponse),
     ),
-    tag = "Hypixel",
+    tag = "Internal",
     security(("api_key" = []))
 )]
 pub async fn guild(
