@@ -111,7 +111,6 @@ use crate::{
         (name = "Guild", description = "Historical guild snapshots and session deltas for guilds you are a member of."),
         (name = "Blacklist", description = "Blacklist write operations: adding, removing, and overwriting tags, and locking players."),
         (name = "Internal", description = "Privileged endpoints that require a developer permission or an Admin key."),
-        (name = "Hypixel", description = "Unmodified passthrough to the Hypixel API."),
         (name = "Links", description = "Linking Minecraft accounts to Discord users. Coral checks every proof itself."),
         (name = "Replays", description = "Recording Hypixel replays with Urchin's bots and downloading the recordings."),
     ),
