@@ -22,6 +22,30 @@ Every push to master runs CI on the self-hosted runners, which builds and deploy
 the services the change affects. Production's compose file, Caddyfile and tunnel routes
 live in `deploy/`; secrets and private hosts stay in the server's `.env`.
 
-## License
+## Licence
 
-MIT licensed — see [LICENSE](LICENSE).
+Source code is licensed under the GNU Affero General Public License, version 3.0 only (AGPL-3.0-only); see [LICENSE](LICENSE).
+
+Additional Section 7 notices:
+1. Preservation of Notices (Section 7(b)): Appropriate Legal Notices,
+   copyright statements, attribution to the Urchin/Coral project, and links to
+   the applicable source code must be preserved in modified works.
+2. Origin & Modification Marking (Section 7(c)): You may not misrepresent
+   the origin of this software. Modified versions must be marked in
+   reasonable ways as distinct from the official Coral service, website,
+   API, or Discord bot.
+3. No Trademark Grant (Section 7(e)): This licence does not grant rights
+   under trademark law to use the trade names, trademarks, service marks,
+   or logos of "Urchin", "Coral", or "Starfish".
+
+Excluded Materials:
+- Brand and visual identity assets are Copyright (c) 2026 Urchin,
+  All Rights Reserved, and are not licensed under AGPL-3.0.
+  Forks and derivative deployments must remove or replace these assets
+  unless granted written permission.
+- Third-party fonts, icons, and dependencies remain under their respective
+  licences.
+- Production blacklist datasets and access to Urchin's live Coral API
+  are not licensed by this repository and remain governed by
+  https://urchin.gg/terms.
+
