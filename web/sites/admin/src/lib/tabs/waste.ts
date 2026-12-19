@@ -52,6 +52,7 @@ interface CallPage {
   clients_sampled_from: number | null;
   items: Call[];
   next_cursor: string | null;
+  scanned_to: string | null;
 }
 
 const NO_LABELS: Labels = { discord: {}, minecraft: {} };
@@ -258,6 +259,9 @@ export function wasteTab(id: string) {
         items: page.items,
         next_cursor: page.next_cursor,
         labels: NO_LABELS,
+        note: page.scanned_to
+          ? `Searched back to ${moment(page.scanned_to)} so far. Load more to search further.`
+          : undefined,
       };
     };
     calls.replaceChildren(
