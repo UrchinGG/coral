@@ -12,6 +12,7 @@ use crate::mojang_calls::{MojangEndpoint, MojangOutcome, record_call, record_ref
 
 const MOJANG_API: &str = "https://api.mojang.com";
 const SESSION_API: &str = "https://sessionserver.mojang.com";
+const FALLBACK_API: &str = "https://mowojang.racon.rip";
 
 const IDENTITY_PREFIX: &str = "mj:id:";
 const UUID_PREFIX: &str = "mj:uuid:";
@@ -166,14 +167,34 @@ impl MojangClient {
     async fn fetch_identity_by_name(&self, name: &str) -> Result<(String, String), ClientError> {
         if !self.reserve_name_lookup().await {
             record_refusal(&self.redis, now_unix());
-            return Err(ClientError::RateLimited);
+            return self
+                .identity_by_name_from(FALLBACK_API, MojangEndpoint::Fallback, name)
+                .await;
         }
-        let url = format!("{}/users/profiles/minecraft/{}", MOJANG_API, name);
+        match self
+            .identity_by_name_from(MOJANG_API, MojangEndpoint::Names, name)
+            .await
+        {
+            Err(ClientError::RateLimited) => {
+                self.identity_by_name_from(FALLBACK_API, MojangEndpoint::Fallback, name)
+                    .await
+            }
+            result => result,
+        }
+    }
+
+    async fn identity_by_name_from(
+        &self,
+        base: &str,
+        endpoint: MojangEndpoint,
+        name: &str,
+    ) -> Result<(String, String), ClientError> {
+        let url = format!("{base}/users/profiles/minecraft/{name}");
         let request = self
             .http
             .get(&url)
             .header("User-Agent", "Coral/1.0 (https://urchin.ws)");
-        let response = self.send(MojangEndpoint::Names, request).await?;
+        let response = self.send(endpoint, request).await?;
 
         let status = response.status();
         if status == StatusCode::NO_CONTENT {
@@ -252,14 +273,32 @@ impl MojangClient {
     }
 
     async fn fetch_profile_uncached(&self, uuid: &str) -> Result<PlayerProfile, ClientError> {
+        match self
+            .profile_from(SESSION_API, MojangEndpoint::Profile, uuid)
+            .await
+        {
+            Err(ClientError::RateLimited) => {
+                self.profile_from(FALLBACK_API, MojangEndpoint::Fallback, uuid)
+                    .await
+            }
+            result => result,
+        }
+    }
+
+    async fn profile_from(
+        &self,
+        base: &str,
+        endpoint: MojangEndpoint,
+        uuid: &str,
+    ) -> Result<PlayerProfile, ClientError> {
         let key = normalize_uuid(uuid);
-        let url = format!("{}/session/minecraft/profile/{}", SESSION_API, key);
+        let url = format!("{base}/session/minecraft/profile/{key}");
 
         let request = self
             .http
             .get(&url)
             .header("User-Agent", "Coral/1.0 (https://urchin.ws)");
-        let response = self.send(MojangEndpoint::Profile, request).await?;
+        let response = self.send(endpoint, request).await?;
 
         let status = response.status();
         if !status.is_success() {
