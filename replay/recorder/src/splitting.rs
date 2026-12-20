@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
+
 use database::ReplayRecording;
 use replay_recorder::schedule::{
     Covered, GAP_MARGIN_MS, Gap, HANDOVER_MS, MIN_JOIN_MS, Stretch, chain, choose_split, uncovered,
@@ -27,6 +29,7 @@ pub struct Splitting {
 
 pub struct Assignment {
     pub replay_id: Uuid,
+    pub claimed_at: Option<DateTime<Utc>>,
     pub stretch: u32,
     pub segment: Segment,
     pub control: Control,
@@ -168,9 +171,18 @@ impl Splitting {
         self.changed.notify_waiters();
     }
 
-    pub fn finish(&self, replay_id: Uuid, stretch: u32, recording: Option<Recording>) {
+    pub fn finish(
+        &self,
+        replay_id: Uuid,
+        claimed_at: Option<DateTime<Utc>>,
+        stretch: u32,
+        recording: Option<Recording>,
+    ) {
         let mut replays = self.replays();
-        let Some(shared) = replays.get_mut(&replay_id) else {
+        let Some(shared) = replays
+            .get_mut(&replay_id)
+            .filter(|shared| shared.recording.started_at == claimed_at)
+        else {
             return;
         };
         let Some(index) = shared
@@ -215,8 +227,8 @@ impl Splitting {
         }
     }
 
-    /// `progress` and `close` treat a later claim's state as absent, so a coordinator left over
-    /// from an abandoned claim can't take that claim's pieces.
+    /// `finish`, `progress` and `close` treat a later claim's state as absent, so a bot or
+    /// coordinator left over from an abandoned claim can't touch that claim's recording.
     pub fn progress(&self, claim: &ReplayRecording) -> Progress {
         let mut replays = self.replays();
         let Some(shared) = replays
@@ -309,6 +321,7 @@ impl Shared {
         });
         Assignment {
             replay_id: self.recording.replay_id,
+            claimed_at: self.recording.started_at,
             stretch: self.stretches_started,
             segment: Segment {
                 replay_id: self.recording.replay_id.to_string(),
@@ -516,11 +529,17 @@ mod tests {
 
         splitting.finish(
             replay.replay_id,
+            replay.started_at,
             back_half.stretch,
             recorded(355_000, 599_500),
         );
         assert!(matches!(splitting.progress(&replay), Progress::Recording));
-        splitting.finish(replay.replay_id, whole.stretch, recorded(0, 363_000));
+        splitting.finish(
+            replay.replay_id,
+            replay.started_at,
+            whole.stretch,
+            recorded(0, 363_000),
+        );
         assert!(matches!(splitting.progress(&replay), Progress::Complete));
 
         let pieces = splitting.close(&replay).unwrap();
@@ -571,8 +590,14 @@ mod tests {
             started_at: Some(Utc::now()),
             ..abandoned.clone()
         };
-        splitting.open(&abandoned, FIRST);
+        let stale = splitting.open(&abandoned, FIRST);
         splitting.open(&current, HELPER);
+        splitting.finish(
+            abandoned.replay_id,
+            abandoned.started_at,
+            stale.stretch,
+            recorded(0, TEN_MINUTES),
+        );
         assert!(matches!(splitting.progress(&abandoned), Progress::Complete));
         assert!(splitting.close(&abandoned).is_none());
         assert!(matches!(splitting.progress(&current), Progress::Recording));
@@ -583,7 +608,7 @@ mod tests {
         let splitting = Splitting::default();
         let replay = queued(1);
         let whole = splitting.open(&replay, FIRST);
-        splitting.finish(replay.replay_id, whole.stretch, None);
+        splitting.finish(replay.replay_id, replay.started_at, whole.stretch, None);
         let Progress::Failed(failure) = splitting.progress(&replay) else {
             panic!("expected a failure");
         };
@@ -600,7 +625,7 @@ mod tests {
         let last = splitting.help(HELPER, "vip").unwrap();
         playing(&splitting, &replay, 1, 357_000);
         splitting.hand_over();
-        splitting.finish(replay.replay_id, last.stretch, None);
+        splitting.finish(replay.replay_id, replay.started_at, last.stretch, None);
         let rescue = splitting.help(3, "vip").unwrap();
         assert_eq!(
             (rescue.segment.start_ms, rescue.segment.end_ms),
@@ -659,14 +684,19 @@ mod tests {
         let splitting = Splitting::default();
         let replay = queued(30);
         let whole = splitting.open(&replay, FIRST);
-        splitting.finish(replay.replay_id, whole.stretch, recorded(0, 200_000));
+        splitting.finish(
+            replay.replay_id,
+            replay.started_at,
+            whole.stretch,
+            recorded(0, 200_000),
+        );
         assert!(matches!(splitting.progress(&replay), Progress::Recording));
         let filling = splitting.help(HELPER, "vip_plus").unwrap();
         assert_eq!(
             (filling.segment.start_ms, filling.segment.end_ms),
             (194_000, None)
         );
-        splitting.finish(replay.replay_id, filling.stretch, None);
+        splitting.finish(replay.replay_id, replay.started_at, filling.stretch, None);
         let shared = splitting.replays();
         let shared = &shared[&replay.replay_id];
         assert!(!shared.accepts(HELPER, "mvp_plus_plus"));

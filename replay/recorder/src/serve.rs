@@ -458,6 +458,7 @@ impl Service {
     ) -> Option<Option<RecordingFailure>> {
         let Assignment {
             replay_id,
+            claimed_at,
             stretch,
             segment,
             control,
@@ -487,7 +488,8 @@ impl Service {
         let failure = recording
             .as_ref()
             .map(|recording| recording.failure.clone());
-        self.splitting.finish(replay_id, stretch, recording);
+        self.splitting
+            .finish(replay_id, claimed_at, stretch, recording);
         self.splitting.hand_over();
         failure
     }
