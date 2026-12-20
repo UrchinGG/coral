@@ -232,6 +232,7 @@ async fn guild_session(
     ctx: GuildCtx,
     from: DateTime<Utc>,
 ) -> Result<Json<GuildSessionResponse>, ApiError> {
+    let _permit = crate::heavy::reconstruction_permit().await?;
     let cache = GuildCacheRepository::new(state.db.pool());
     let now = Utc::now();
 
@@ -248,11 +249,10 @@ async fn guild_session(
     strip_exp_history(&mut end);
 
     let mut guild = session_delta(&start, &end).unwrap_or(Value::Object(Map::new()));
-    let mut members = guild
-        .as_object_mut()
-        .and_then(|o| o.remove("members"))
-        .unwrap_or(Value::Object(Map::new()));
-    let members_obj = members.as_object_mut().unwrap();
+    let mut members_obj = match guild.as_object_mut().and_then(|o| o.remove("members")) {
+        Some(Value::Object(members)) => members,
+        _ => Map::new(),
+    };
 
     for (uuid, daily) in cache.member_gexp(&ctx.guild_id, from, now).await? {
         let total: i64 = daily.values().sum();
@@ -273,7 +273,7 @@ async fn guild_session(
         from: from.timestamp_millis(),
         from_readable: from.format("%b %d, %Y %H:%M UTC").to_string(),
         guild,
-        members,
+        members: Value::Object(members_obj),
     }))
 }
 

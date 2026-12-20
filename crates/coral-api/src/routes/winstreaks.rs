@@ -77,11 +77,16 @@ pub async fn player_winstreaks(
 ) -> Result<Json<WinstreakResponse>, ApiError> {
     let (uuid, _) = player::resolve_identifier(&state, &query.player).await?;
 
-    let cache = CacheRepository::new(state.db.pool());
-    let (snapshots, displayname) = tokio::join!(
-        cache.get_all_snapshots_mapped(&uuid, extract_winstreak_snapshot),
-        player::cached_display_name(&state, &uuid)
-    );
+    let snapshots = async {
+        let _permit = crate::heavy::reconstruction_permit().await?;
+        Ok::<_, ApiError>(
+            CacheRepository::new(state.db.pool())
+                .get_all_snapshots_mapped(&uuid, extract_winstreak_snapshot)
+                .await?,
+        )
+    };
+    let (snapshots, displayname) =
+        tokio::join!(snapshots, player::cached_display_name(&state, &uuid));
     let snapshots = snapshots?;
 
     let modes = MODE_GROUPS

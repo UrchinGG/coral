@@ -21,6 +21,7 @@ pub const DISCORD_DIRECTORY_TTL: Duration = Duration::from_secs(10 * 60);
 pub const OVERVIEW_TTL: Duration = Duration::from_secs(60);
 pub const SYNC_SERVERS_TTL: Duration = Duration::from_secs(60);
 pub const MAINTENANCE_PENDING_TTL: Duration = Duration::from_secs(60);
+pub const STATUS_TTL: Duration = Duration::from_secs(10);
 pub const RECENT_SUMMARY_SPAN: Duration = Duration::from_secs(24 * 3600);
 
 const MAX_VIEWS: u64 = 1_000;
@@ -37,6 +38,7 @@ pub enum View {
     Overview,
     SyncServers,
     MaintenancePending,
+    Status,
 }
 
 #[derive(Clone)]
@@ -72,6 +74,7 @@ impl View {
             Self::Overview => OVERVIEW_TTL,
             Self::SyncServers => SYNC_SERVERS_TTL,
             Self::MaintenancePending => MAINTENANCE_PENDING_TTL,
+            Self::Status => STATUS_TTL,
         }
     }
 }
@@ -237,6 +240,7 @@ mod tests {
             View::Routes,
             View::GuildPopulation,
             View::DiscordDirectory,
+            View::Status,
         ] {
             let expiry = ViewExpiry.expire_after_create(
                 &(view, String::new()),

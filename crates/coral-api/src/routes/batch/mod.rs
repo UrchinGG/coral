@@ -38,6 +38,8 @@ pub fn router() -> Router<AppState> {
     Router::new().route("/players", post(batch_lookup))
 }
 
+const DEVELOPER_REFRESH_BUDGET: i64 = 1000;
+
 async fn enforce_uuid_budget(state: &AppState, budget: &str, count: usize) -> Result<(), ApiError> {
     match state
         .rate_limiter
@@ -48,6 +50,24 @@ async fn enforce_uuid_budget(state: &AppState, budget: &str, count: usize) -> Re
         Ok(_) => Err(ApiError::RateLimited),
         Err(_) => Ok(()),
     }
+}
+
+async fn within_developer_refresh_budget(
+    state: &AppState,
+    discord_id: i64,
+    uuids: &[String],
+) -> bool {
+    !matches!(
+        state
+            .rate_limiter
+            .admit_distinct(
+                &format!("devrefresh:{discord_id}"),
+                uuids,
+                DEVELOPER_REFRESH_BUDGET,
+            )
+            .await,
+        Ok(coral_redis::RateLimitResult::Exceeded { .. })
+    )
 }
 
 async fn enforce_distinct_uuid_budget(
@@ -119,11 +139,20 @@ pub async fn batch_lookup(
             .await?
         }
         _ => {
-            if let (Some(Extension(member)), None) = (&member, &developer) {
-                enforce_distinct_uuid_budget(&state, member.0.discord_id, &uuids).await?;
-            }
-            for uuid in &uuids {
-                spawn_background_refresh(&state, uuid);
+            let refresh = match (&member, &developer) {
+                (Some(Extension(member)), None) => {
+                    enforce_distinct_uuid_budget(&state, member.0.discord_id, &uuids).await?;
+                    true
+                }
+                (Some(Extension(member)), Some(_)) => {
+                    within_developer_refresh_budget(&state, member.0.discord_id, &uuids).await
+                }
+                _ => true,
+            };
+            if refresh {
+                for uuid in &uuids {
+                    spawn_background_refresh(&state, uuid);
+                }
             }
         }
     }

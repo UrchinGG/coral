@@ -106,11 +106,11 @@ use crate::{
     tags(
         (name = "Authentication", description = "Sign in with a Minecraft account instead of an API key, and check what your credentials can do."),
         (name = "Cubelify", description = "Blacklist data formatted for the Cubelify overlay."),
-        (name = "Player", description = "Hypixel player data, including tags, sessions, markers, winstreaks, and batch lookups."),
+        (name = "Player", description = "Hypixel player data, including tags, winstreaks, and batch lookups."),
+        (name = "Sessions", description = "A player's stat changes over a day, week, month, year, or custom range, plus the markers and snapshots behind them."),
         (name = "Guild", description = "Historical guild snapshots and session deltas for guilds you are a member of."),
         (name = "Blacklist", description = "Blacklist write operations: adding, removing, and overwriting tags, and locking players."),
         (name = "Internal", description = "Privileged endpoints that require a developer permission or an Admin key."),
-        (name = "Hypixel", description = "Unmodified passthrough to the Hypixel API."),
         (name = "Links", description = "Linking Minecraft accounts to Discord users. Coral checks every proof itself."),
         (name = "Replays", description = "Recording Hypixel replays with Urchin's bots and downloading the recordings."),
     ),

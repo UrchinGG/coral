@@ -10,6 +10,7 @@ pub const SITE: &str = "https://urchin.gg/";
 const DOMAIN: &str = "urchin.gg";
 const STATE_COOKIE: &str = "__Secure-urchin_signin";
 const STATE_TTL_SECS: u64 = 10 * 60;
+const MAX_RETURN_LEN: usize = 2048;
 
 pub fn is_urchin(url: &str) -> bool {
     Url::parse(url).is_ok_and(|url| {
@@ -22,9 +23,11 @@ pub fn is_urchin(url: &str) -> bool {
 
 pub fn return_address(requested: Option<&str>) -> String {
     requested
-        .filter(|url| is_urchin(url))
-        .unwrap_or(SITE)
-        .to_string()
+        .filter(|url| url.len() <= MAX_RETURN_LEN && is_urchin(url))
+        .and_then(|url| Url::parse(url).ok())
+        .map(String::from)
+        .filter(|url| url.len() <= MAX_RETURN_LEN)
+        .unwrap_or_else(|| SITE.to_string())
 }
 
 pub fn random_token() -> String {
@@ -137,6 +140,16 @@ mod tests {
         );
         assert_eq!(return_address(Some("https://evil.com")), SITE);
         assert_eq!(return_address(None), SITE);
+        let long = format!("https://urchin.gg/?{}", "a".repeat(MAX_RETURN_LEN));
+        assert_eq!(return_address(Some(&long)), SITE);
+    }
+
+    #[test]
+    fn return_address_is_ascii() {
+        assert_eq!(
+            return_address(Some("https://urchin.gg/\u{e4}")),
+            "https://urchin.gg/%C3%A4"
+        );
     }
 
     #[test]

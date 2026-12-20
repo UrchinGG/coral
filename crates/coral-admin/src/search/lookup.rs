@@ -33,7 +33,8 @@ pub enum Lookup {
 }
 
 impl Lookup {
-    /// Traffic, keys, IPs and Starfish stay with the owner, so other staff never probe them.
+    /// Traffic, key prefixes, IPs and Starfish stay with the owner, so other staff never probe
+    /// them. A full key is already a secret its holder has, so admins may look up its owner.
     pub fn permission(&self) -> Permission {
         match self {
             Self::Account(_)
@@ -46,7 +47,8 @@ impl Lookup {
             | Self::Request(_)
             | Self::Ip(_)
             | Self::NamedRequests(_) => Permission::Traffic,
-            Self::ApiKey(_) | Self::KeyPrefix(_) => Permission::KeysManage,
+            Self::ApiKey(_) => Permission::KeysLookup,
+            Self::KeyPrefix(_) => Permission::KeysManage,
             Self::StarfishNumber(_) | Self::Plugin(..) => Permission::Starfish,
         }
     }
