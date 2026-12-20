@@ -215,9 +215,14 @@ impl Splitting {
         }
     }
 
-    pub fn progress(&self, replay_id: Uuid) -> Progress {
+    /// `progress` and `close` treat a later claim's state as absent, so a coordinator left over
+    /// from an abandoned claim can't take that claim's pieces.
+    pub fn progress(&self, claim: &ReplayRecording) -> Progress {
         let mut replays = self.replays();
-        let Some(shared) = replays.get_mut(&replay_id) else {
+        let Some(shared) = replays
+            .get_mut(&claim.replay_id)
+            .filter(|shared| shared.recording.started_at == claim.started_at)
+        else {
             return Progress::Complete;
         };
         if let Some(failure) = &shared.failure {
@@ -259,8 +264,12 @@ impl Splitting {
         replays.values().filter_map(recorded).collect()
     }
 
-    pub fn close(&self, replay_id: Uuid) -> Option<Pieces> {
-        let shared = self.replays().remove(&replay_id)?;
+    pub fn close(&self, claim: &ReplayRecording) -> Option<Pieces> {
+        let shared = {
+            let mut replays = self.replays();
+            let current = replays.get(&claim.replay_id)?.recording.started_at == claim.started_at;
+            current.then(|| replays.remove(&claim.replay_id))??
+        };
         let covered: Vec<Covered> = shared.pieces.iter().map(|piece| piece.covered).collect();
         let mut pieces: Vec<Option<Piece>> = shared.pieces.into_iter().map(Some).collect();
         let in_order = chain(&covered)
@@ -510,17 +519,11 @@ mod tests {
             back_half.stretch,
             recorded(355_000, 599_500),
         );
-        assert!(matches!(
-            splitting.progress(replay.replay_id),
-            Progress::Recording
-        ));
+        assert!(matches!(splitting.progress(&replay), Progress::Recording));
         splitting.finish(replay.replay_id, whole.stretch, recorded(0, 363_000));
-        assert!(matches!(
-            splitting.progress(replay.replay_id),
-            Progress::Complete
-        ));
+        assert!(matches!(splitting.progress(&replay), Progress::Complete));
 
-        let pieces = splitting.close(replay.replay_id).unwrap();
+        let pieces = splitting.close(&replay).unwrap();
         let first_bytes: Vec<u8> = pieces
             .in_order
             .iter()
@@ -558,12 +561,30 @@ mod tests {
     }
 
     #[test]
+    fn an_abandoned_claim_cannot_take_the_next_claims_pieces() {
+        let splitting = Splitting::default();
+        let abandoned = ReplayRecording {
+            started_at: Some(Utc::now() - chrono::Duration::hours(1)),
+            ..queued(1)
+        };
+        let current = ReplayRecording {
+            started_at: Some(Utc::now()),
+            ..abandoned.clone()
+        };
+        splitting.open(&abandoned, FIRST);
+        splitting.open(&current, HELPER);
+        assert!(matches!(splitting.progress(&abandoned), Progress::Complete));
+        assert!(splitting.close(&abandoned).is_none());
+        assert!(matches!(splitting.progress(&current), Progress::Recording));
+    }
+
+    #[test]
     fn a_replay_nobody_could_open_fails_with_the_first_bots_reason() {
         let splitting = Splitting::default();
         let replay = queued(1);
         let whole = splitting.open(&replay, FIRST);
         splitting.finish(replay.replay_id, whole.stretch, None);
-        let Progress::Failed(failure) = splitting.progress(replay.replay_id) else {
+        let Progress::Failed(failure) = splitting.progress(&replay) else {
             panic!("expected a failure");
         };
         assert_eq!(failure.code, FailureCode::ConnectionEnded);
@@ -585,10 +606,7 @@ mod tests {
             (rescue.segment.start_ms, rescue.segment.end_ms),
             (354_000, None)
         );
-        assert!(matches!(
-            splitting.progress(replay.replay_id),
-            Progress::Recording
-        ));
+        assert!(matches!(splitting.progress(&replay), Progress::Recording));
         assert!(splitting.help(HELPER, "vip").is_none());
     }
 
@@ -642,10 +660,7 @@ mod tests {
         let replay = queued(30);
         let whole = splitting.open(&replay, FIRST);
         splitting.finish(replay.replay_id, whole.stretch, recorded(0, 200_000));
-        assert!(matches!(
-            splitting.progress(replay.replay_id),
-            Progress::Recording
-        ));
+        assert!(matches!(splitting.progress(&replay), Progress::Recording));
         let filling = splitting.help(HELPER, "vip_plus").unwrap();
         assert_eq!(
             (filling.segment.start_ms, filling.segment.end_ms),

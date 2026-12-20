@@ -497,7 +497,7 @@ impl Service {
         if let Err(error) = self.finish_shared(&claimed, &rank).await {
             eprintln!("could not finish replay {replay_id}: {error}");
         }
-        self.splitting.close(replay_id);
+        self.splitting.close(&claimed);
     }
 
     async fn finish_shared(&self, claimed: &ReplayRecording, rank: &str) -> Outcome<()> {
@@ -506,16 +506,13 @@ impl Service {
             let changed = self.splitting.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            match self.splitting.progress(replay_id) {
+            match self.splitting.progress(claimed) {
                 Progress::Recording => drop(timeout(UNCLAIMED_FOR, changed).await),
                 Progress::Complete => break None,
                 Progress::Failed(failure) => break Some(failure),
             }
         };
-        let pieces = self
-            .splitting
-            .close(replay_id)
-            .filter(|_| failure.is_none());
+        let pieces = self.splitting.close(claimed).filter(|_| failure.is_none());
         let Some(pieces) = pieces else {
             let failure = failure.unwrap_or_else(|| {
                 RecordingFailure::new(FailureCode::RecordingTimeout, INCOMPLETE)
