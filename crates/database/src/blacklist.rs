@@ -443,7 +443,19 @@ impl<'a> BlacklistRepository<'a> {
         uuid: &str,
         tag_type: &str,
     ) -> Result<Option<PlayerEvent>, sqlx::Error> {
-        let latest: Option<PlayerEvent> = sqlx::query_as(&format!(
+        let latest = self.latest_tag_event(uuid, tag_type).await?;
+        Ok(latest.filter(|e| {
+            e.kind == "tag_set" && e.expires_at.map(|exp| exp > Utc::now()).unwrap_or(true)
+        }))
+    }
+
+    /// The newest set or clear of this tag type, whether or not it has expired.
+    pub async fn latest_tag_event(
+        &self,
+        uuid: &str,
+        tag_type: &str,
+    ) -> Result<Option<PlayerEvent>, sqlx::Error> {
+        sqlx::query_as(&format!(
             "SELECT {COLS} FROM player_events
              WHERE uuid = $1 AND tag_type = $2 AND kind IN ('tag_set', 'tag_clear')
              ORDER BY ts DESC, id DESC LIMIT 1",
@@ -451,10 +463,7 @@ impl<'a> BlacklistRepository<'a> {
         .bind(uuid)
         .bind(tag_type)
         .fetch_optional(self.pool)
-        .await?;
-        Ok(latest.filter(|e| {
-            e.kind == "tag_set" && e.expires_at.map(|exp| exp > Utc::now()).unwrap_or(true)
-        }))
+        .await
     }
 
     pub async fn get_tag_history(&self, uuid: &str) -> Result<Vec<PlayerEvent>, sqlx::Error> {
@@ -484,7 +493,7 @@ impl<'a> BlacklistRepository<'a> {
                  ORDER BY uuid, tag_type, ts DESC, id DESC
              ) latest
              WHERE kind = 'tag_set'
-               AND expires_at IS NOT NULL",
+               AND expires_at > NOW()",
         ))
         .fetch_all(self.pool)
         .await
@@ -727,6 +736,37 @@ mod tests {
             panic!("overwrite did not insert");
         };
         Some(new)
+    }
+
+    #[tokio::test]
+    async fn expiring_tags_leave_out_tags_already_expired() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let repo = BlacklistRepository::new(&pool);
+        let stamp = Utc::now().timestamp_nanos_opt().unwrap();
+        let (expired, pending) = (format!("ex{stamp:030x}"), format!("ep{stamp:030x}"));
+        for (uuid, expires_at) in [
+            (&expired, Utc::now() - chrono::Duration::days(1)),
+            (&pending, Utc::now() + chrono::Duration::days(1)),
+        ] {
+            repo.add_event(
+                uuid,
+                "sniper",
+                "r",
+                false,
+                Some(expires_at),
+                None,
+                None,
+                &[],
+            )
+            .await
+            .unwrap();
+        }
+
+        let tags = repo.get_active_expiring_tags().await.unwrap();
+        assert!(!tags.iter().any(|tag| tag.uuid == expired));
+        assert!(tags.iter().any(|tag| tag.uuid == pending));
     }
 
     #[tokio::test]
