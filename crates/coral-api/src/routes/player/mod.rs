@@ -264,8 +264,9 @@ pub async fn player_tags(
             tag_responses(&tags, &state.discord, &mut HashMap::new(), reveal_hidden).await,
         )
     };
-    let (tags, displayname) = tokio::join!(tags, stored_display_name(&state, &uuid));
+    let (tags, displayname) = tokio::join!(tags, cached_display_name(&state, &uuid));
     let tags = tags?;
+    spawn_background_refresh(&state, &uuid);
     Ok(Json(PlayerTagsResponse {
         uuid,
         displayname,
