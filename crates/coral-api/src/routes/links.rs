@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::LazyLock;
 
 use axum::extract::{FromRequestParts, Path, State};
 use axum::http::request::Parts;
@@ -509,12 +510,29 @@ async fn resync(state: &AppState, discord_ids: impl IntoIterator<Item = u64>) {
     }
 }
 
+// A plain DECR on a bucket that expired since its INCR would recreate it below zero with no
+// TTL, handing out extra guesses forever.
+static UNCOUNT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r"
+        if redis.call('EXISTS', KEYS[1]) == 1 then
+            return redis.call('DECR', KEYS[1])
+        end
+        return 0
+        ",
+    )
+});
+
 async fn uncount(
     redis: &mut redis::aio::ConnectionManager,
     buckets: &[(String, i64)],
 ) -> Result<(), ApiError> {
     for (bucket, _) in buckets {
-        let _: i64 = redis.decr(bucket, 1).await.map_err(redis_failure)?;
+        let _: i64 = UNCOUNT
+            .key(bucket)
+            .invoke_async(redis)
+            .await
+            .map_err(redis_failure)?;
     }
     Ok(())
 }
