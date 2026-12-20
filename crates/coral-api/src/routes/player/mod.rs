@@ -188,14 +188,17 @@ pub(crate) async fn stored_display_name(state: &AppState, uuid: &str) -> Option<
 const DISPLAY_NAME_TTL_SECS: u64 = 600;
 const NO_DISPLAY_NAME_TTL_SECS: u64 = 60;
 
+pub(crate) fn display_name_key(uuid: &str) -> String {
+    format!("cache:displayname:{uuid}")
+}
+
 pub(crate) async fn cached_display_name(state: &AppState, uuid: &str) -> Option<String> {
     use redis::AsyncCommands;
-    let key = format!("cache:displayname:{uuid}");
+    let key = display_name_key(uuid);
     let mut redis = state.redis.connection();
     if let Ok(Some(cached)) = redis.get::<_, Option<String>>(&key).await {
         return (!cached.is_empty()).then_some(cached);
     }
-    let _permit = crate::heavy::reconstruction_permit().await.ok()?;
     let name = CacheRepository::new(state.db.pool())
         .get_latest_snapshot(uuid)
         .await

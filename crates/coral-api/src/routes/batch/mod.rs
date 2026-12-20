@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use axum::extract::State;
 use axum::routing::post;
 use axum::{Extension, Json, Router};
-use futures_util::{StreamExt, stream};
+use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -19,7 +19,7 @@ use crate::{
     error::ApiError,
     player_uuid::player_uuids,
     responses::{TagResponse, tag_responses},
-    routes::player::cached_display_name,
+    routes::player::{cached_display_name, display_name_key},
     state::AppState,
 };
 
@@ -162,24 +162,33 @@ pub async fn batch_lookup(
         .await
         .map_err(|e| ApiError::Internal(format!("batch lookup failed: {e}")))?;
 
-    let tagged: Vec<String> = batch
+    let tagged: Vec<&String> = batch
         .iter()
         .filter(|(_, tags)| !tags.is_empty())
-        .map(|(uuid, _)| uuid.clone())
+        .map(|(uuid, _)| uuid)
         .collect();
-    let displaynames: HashMap<String, String> = stream::iter(tagged)
-        .map(|uuid| {
-            let state = state.clone();
-            async move {
-                let displayname = cached_display_name(&state, &uuid).await?;
-                Some((uuid, displayname))
-            }
-        })
-        // Capped so one large lobby can't take a big share of the 50-connection pool.
-        .buffer_unordered(8)
-        .filter_map(std::future::ready)
-        .collect()
-        .await;
+    let keys: Vec<String> = tagged.iter().map(|uuid| display_name_key(uuid)).collect();
+    let cached: Vec<Option<String>> = if keys.is_empty() {
+        Vec::new()
+    } else {
+        state
+            .redis
+            .connection()
+            .mget(&keys)
+            .await
+            .unwrap_or_else(|_| vec![None; keys.len()])
+    };
+    let mut displaynames = HashMap::new();
+    for (uuid, cached) in tagged.into_iter().zip(cached) {
+        let displayname = match cached {
+            Some(cached) => (!cached.is_empty()).then_some(cached),
+            // One at a time: a miss rebuilds the player's latest snapshot.
+            None => cached_display_name(&state, uuid).await,
+        };
+        if let Some(displayname) = displayname {
+            displaynames.insert(uuid.clone(), displayname);
+        }
+    }
 
     let mut names = HashMap::new();
     let mut players = HashMap::new();
