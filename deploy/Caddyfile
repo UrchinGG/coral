@@ -33,8 +33,9 @@
 }
 
 (urchin) {
-    @account path /auth/* /me/*
-    handle @account {
+    # The docs read the API's spec live, so API-only changes show without a site rebuild.
+    @api path /auth/* /me/* /openapi.json
+    handle @api {
         import coral-api
     }
     handle /dashboard* {
