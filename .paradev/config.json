@@ -1,0 +1,9 @@
+{
+  "setup": [
+    "[ ! -f \"$SUPERSET_ROOT_PATH/.env\" ] || cp \"$SUPERSET_ROOT_PATH/.env\" .env",
+    "npm ci --prefix web",
+    "cargo fetch"
+  ],
+  "teardown": ["docker compose down --volumes --remove-orphans || true"],
+  "run": ["./.paradev/run.sh"]
+}
