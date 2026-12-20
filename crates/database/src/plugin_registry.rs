@@ -3,10 +3,11 @@ use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool};
 
 const SEARCH_TERMS_MATCH: &str = "($1::text IS NULL OR NOT EXISTS (
-    SELECT 1 FROM regexp_split_to_table(trim($1), '\\s+') AS term
-    WHERE p.slug NOT ILIKE '%' || term || '%'
-      AND p.display_name NOT ILIKE '%' || term || '%'
-      AND p.description NOT ILIKE '%' || term || '%'
+    SELECT 1 FROM regexp_split_to_table(trim($1), '\\s+') AS raw(term),
+        LATERAL (SELECT '%' || replace(replace(replace(raw.term, '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '%' AS pattern) AS escaped
+    WHERE p.slug NOT ILIKE escaped.pattern
+      AND p.display_name NOT ILIKE escaped.pattern
+      AND p.description NOT ILIKE escaped.pattern
 ))";
 
 #[derive(Debug, Clone, FromRow, Serialize)]

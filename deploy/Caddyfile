@@ -1,5 +1,12 @@
 {
     auto_https off
+    servers {
+        timeouts {
+            read_header 10s
+            read_body 30s
+            idle 2m
+        }
+    }
 }
 
 (coral-api) {
@@ -15,7 +22,6 @@
         health_timeout 2s
         health_passes 1
         health_fails 2
-        fail_duration 10s
     }
 }
 
@@ -27,8 +33,9 @@
 }
 
 (urchin) {
-    @account path /auth/* /me/*
-    handle @account {
+    # The docs read the API's spec live, so API-only changes show without a site rebuild.
+    @api path /auth/* /me/* /openapi.json
+    handle @api {
         import coral-api
     }
     handle /dashboard* {

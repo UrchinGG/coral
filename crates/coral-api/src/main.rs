@@ -15,7 +15,7 @@ use utoipa::OpenApi;
 
 use clients::{HypixelClient, LocalSkinProvider, MojangClient, SkinProvider};
 use coral_redis::RedisPool;
-use database::Database;
+use database::{Database, PoolSettings};
 
 const DOCS_URL: &str = "https://urchin.gg/docs";
 
@@ -23,6 +23,8 @@ mod auth;
 mod cache;
 mod discord;
 mod error;
+mod heavy;
+mod http;
 mod openapi;
 mod player_uuid;
 mod rate_limit_headers;
@@ -32,7 +34,22 @@ mod routes;
 mod state;
 mod waste;
 
-use state::{AppState, PayNowConfig, StarfishConfig};
+use state::{AppState, HealthProbe, PayNowConfig, StarfishConfig};
+
+const API_POOL: PoolSettings = PoolSettings {
+    max_connections: 50,
+    acquire_timeout: std::time::Duration::from_secs(10),
+    statement_timeout: std::time::Duration::from_secs(30),
+    application_name: "coral-api",
+};
+const HEALTH_POOL: PoolSettings = PoolSettings {
+    max_connections: 2,
+    acquire_timeout: std::time::Duration::from_secs(1),
+    statement_timeout: std::time::Duration::from_secs(1),
+    application_name: "coral-api-health",
+};
+const HEALTH_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -70,13 +87,18 @@ fn init_logging() {
 }
 
 async fn init_state() -> Result<AppState> {
-    let db = Database::connect_as(
-        &env::var("DATABASE_URL").expect("DATABASE_URL required"),
-        "coral-api",
-    )
-    .await?;
+    let database_url = env::var("DATABASE_URL").expect("DATABASE_URL required");
+    let redis_url = env::var("REDIS_URL").expect("REDIS_URL required");
+    let db = Database::connect_with(&database_url, API_POOL).await?;
     db.migrate_tolerating_newer_schema().await?;
-    let redis = RedisPool::connect(&env::var("REDIS_URL").expect("REDIS_URL required")).await?;
+    let redis = RedisPool::connect(&redis_url).await?;
+    let health = HealthProbe {
+        pool: Database::connect_with(&database_url, HEALTH_POOL)
+            .await?
+            .pool()
+            .clone(),
+        redis: RedisPool::connect(&redis_url).await?.connection(),
+    };
     let hypixel = env::var("HYPIXEL_API_KEY")
         .ok()
         .filter(|k| !k.is_empty())
@@ -113,7 +135,8 @@ async fn init_state() -> Result<AppState> {
         env::var("DISCORD_TOKEN").ok(),
         starfish,
         home_guild_id,
-    ))
+    )
+    .with_health_probe(health))
 }
 
 fn parse_starfish_config() -> Option<StarfishConfig> {
@@ -190,11 +213,16 @@ fn build_router(state: AppState, request_log: reqlog::RequestLog) -> Router {
             routes::starfish::router(state.clone()),
         )
         .merge(routes::web::router())
+        .layer(tower_http::catch_panic::CatchPanicLayer::new())
         .layer(axum::middleware::from_fn_with_state(
             request_log,
             reqlog::log_requests,
         ))
         .layer(axum::middleware::from_fn(rate_limit_headers::add_headers))
+        .layer(tower_http::timeout::TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            REQUEST_TIMEOUT,
+        ))
         .with_state(state)
 }
 
@@ -208,14 +236,17 @@ fn build_router(state: AppState, request_log: reqlog::RequestLog) -> Router {
     tag = "Internal",
 )]
 pub async fn health_check(State(state): State<AppState>) -> Response {
-    let db_ok = sqlx::query("SELECT 1")
-        .execute(state.db.pool())
-        .await
-        .is_ok();
-    let redis_ok = redis::cmd("PING")
-        .query_async::<String>(&mut state.redis.connection())
-        .await
-        .is_ok();
+    let mut redis = state.health.redis.clone();
+    let ping = redis::cmd("PING");
+    let (db_ok, redis_ok) = tokio::join!(
+        tokio::time::timeout(
+            HEALTH_PROBE_TIMEOUT,
+            sqlx::query("SELECT 1").execute(&state.health.pool)
+        ),
+        tokio::time::timeout(HEALTH_PROBE_TIMEOUT, ping.query_async::<String>(&mut redis)),
+    );
+    let db_ok = matches!(db_ok, Ok(Ok(_)));
+    let redis_ok = matches!(redis_ok, Ok(Ok(_)));
     let status = if db_ok && redis_ok {
         StatusCode::OK
     } else {

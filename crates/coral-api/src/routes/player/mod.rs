@@ -179,24 +179,42 @@ pub(crate) async fn player_display_name(state: &AppState, uuid: &str) -> Option<
         .and_then(format_display_name)
 }
 
-async fn stored_display_name(state: &AppState, uuid: &str) -> Option<String> {
-    match cached_display_name(state, uuid).await {
-        Some(name) => {
-            spawn_background_refresh(state, uuid);
-            Some(name)
-        }
-        None => player_display_name(state, uuid).await,
-    }
+pub(crate) async fn stored_display_name(state: &AppState, uuid: &str) -> Option<String> {
+    let name = cached_display_name(state, uuid).await;
+    spawn_background_refresh(state, uuid);
+    name
+}
+
+const DISPLAY_NAME_TTL_SECS: u64 = 600;
+const NO_DISPLAY_NAME_TTL_SECS: u64 = 60;
+
+pub(crate) fn display_name_key(uuid: &str) -> String {
+    format!("cache:displayname:{uuid}")
 }
 
 pub(crate) async fn cached_display_name(state: &AppState, uuid: &str) -> Option<String> {
-    CacheRepository::new(state.db.pool())
+    use redis::AsyncCommands;
+    let key = display_name_key(uuid);
+    let mut redis = state.redis.connection();
+    if let Ok(Some(cached)) = redis.get::<_, Option<String>>(&key).await {
+        return (!cached.is_empty()).then_some(cached);
+    }
+    let name = CacheRepository::new(state.db.pool())
         .get_latest_snapshot(uuid)
         .await
         .ok()
         .flatten()
         .as_ref()
-        .and_then(format_display_name)
+        .and_then(format_display_name);
+    let ttl = if name.is_some() {
+        DISPLAY_NAME_TTL_SECS
+    } else {
+        NO_DISPLAY_NAME_TTL_SECS
+    };
+    let _: Result<(), _> = redis
+        .set_ex(&key, name.clone().unwrap_or_default(), ttl)
+        .await;
+    name
 }
 
 fn resolve_username(hint: Option<String>, player_data: &Option<Value>, uuid: &str) -> String {
@@ -238,11 +256,17 @@ pub async fn player_tags(
 
     let identifier = query.identifier()?;
     let (uuid, _) = resolve_identifier(&state, identifier).await?;
-    let tags = BlacklistRepository::new(state.db.pool())
-        .get_active_tags(&uuid)
-        .await?;
-    let tags = tag_responses(&tags, &state.discord, &mut HashMap::new(), reveal_hidden).await;
-    let displayname = stored_display_name(&state, &uuid).await;
+    let tags = async {
+        let tags = BlacklistRepository::new(state.db.pool())
+            .get_active_tags(&uuid)
+            .await?;
+        Ok::<_, ApiError>(
+            tag_responses(&tags, &state.discord, &mut HashMap::new(), reveal_hidden).await,
+        )
+    };
+    let (tags, displayname) = tokio::join!(tags, cached_display_name(&state, &uuid));
+    let tags = tags?;
+    spawn_background_refresh(&state, &uuid);
     Ok(Json(PlayerTagsResponse {
         uuid,
         displayname,
@@ -360,15 +384,7 @@ pub async fn player_skin(
         .await
         .ok_or_else(|| ApiError::NotFound("skin not found".into()))?;
 
-    let mut buf = Cursor::new(Vec::new());
-    skin.data
-        .write_to(&mut buf, image::ImageFormat::Png)
-        .map_err(|e| ApiError::Internal(format!("failed to encode png: {e}")))?;
-    Ok((
-        [(header::CONTENT_TYPE, "image/png")],
-        Body::from(buf.into_inner()),
-    )
-        .into_response())
+    png_response(skin.data).await
 }
 
 #[utoipa::path(
@@ -452,13 +468,18 @@ pub async fn player_body(
         .ok_or_else(|| ApiError::NotFound("skin not found".into()))?
         .data;
 
-    let mut buf = Cursor::new(Vec::new());
-    image
-        .write_to(&mut buf, image::ImageFormat::Png)
-        .map_err(|e| ApiError::Internal(format!("failed to encode png: {e}")))?;
-    Ok((
-        [(header::CONTENT_TYPE, "image/png")],
-        Body::from(buf.into_inner()),
-    )
-        .into_response())
+    png_response(image).await
+}
+
+async fn png_response(image: image::DynamicImage) -> Result<Response, ApiError> {
+    let png = tokio::task::spawn_blocking(move || {
+        let mut buf = Cursor::new(Vec::new());
+        image
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .map(|()| buf.into_inner())
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("png encoding failed: {e}")))?
+    .map_err(|e| ApiError::Internal(format!("failed to encode png: {e}")))?;
+    Ok(([(header::CONTENT_TYPE, "image/png")], Body::from(png)).into_response())
 }

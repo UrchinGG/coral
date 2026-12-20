@@ -1,0 +1,1054 @@
+---
+import Admin from "@/layouts/Admin.astro";
+---
+
+<Admin title="Status">
+  <div id="status" class="stack">
+    <p class="muted" data-updated>
+      Loading…
+    </p>
+    <section class="stack">
+      <h2 class="group-title">
+        Health <span class="note">From the traffic rollups</span>
+      </h2>
+      <div data-health></div>
+    </section>
+    <section class="stack">
+      <h2 class="group-title">
+        Upstream budgets <span class="note">Live from Redis</span>
+      </h2>
+      <div data-budgets></div>
+    </section>
+    <section class="stack">
+      <div class="status-head">
+        <h2 class="group-title">
+          Abuse signals <span class="note">From the request log</span>
+        </h2>
+        <div class="seg" data-windows></div>
+      </div>
+      <div data-abuse></div>
+    </section>
+    <section class="stack" data-hypixel hidden>
+      <h2 class="group-title">
+        Live Hypixel calls <span class="note">Today and the last 7 days</span>
+      </h2>
+      <div data-hypixel-callers></div>
+    </section>
+  </div>
+</Admin>
+
+<style is:global>
+  #status {
+    & .status-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    & .status-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+      align-items: start;
+      gap: 12px;
+    }
+
+    & .verdict {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 6px 12px;
+      font-size: var(--text-sm);
+
+      & b {
+        font-size: 1.125rem;
+      }
+    }
+
+    & .flag {
+      display: inline-block;
+      margin-left: 6px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: rgba(255, 170, 0, 0.15);
+      color: var(--color-warning);
+      font-size: var(--text-2xs);
+      white-space: nowrap;
+
+      &.bad {
+        background: rgba(255, 85, 85, 0.15);
+        color: var(--color-danger);
+      }
+    }
+
+    & .panel.alarm {
+      border-color: var(--color-danger-border);
+    }
+
+    & .panel.caution {
+      border-color: rgba(255, 170, 0, 0.4);
+    }
+
+    & .table-row.flagged {
+      box-shadow: inset 3px 0 0 var(--color-warning);
+    }
+
+    & .table-row.flagged.severe {
+      box-shadow: inset 3px 0 0 var(--color-danger);
+    }
+
+    & .table-row.health-row {
+      grid-template-columns: 64px repeat(7, minmax(64px, 1fr)) 72px;
+      min-width: 720px;
+    }
+
+    & .table-row.status-caller {
+      grid-template-columns:
+        minmax(160px, 1.6fr) 96px repeat(4, minmax(64px, 1fr))
+        88px;
+      min-width: 720px;
+    }
+
+    & .table-row.status-network {
+      grid-template-columns:
+        minmax(170px, 1.6fr) repeat(6, minmax(60px, 1fr))
+        minmax(120px, 1.2fr) 88px;
+      min-width: 900px;
+    }
+
+    & .table-row.status-agent {
+      grid-template-columns:
+        minmax(180px, 1.6fr) minmax(150px, 1.2fr) repeat(3, minmax(64px, 1fr))
+        88px;
+      min-width: 760px;
+    }
+
+    & .table-row.status-upload {
+      grid-template-columns:
+        minmax(170px, 1.4fr) minmax(150px, 1.4fr) repeat(2, minmax(64px, 1fr))
+        88px;
+      min-width: 640px;
+    }
+
+    & .table-empty {
+      padding: 12px 14px;
+    }
+
+    & .table-title {
+      padding: 10px 14px 0;
+      color: var(--color-text-strong);
+      font-size: var(--text-sm);
+      font-weight: 600;
+    }
+  }
+</style>
+
+<script>
+  import { load } from "@/lib/api";
+  import { el, panel, problem, row, widePanel } from "@/lib/dom";
+  import { FORMATS } from "@/lib/format";
+  import { page } from "@/lib/paths";
+  import { refLink, type Ref } from "@/lib/refs";
+  import { viaBadge } from "@/lib/requests";
+  import { can, session, type Session } from "@/lib/session";
+  import { ago, time } from "@/lib/time";
+  import { requesterPick } from "@/lib/traffic";
+
+  interface Failure {
+    part: string;
+    code: string;
+  }
+
+  interface Counts {
+    requests: number;
+    c5xx: number;
+    c429_caller: number;
+    c429_upstream: number;
+    c401_invalid: number;
+    c408: number;
+    c413: number;
+    p95: number | null;
+  }
+
+  interface Health {
+    rolled_to: string;
+    lag_s: number;
+    windows: { label: string; totals: Counts | null }[];
+    failures: Failure[];
+  }
+
+  interface WindowBudget {
+    used: number;
+    limit: number;
+    window_s: number;
+    resets_in_s: number | null;
+    previous: number | null;
+  }
+
+  interface Recent {
+    last_10m: number;
+    last_1h: number;
+  }
+
+  interface MojangUpstream {
+    endpoints: {
+      endpoint: string;
+      calls: Recent;
+      limited: Recent;
+      missing: Recent;
+      errors: Recent;
+      last_limited: string | null;
+    }[];
+    refused: Recent;
+  }
+
+  interface Budgets {
+    hypixel: {
+      capacity: { used: number; limit: number; at: string } | null;
+      penalties: { bucket: string; ttl_s: number }[];
+      scanned_all: boolean;
+    } | null;
+    mojang: WindowBudget | null;
+    mojang_upstream: MojangUpstream | null;
+    discord: { scope: string; ttl_s: number | null }[] | null;
+    starfish_bearer: WindowBudget | null;
+    failures: Failure[];
+  }
+
+  interface Caller {
+    requester: Ref;
+    actor: Ref | null;
+    key_kind: string;
+    key_prefix: string | null;
+  }
+
+  interface CallerSignal extends Caller {
+    requests: number;
+    errors: number;
+    rate_limited: number;
+    agents: number;
+    share: number;
+    failure_rate: number;
+    loud: boolean;
+    failing: boolean;
+    last_seen: string;
+  }
+
+  interface NetworkSignal {
+    network: string | null;
+    top_ip: string | null;
+    addresses: number;
+    requests: number;
+    share: number;
+    anonymous: number;
+    invalid_keys: number;
+    rate_limited: number;
+    errors: number;
+    callers: number;
+    top_agent: string | null;
+    top_member: Ref | null;
+    invalid_strikes: number | null;
+    throttled: boolean;
+    loud: boolean;
+    last_seen: string;
+  }
+
+  interface AgentSignal extends Caller {
+    user_agent: string;
+    words: string[];
+    flagged: boolean;
+    requests: number;
+    failures: number;
+    networks: number;
+    last_seen: string;
+  }
+
+  interface UploadSignal extends Caller {
+    network: string | null;
+    stalled: number;
+    oversized: number;
+    last_seen: string;
+  }
+
+  interface Section<T> {
+    rows: T[];
+    sampled_from: number | null;
+  }
+
+  interface Abuse {
+    total: number | null;
+    callers: Section<CallerSignal> | null;
+    networks: Section<NetworkSignal> | null;
+    agents: Section<AgentSignal> | null;
+    uploads: Section<UploadSignal> | null;
+    failures: Failure[];
+  }
+
+  interface HypixelCallers {
+    kinds: {
+      kind: string;
+      callers: { account: Ref; today: number; week: number }[];
+    }[];
+  }
+
+  const REFRESH_MS = 30_000;
+  const LAG_WARN_S = 180;
+  const SERVER_ERROR_WARN = 0.01;
+  const SERVER_ERROR_BAD = 0.05;
+  const P95_WARN_MS = 1000;
+  const P95_BAD_MS = 3000;
+  const BUDGET_WARN = 0.8;
+  const BUDGET_BAD = 0.95;
+  const NO_LABELS = { discord: {}, minecraft: {} };
+  const ABUSE_WINDOWS: [string, string][] = [
+    ["15m", "15 min"],
+    ["1h", "1 h"],
+  ];
+  const WINDOW_WORDS: Record<string, string> = {
+    "15m": "the last 15 minutes",
+    "1h": "the last hour",
+  };
+  const ENDPOINT_NAMES: Record<string, string> = {
+    names: "Name lookups",
+    profile: "Profiles and skins",
+    session: "Join checks",
+  };
+  const DISCORD_SCOPES: Record<string, string> = {
+    global: "Global",
+    guild_member: "Guild members",
+    user: "User profiles",
+  };
+
+  const root = document.getElementById("status")!;
+  const part = (name: string) =>
+    root.querySelector<HTMLElement>(`[data-${name}]`)!;
+  let viewer: Session | undefined;
+  let abuseWindow = new URLSearchParams(location.search).get("window") ?? "";
+  if (!WINDOW_WORDS[abuseWindow]) abuseWindow = "15m";
+
+  const percent = (share: number) =>
+    `${(share * 100).toFixed(share > 0 && share < 0.1 ? 1 : 0)}%`;
+  const ratio = (value: number, whole: number) => (whole ? value / whole : 0);
+  const seconds = (value: number) =>
+    value >= 60
+      ? `${Math.floor(value / 60)} min ${value % 60} s`
+      : `${value} s`;
+  const failedParts = (failures: Failure[]) =>
+    failures.map(({ part, code }) => `${part} (${code})`).join(", ");
+
+  const span = (text: string, className = "") =>
+    el("span", { className, textContent: text });
+  const flag = (text: string, severe = false) =>
+    el("span", { className: severe ? "flag bad" : "flag", textContent: text });
+  const num = (value: number, className = "") =>
+    span(FORMATS.number(value), `num ${value ? className : "dim"}`);
+
+  function tableHead(className: string, labels: string[], numeric: number[]) {
+    return el(
+      "div",
+      { className: `table-row ${className} head` },
+      ...labels.map((label, index) =>
+        span(label, numeric.includes(index) ? "num" : ""),
+      ),
+    );
+  }
+
+  const sampledNote = (sampled: number) =>
+    `Based on the latest ${FORMATS.number(sampled)} requests`;
+
+  function table<T>(
+    title: string,
+    head: HTMLElement,
+    section: Section<T> | null,
+    draw: (rows: T[]) => HTMLElement[],
+    empty: string,
+  ) {
+    const body = !section
+      ? [
+          el("p", {
+            className: "muted table-empty",
+            textContent: "This table couldn't be read just now.",
+          }),
+        ]
+      : section.rows.length
+        ? draw(section.rows)
+        : [el("p", { className: "muted table-empty", textContent: empty })];
+    const heading = el("div", { className: "table-title", textContent: title });
+    if (section?.sampled_from)
+      heading.append(span(` ${sampledNote(section.sampled_from)}`, "muted"));
+    return el("div", { className: "table" }, heading, head, ...body);
+  }
+
+  function meter(used: number, limit: number) {
+    const share = Math.min(1, ratio(used, limit));
+    const bar = el("span");
+    bar.style.width = `${Math.round(share * 100)}%`;
+    return el(
+      "span",
+      { className: share >= BUDGET_WARN ? "meter warn" : "meter ok" },
+      bar,
+    );
+  }
+
+  function budgetTone(used: number, limit: number) {
+    const share = ratio(used, limit);
+    return share >= BUDGET_BAD ? "bad" : share >= BUDGET_WARN ? "warn" : "ok";
+  }
+
+  const latest = new WeakMap<HTMLElement, number>();
+
+  /** Keeps the last answer on screen when a refresh fails, so an incident never blanks the page.
+   *  Only the newest request for a section may draw it, so a slow older answer never wins. */
+  async function refresh(holder: HTMLElement, content: () => Promise<Node>) {
+    const ticket = (latest.get(holder) ?? 0) + 1;
+    latest.set(holder, ticket);
+    try {
+      const node = await content();
+      if (latest.get(holder) !== ticket) return;
+      holder.replaceChildren(node);
+      holder.dataset.loaded = "1";
+    } catch (error) {
+      if (latest.get(holder) !== ticket) return;
+      const message = (error as Error).message;
+      const retry = () => refresh(holder, content);
+      if (!holder.dataset.loaded)
+        return holder.replaceChildren(problem(message, retry));
+      holder.querySelector(":scope > .problem")?.remove();
+      holder.prepend(problem(`${message} Showing the last answer.`, retry));
+    }
+  }
+
+  function partsProblem(failures: Failure[]) {
+    return failures.length
+      ? [problem(`Couldn't read ${failedParts(failures)}.`)]
+      : [];
+  }
+
+  async function healthSection() {
+    const health = await load<Health>("/status/health");
+    const latest = health.windows[0]?.totals;
+    const reasons: [string, boolean][] = [];
+    if (latest) {
+      const errors = ratio(latest.c5xx, latest.requests);
+      if (errors >= SERVER_ERROR_WARN)
+        reasons.push([
+          `${percent(errors)} server errors`,
+          errors >= SERVER_ERROR_BAD,
+        ]);
+      if (latest.p95 !== null && latest.p95 >= P95_WARN_MS)
+        reasons.push([`p95 ${latest.p95} ms`, latest.p95 >= P95_BAD_MS]);
+      if (latest.c429_upstream)
+        reasons.push([
+          `${FORMATS.number(latest.c429_upstream)} Hypixel 429s`,
+          false,
+        ]);
+    }
+    if (health.lag_s >= LAG_WARN_S)
+      reasons.push([`rollups ${seconds(health.lag_s)} behind`, false]);
+    const severe = reasons.some(([, bad]) => bad);
+    const verdict = el(
+      "div",
+      { className: "verdict" },
+      el("b", {
+        className: severe ? "bad" : reasons.length ? "warn" : "ok",
+        textContent: severe
+          ? "The API is struggling"
+          : reasons.length
+            ? "Worth a look"
+            : "The API looks healthy",
+      }),
+      span(
+        reasons.length
+          ? `In the last 5 minutes: ${reasons.map(([text]) => text).join(", ")}`
+          : "No server errors, slow answers or Hypixel limits in the last 5 minutes",
+        "muted",
+      ),
+    );
+    const rows = health.windows.map(({ label, totals }) => {
+      if (!totals)
+        return el(
+          "div",
+          { className: "table-row health-row" },
+          span(label),
+          span("Couldn't be read", "dim"),
+        );
+      const share = (value: number, className: string) => {
+        const cell = num(value, className);
+        if (value)
+          cell.title = `${percent(ratio(value, totals.requests))} of requests`;
+        cell.textContent = value
+          ? `${FORMATS.number(value)} (${percent(ratio(value, totals.requests))})`
+          : "0";
+        return cell;
+      };
+      const errors = ratio(totals.c5xx, totals.requests);
+      return el(
+        "div",
+        { className: "table-row health-row" },
+        span(label),
+        num(totals.requests),
+        share(
+          totals.c5xx,
+          errors >= SERVER_ERROR_BAD
+            ? "bad"
+            : errors >= SERVER_ERROR_WARN
+              ? "warn"
+              : "",
+        ),
+        share(totals.c429_caller, "warn"),
+        share(totals.c429_upstream, "warn"),
+        share(totals.c401_invalid, "warn"),
+        share(totals.c408, "warn"),
+        share(totals.c413, "warn"),
+        span(
+          totals.p95 === null ? "—" : `${FORMATS.number(totals.p95)} ms`,
+          `num ${totals.p95 !== null && totals.p95 >= P95_BAD_MS ? "bad" : totals.p95 !== null && totals.p95 >= P95_WARN_MS ? "warn" : ""}`,
+        ),
+      );
+    });
+    return el(
+      "div",
+      { className: "stack" },
+      ...partsProblem(health.failures),
+      verdict,
+      el(
+        "div",
+        { className: "table" },
+        tableHead(
+          "health-row",
+          [
+            "Window",
+            "Requests",
+            "5xx",
+            "429",
+            "Hypixel 429",
+            "Bad key 401",
+            "408 stalled",
+            "413 too big",
+            "P95",
+          ],
+          [1, 2, 3, 4, 5, 6, 7, 8],
+        ),
+        ...rows,
+      ),
+      el("p", {
+        className: `muted ${health.lag_s >= LAG_WARN_S ? "warn" : ""}`,
+        textContent: `Rolled up to ${time(health.rolled_to)}, ${seconds(health.lag_s)} ago. Each window ends there.`,
+      }),
+    );
+  }
+
+  function windowPanel(
+    title: string,
+    budget: WindowBudget | null,
+    unit: string,
+    extra: Node[] = [],
+  ) {
+    if (!budget) return panel(title, row("Budget", "Couldn't be read"));
+    const tone = budgetTone(budget.used, budget.limit);
+    return panel(
+      title,
+      el(
+        "div",
+        { className: "meter-cell" },
+        meter(budget.used, budget.limit),
+        span(
+          `${FORMATS.number(budget.used)} of ${FORMATS.number(budget.limit)} ${unit} (${percent(ratio(budget.used, budget.limit))})`,
+          tone,
+        ),
+      ),
+      row(
+        "Window",
+        budget.resets_in_s === null
+          ? `Rolling ${seconds(budget.window_s)}`
+          : `Resets in ${seconds(budget.resets_in_s)}`,
+      ),
+      ...(budget.previous === null
+        ? []
+        : [row("Last window", FORMATS.number(budget.previous))]),
+      ...extra,
+    );
+  }
+
+  const recentText = (recent: Recent) =>
+    `${FORMATS.number(recent.last_10m)} in 10 min, ${FORMATS.number(recent.last_1h)} in 1 h`;
+
+  /** Marks a card red or amber with a short reason in its title. */
+  function alarm(card: HTMLElement, text: string, severe: boolean) {
+    card.classList.add(severe ? "alarm" : "caution");
+    card.querySelector(".panel-title")?.append(flag(text, severe));
+    return card;
+  }
+
+  function refusalsRow(upstream: MojangUpstream | null) {
+    if (!upstream) return [];
+    const { refused } = upstream;
+    return [
+      row(
+        "Refused by our cap",
+        span(recentText(refused), refused.last_10m ? "warn" : "dim"),
+      ),
+    ];
+  }
+
+  function mojangUpstreamPanel(upstream: MojangUpstream | null) {
+    const title = "Mojang upstream";
+    if (!upstream) return panel(title, row("Calls", "Couldn't be read"));
+    const card = panel(
+      title,
+      ...upstream.endpoints.map((endpoint) =>
+        row(
+          ENDPOINT_NAMES[endpoint.endpoint] ?? endpoint.endpoint,
+          el(
+            "span",
+            {},
+            `${FORMATS.number(endpoint.calls.last_10m)} calls / 10 min, ${FORMATS.number(endpoint.calls.last_1h)} / 1 h`,
+            el("br"),
+            span(
+              `429s: ${recentText(endpoint.limited)}`,
+              endpoint.limited.last_10m
+                ? "bad"
+                : endpoint.limited.last_1h
+                  ? "warn"
+                  : "dim",
+            ),
+            el("br"),
+            span(
+              endpoint.last_limited
+                ? `Last 429 ${ago(endpoint.last_limited)}`
+                : "No 429 in 7 days",
+              "dim",
+            ),
+          ),
+        ),
+      ),
+    );
+    const limited = upstream.endpoints.reduce(
+      (sum, endpoint) => sum + endpoint.limited.last_10m,
+      0,
+    );
+    if (limited)
+      return alarm(card, `Mojang sent ${FORMATS.number(limited)} 429s`, true);
+    if (upstream.refused.last_10m)
+      return alarm(
+        card,
+        `cap refused ${FORMATS.number(upstream.refused.last_10m)}`,
+        false,
+      );
+    return card;
+  }
+
+  async function budgetsSection() {
+    const budgets = await load<Budgets>("/status/budgets");
+    const hypixel = budgets.hypixel;
+    const capacity = hypixel?.capacity;
+    const hypixelPanel = hypixel
+      ? panel(
+          "Hypixel",
+          capacity
+            ? el(
+                "div",
+                { className: "meter-cell" },
+                meter(capacity.used, capacity.limit),
+                span(
+                  `${FORMATS.number(capacity.used)} of ${FORMATS.number(capacity.limit)} this window (${percent(ratio(capacity.used, capacity.limit))})`,
+                  budgetTone(capacity.used, capacity.limit),
+                ),
+              )
+            : span("Hypixel hasn't reported a limit lately", "muted"),
+          row(
+            "429 penalty",
+            hypixel.penalties.length
+              ? span(
+                  hypixel.penalties
+                    .map(
+                      ({ bucket, ttl_s }) =>
+                        `Active, ${seconds(ttl_s)} left (key ${bucket})`,
+                    )
+                    .join("; "),
+                  "bad",
+                )
+              : span(
+                  hypixel.scanned_all ? "None" : "None found (scan cut short)",
+                  hypixel.scanned_all ? "ok" : "warn",
+                ),
+          ),
+        )
+      : panel("Hypixel", row("Budget", "Couldn't be read"));
+    const discord = budgets.discord;
+    const active = discord?.filter(({ ttl_s }) => ttl_s !== null) ?? [];
+    const discordPanel = discord
+      ? panel(
+          "Discord backoff",
+          ...(active.length
+            ? active.map(({ scope, ttl_s }) =>
+                row(
+                  DISCORD_SCOPES[scope] ?? scope,
+                  span(`Backing off, ${seconds(ttl_s!)} left`, "warn"),
+                ),
+              )
+            : [row("Backoff", span("None", "ok"))]),
+        )
+      : panel("Discord backoff", row("Backoff", "Couldn't be read"));
+    return el(
+      "div",
+      { className: "stack" },
+      ...partsProblem(budgets.failures),
+      el(
+        "div",
+        { className: "status-grid" },
+        hypixelPanel,
+        windowPanel(
+          "Mojang name lookups",
+          budgets.mojang,
+          "lookups",
+          refusalsRow(budgets.mojang_upstream),
+        ),
+        mojangUpstreamPanel(budgets.mojang_upstream),
+        discordPanel,
+        windowPanel(
+          "Starfish Discord sign-in lookups",
+          budgets.starfish_bearer,
+          "lookups",
+        ),
+      ),
+    );
+  }
+
+  function requesterCell(caller: Caller) {
+    const cell = el("span", {}, refLink(caller.requester, NO_LABELS));
+    if (caller.actor)
+      cell.append(span(" for ", "dim"), refLink(caller.actor, NO_LABELS));
+    return cell;
+  }
+
+  /** Links into the owner-only traffic page only for viewers who can open it. */
+  function trafficLink(text: string, params: Record<string, string>) {
+    if (!can(viewer, "traffic")) return span(text);
+    return el("a", {
+      href: page(`/platform/traffic?${new URLSearchParams(params)}`),
+      textContent: text,
+    });
+  }
+
+  function requestsCell(caller: Caller, requests: number) {
+    const pick = requesterPick(
+      { ...caller, requests: 0, rate_limited: 0, errors: 0, last_hour: "" },
+      "",
+    );
+    const cell = el("span", { className: "num" });
+    cell.append(
+      pick.value.startsWith("kind:")
+        ? span(FORMATS.number(requests))
+        : trafficLink(FORMATS.number(requests), {
+            window: "1h",
+            requester: pick.value,
+          }),
+    );
+    return cell;
+  }
+
+  function callerRows(callers: CallerSignal[]) {
+    return callers.map((caller) => {
+      const name = requesterCell(caller);
+      if (caller.loud) name.append(flag(`${percent(caller.share)} of traffic`));
+      if (caller.failing)
+        name.append(flag(`${percent(caller.failure_rate)} failing`, true));
+      const line = el(
+        "div",
+        { className: "table-row status-caller" },
+        name,
+        el("span", {}, viaBadge(caller.key_kind)),
+        requestsCell(caller, caller.requests),
+        span(percent(caller.share), `num ${caller.loud ? "warn" : "dim"}`),
+        span(
+          percent(caller.failure_rate),
+          `num ${caller.failing ? "bad" : caller.failure_rate ? "" : "dim"}`,
+        ),
+        num(caller.agents, caller.agents > 1 ? "warn" : ""),
+        span(ago(caller.last_seen), "dim"),
+      );
+      if (caller.loud || caller.failing)
+        line.classList.add("flagged", ...(caller.failing ? ["severe"] : []));
+      return line;
+    });
+  }
+
+  function networkName(network: NetworkSignal) {
+    const label = network.network ?? "No address";
+    if (network.top_ip && network.top_ip === network.network)
+      return el("span", {}, trafficLink(label, { window: "1h", ip: label }));
+    const name = el("span", {}, span(label, "mono"));
+    if (network.addresses > 1)
+      name.append(
+        span(` ${FORMATS.number(network.addresses)} addresses`, "dim"),
+      );
+    if (network.top_ip && can(viewer, "traffic"))
+      name.append(
+        " ",
+        trafficLink("busiest", { window: "1h", ip: network.top_ip }),
+      );
+    if (network.top_ip) name.title = `Busiest address ${network.top_ip}`;
+    return name;
+  }
+
+  function networkRows(networks: NetworkSignal[]) {
+    return networks.map((network) => {
+      const name = networkName(network);
+      if (network.throttled)
+        name.append(
+          flag(`throttled, ${network.invalid_strikes} bad keys`, true),
+        );
+      if (network.loud)
+        name.append(flag(`${percent(network.share)} of traffic`));
+      const who = network.top_member
+        ? refLink(network.top_member, NO_LABELS)
+        : span(network.top_agent ?? "—", "dim");
+      who.title = network.top_agent ?? "";
+      const line = el(
+        "div",
+        { className: "table-row status-network" },
+        name,
+        num(network.requests),
+        span(percent(network.share), `num ${network.loud ? "warn" : "dim"}`),
+        num(network.anonymous),
+        num(network.invalid_keys, "bad"),
+        num(network.rate_limited, "warn"),
+        num(network.callers, network.callers > 3 ? "warn" : ""),
+        el("span", {}, who),
+        span(ago(network.last_seen), "dim"),
+      );
+      if (network.loud || network.throttled)
+        line.classList.add("flagged", ...(network.throttled ? ["severe"] : []));
+      return line;
+    });
+  }
+
+  function agentRows(agents: AgentSignal[]) {
+    return agents.map((agent) => {
+      const name = el(
+        "span",
+        { title: agent.user_agent },
+        span(agent.user_agent, "mono"),
+      );
+      for (const word of agent.words) name.append(flag(word));
+      return el(
+        "div",
+        {
+          className: `table-row status-agent${agent.flagged ? " flagged" : ""}`,
+        },
+        name,
+        requesterCell(agent),
+        requestsCell(agent, agent.requests),
+        num(agent.failures, "bad"),
+        num(agent.networks, agent.networks > 1 ? "warn" : ""),
+        span(ago(agent.last_seen), "dim"),
+      );
+    });
+  }
+
+  function uploadRows(uploads: UploadSignal[]) {
+    return uploads.map((upload) =>
+      el(
+        "div",
+        { className: "table-row status-upload flagged" },
+        span(upload.network ?? "No address", "mono"),
+        requesterCell(upload),
+        num(upload.stalled, "warn"),
+        num(upload.oversized, "warn"),
+        span(ago(upload.last_seen), "dim"),
+      ),
+    );
+  }
+
+  function signalCount(abuse: Abuse) {
+    return (
+      (abuse.callers?.rows.filter((caller) => caller.loud || caller.failing)
+        .length ?? 0) +
+      (abuse.networks?.rows.filter(
+        (network) => network.loud || network.throttled,
+      ).length ?? 0) +
+      (abuse.agents?.rows.filter((agent) => agent.flagged).length ?? 0) +
+      (abuse.uploads?.rows.length ?? 0)
+    );
+  }
+
+  async function abuseSection() {
+    const abuse = await load<Abuse>(`/status/abuse?window=${abuseWindow}`);
+    const words = WINDOW_WORDS[abuseWindow];
+    const signals = signalCount(abuse);
+    const summary = el(
+      "div",
+      { className: "verdict" },
+      el("b", {
+        className: signals ? "warn" : "ok",
+        textContent: signals
+          ? `${FORMATS.number(signals)} abuse signals in ${words}`
+          : `No abuse signals in ${words}`,
+      }),
+      span(
+        abuse.total === null
+          ? "Total traffic couldn't be read"
+          : abuse.callers?.sampled_from
+            ? `${sampledNote(abuse.callers.sampled_from)}; the window held more`
+            : `${FORMATS.number(abuse.total)} requests in all`,
+        "muted",
+      ),
+    );
+    return el(
+      "div",
+      { className: "stack" },
+      ...partsProblem(abuse.failures),
+      summary,
+      table(
+        "Top callers",
+        tableHead(
+          "status-caller",
+          ["Requester", "Via", "Requests", "Share", "Failed", "Agents", "Last"],
+          [2, 3, 4, 5],
+        ),
+        abuse.callers,
+        callerRows,
+        `No requests in ${words}`,
+      ),
+      table(
+        "Client networks (IPv6 grouped by /64)",
+        tableHead(
+          "status-network",
+          [
+            "Network",
+            "Requests",
+            "Share",
+            "No key",
+            "Bad key",
+            "429",
+            "Callers",
+            "Top caller",
+            "Last",
+          ],
+          [1, 2, 3, 4, 5, 6],
+        ),
+        abuse.networks,
+        networkRows,
+        `No requests in ${words}`,
+      ),
+      table(
+        "Suspicious user agents",
+        tableHead(
+          "status-agent",
+          ["User agent", "Requester", "Requests", "Failed", "Networks", "Last"],
+          [2, 3, 4],
+        ),
+        abuse.agents,
+        agentRows,
+        `No scripts or load tools seen in ${words}`,
+      ),
+      table(
+        "Stalled and oversized uploads",
+        tableHead(
+          "status-upload",
+          ["Network", "Requester", "408 stalled", "413 too big", "Last"],
+          [2, 3],
+        ),
+        abuse.uploads,
+        uploadRows,
+        `No stalled or oversized uploads in ${words}`,
+      ),
+    );
+  }
+
+  async function hypixelSection() {
+    const { kinds } = await load<HypixelCallers>("/traffic/hypixel-callers");
+    const busy = kinds.filter(({ callers }) => callers.length);
+    if (!busy.length)
+      return el("p", {
+        className: "muted",
+        textContent: "No key has made a live Hypixel call today.",
+      });
+    return el(
+      "div",
+      { className: "status-grid" },
+      ...busy.map(({ kind, callers }) =>
+        widePanel(
+          `${kind} keys`,
+          ...callers.map((caller) =>
+            row(
+              refLink(caller.account, NO_LABELS),
+              `${FORMATS.number(caller.today)} today`,
+              span(`${FORMATS.number(caller.week)} in 7 days`, "dim"),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  function drawWindows() {
+    part("windows").replaceChildren(
+      ...ABUSE_WINDOWS.map(([key, label]) => {
+        const button = el("button", {
+          type: "button",
+          textContent: label,
+          className: key === abuseWindow ? "on" : "",
+        });
+        button.addEventListener("click", () => {
+          if (key === abuseWindow) return;
+          abuseWindow = key;
+          const params = new URLSearchParams(location.search);
+          params.set("window", key);
+          history.replaceState(null, "", `${location.pathname}?${params}`);
+          drawWindows();
+          delete part("abuse").dataset.loaded;
+          part("abuse").replaceChildren(
+            el("p", { className: "muted", textContent: "Loading…" }),
+          );
+          refresh(part("abuse"), abuseSection);
+        });
+        return button;
+      }),
+    );
+  }
+
+  let refreshing = false;
+
+  async function refreshAll() {
+    if (refreshing) return;
+    refreshing = true;
+    try {
+      await refreshSections();
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  async function refreshSections() {
+    const loads = [
+      refresh(part("health"), healthSection),
+      refresh(part("budgets"), budgetsSection),
+      refresh(part("abuse"), abuseSection),
+    ];
+    if (can(viewer, "key_limits_write")) {
+      part("hypixel").hidden = false;
+      loads.push(refresh(part("hypixel-callers"), hypixelSection));
+    }
+    await Promise.all(loads);
+    part("updated").textContent =
+      `Updated ${time(new Date().toISOString())}. Refreshes every ${REFRESH_MS / 1000} seconds.`;
+  }
+
+  viewer = await session();
+  if (!can(viewer, "status_read")) {
+    part("updated").textContent = "Your staff rank does not include this page.";
+  } else {
+    for (const name of ["health", "budgets", "abuse", "hypixel-callers"])
+      part(name).replaceChildren(
+        el("p", { className: "muted", textContent: "Loading…" }),
+      );
+    drawWindows();
+    refreshAll();
+    setInterval(() => {
+      if (!document.hidden) refreshAll();
+    }, REFRESH_MS);
+  }
+</script>

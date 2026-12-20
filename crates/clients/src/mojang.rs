@@ -8,6 +8,7 @@ use serde::de::DeserializeOwned;
 use std::time::Duration;
 
 use crate::error::ClientError;
+use crate::mojang_calls::{MojangEndpoint, MojangOutcome, record_call, record_refusal};
 
 const MOJANG_API: &str = "https://api.mojang.com";
 const SESSION_API: &str = "https://sessionserver.mojang.com";
@@ -27,6 +28,10 @@ const MISSING_TTL_SECS: u64 = 10 * 60;
 const PROFILE_RENDER_TTL_SECS: u64 = 45;
 const PROFILE_METADATA_TTL_SECS: u64 = IDENTITY_TTL_SECS as u64;
 const MAX_USERNAME_LEN: usize = 25;
+
+pub const NAME_LOOKUP_BUDGET_PREFIX: &str = "mj:budget:names:";
+pub const NAME_LOOKUP_WINDOW_SECS: i64 = 600;
+pub const NAME_LOOKUPS_PER_WINDOW: i64 = 550;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlayerIdentity {
@@ -145,14 +150,30 @@ impl MojangClient {
         Ok(PlayerIdentity { uuid, username })
     }
 
+    async fn reserve_name_lookup(&self) -> bool {
+        let window = chrono::Utc::now().timestamp() / NAME_LOOKUP_WINDOW_SECS;
+        let key = format!("{NAME_LOOKUP_BUDGET_PREFIX}{window}");
+        let mut redis = self.redis.clone();
+        let Ok(count) = redis.incr::<_, _, i64>(&key, 1).await else {
+            return true;
+        };
+        if count == 1 {
+            let _: Result<(), _> = redis.expire(&key, NAME_LOOKUP_WINDOW_SECS * 2).await;
+        }
+        count <= NAME_LOOKUPS_PER_WINDOW
+    }
+
     async fn fetch_identity_by_name(&self, name: &str) -> Result<(String, String), ClientError> {
+        if !self.reserve_name_lookup().await {
+            record_refusal(&self.redis, now_unix());
+            return Err(ClientError::RateLimited);
+        }
         let url = format!("{}/users/profiles/minecraft/{}", MOJANG_API, name);
-        let response = self
+        let request = self
             .http
             .get(&url)
-            .header("User-Agent", "Coral/1.0 (https://urchin.ws)")
-            .send()
-            .await?;
+            .header("User-Agent", "Coral/1.0 (https://urchin.ws)");
+        let response = self.send(MojangEndpoint::Names, request).await?;
 
         let status = response.status();
         if status == StatusCode::NO_CONTENT {
@@ -177,7 +198,19 @@ impl MojangClient {
         username: &str,
         server_id: &str,
     ) -> Result<Option<PlayerIdentity>, ClientError> {
-        has_joined(&self.http, username, server_id).await
+        let request = has_joined_request(&self.http, username, server_id);
+        read_has_joined(self.send(MojangEndpoint::Session, request).await?).await
+    }
+
+    /// Sends one real call to Mojang and counts it by endpoint and outcome.
+    async fn send(
+        &self,
+        endpoint: MojangEndpoint,
+        request: reqwest::RequestBuilder,
+    ) -> reqwest::Result<reqwest::Response> {
+        let sent = request.send().await;
+        record_call(&self.redis, endpoint, MojangOutcome::of(&sent), now_unix());
+        sent
     }
 
     pub async fn get_profile(&self, uuid: &str) -> Result<PlayerProfile, ClientError> {
@@ -202,8 +235,18 @@ impl MojangClient {
         if let Some(cached) = self.get_cached::<PlayerProfile>(&cache_key).await {
             return Ok(cached);
         }
+        if self.is_missing(&key).await {
+            return Err(ClientError::PlayerNotFound(uuid.to_string()));
+        }
 
-        let profile = self.fetch_profile_uncached(uuid).await?;
+        let profile = match self.fetch_profile_uncached(uuid).await {
+            Ok(profile) => profile,
+            Err(e @ ClientError::PlayerNotFound(_)) => {
+                self.mark_missing(&key).await;
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         self.set_cached(&cache_key, &profile, ttl_secs).await;
         Ok(profile)
     }
@@ -212,12 +255,11 @@ impl MojangClient {
         let key = normalize_uuid(uuid);
         let url = format!("{}/session/minecraft/profile/{}", SESSION_API, key);
 
-        let response = self
+        let request = self
             .http
             .get(&url)
-            .header("User-Agent", "Coral/1.0 (https://urchin.ws)")
-            .send()
-            .await?;
+            .header("User-Agent", "Coral/1.0 (https://urchin.ws)");
+        let response = self.send(MojangEndpoint::Profile, request).await?;
 
         let status = response.status();
         if !status.is_success() {
@@ -363,17 +405,23 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+/// Asks Mojang without counting the call, for callers with no Redis such as mc-verify.
 pub async fn has_joined(
     http: &Client,
     username: &str,
     server_id: &str,
 ) -> Result<Option<PlayerIdentity>, ClientError> {
-    let response = http
-        .get(format!("{SESSION_API}/session/minecraft/hasJoined"))
-        .query(&[("username", username), ("serverId", server_id)])
-        .send()
-        .await?;
+    read_has_joined(has_joined_request(http, username, server_id).send().await?).await
+}
 
+fn has_joined_request(http: &Client, username: &str, server_id: &str) -> reqwest::RequestBuilder {
+    http.get(format!("{SESSION_API}/session/minecraft/hasJoined"))
+        .query(&[("username", username), ("serverId", server_id)])
+}
+
+async fn read_has_joined(
+    response: reqwest::Response,
+) -> Result<Option<PlayerIdentity>, ClientError> {
     match response.status() {
         StatusCode::OK => {
             let data: MojangResponse = response.json().await?;
