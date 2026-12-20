@@ -204,12 +204,15 @@ async fn render_tag_history(
     let page = page.min(total_pages - 1);
     let slice = &tag_events[page * HISTORY_PER_PAGE..((page + 1) * HISTORY_PER_PAGE).min(total)];
 
-    let mut names: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
-    for id in slice.iter().filter_map(|e| e.author) {
-        if !names.contains_key(&id) {
-            names.insert(id, get_username(ctx, id as u64).await);
-        }
-    }
+    let authors: std::collections::HashSet<i64> = slice.iter().filter_map(|e| e.author).collect();
+    let names: std::collections::HashMap<i64, String> = futures::future::join_all(
+        authors
+            .into_iter()
+            .map(|id| async move { (id, get_username(ctx, id as u64).await) }),
+    )
+    .await
+    .into_iter()
+    .collect();
 
     let mut out = vec![header];
     for event in slice {
@@ -226,15 +229,15 @@ async fn respond_history(
     page: usize,
     update: bool,
 ) -> Result<()> {
-    let events = BlacklistRepository::new(data.db.pool())
-        .get_tag_history(uuid)
-        .await
-        .unwrap_or_default();
-    let username = resolve_username_or_fetch(uuid, data)
-        .await
-        .unwrap_or_else(|| uuid.to_string());
-    let reveal_hidden =
-        super::tag::get_rank(data, component.user.id.get()).await? >= AccessRank::Helper;
+    let blacklist = BlacklistRepository::new(data.db.pool());
+    let (events, username, rank) = tokio::join!(
+        blacklist.get_tag_history(uuid),
+        resolve_username_or_fetch(uuid, data),
+        super::tag::get_rank(data, component.user.id.get())
+    );
+    let events = events.unwrap_or_default();
+    let username = username.unwrap_or_else(|| uuid.to_string());
+    let reveal_hidden = rank? >= AccessRank::Helper;
     let (content, total_pages) =
         render_tag_history(ctx, &username, &events, page, reveal_hidden).await;
     let page = page.min(total_pages.saturating_sub(1));

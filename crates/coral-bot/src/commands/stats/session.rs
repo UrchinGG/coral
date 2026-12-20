@@ -1109,13 +1109,10 @@ async fn precompute_session<G: GameStats>(
         .ok_or_else(|| StatsError::NoStats(username.clone()))?;
 
     let cache_repo = CacheRepository::new(data.db.pool());
-    let (session_snapshots, markers, auto_presets, ws_snapshots) = {
-        let (s, m, a) = fetch_snapshots::<G>(data, &uuid, discord_id, &current_stats).await;
-        let ws = cache_repo
-            .get_all_snapshots_mapped(&uuid, G::extract_winstreak_snapshot)
-            .await;
-        (s, m, a, ws)
-    };
+    let ((session_snapshots, markers, auto_presets), ws_snapshots) = tokio::join!(
+        fetch_snapshots::<G>(data, &uuid, discord_id, &current_stats),
+        cache_repo.get_all_snapshots_mapped(&uuid, G::extract_winstreak_snapshot)
+    );
 
     let tags = extract_tag_icons(&resp.tags);
     let default_mode = G::default_mode(&current_stats);
