@@ -142,7 +142,9 @@ async fn handle_event(ctx: &Context, data: &Data, event: BlacklistEvent) -> anyh
         BlacklistEvent::TagExpired { uuid, tag_id } => {
             let tag = fetch_event(&repo, tag_id, "TagExpired").await?;
             let name = resolve_name(data, &uuid).await;
-            channel::post_tag_removed(ctx, data, &uuid, &name, &tag, None, false).await;
+            // Mod log only: whether the tag was added silently isn't stored, so a public
+            // notice could reveal a tag that was never announced.
+            channel::post_tag_removed(ctx, data, &uuid, &name, &tag, None, true).await;
         }
 
         BlacklistEvent::PlayerLocked {
