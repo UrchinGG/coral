@@ -6,6 +6,8 @@ use sha2::{Digest, Sha256};
 use crate::error::ApiError;
 
 const MAX_ENTRY_UNCOMPRESSED: u64 = 5 * 1024 * 1024;
+const MAX_TOTAL_UNCOMPRESSED: u64 = 50 * 1024 * 1024;
+const MAX_ENTRIES: usize = 4096;
 const IGNORED_COMPONENTS: &[&str] = &[".git", ".DS_Store", "node_modules", "target"];
 const LAYOUT_SKIP_NAMES: &[&str] = &["manifest.json", "README.md"];
 
@@ -17,6 +19,11 @@ enum ContentLayout {
 pub fn compute_content_sha256(zip_bytes: &[u8]) -> Result<[u8; 32], ApiError> {
     let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
         .map_err(|e| ApiError::BadRequest(format!("invalid zip: {e}")))?;
+    if archive.len() > MAX_ENTRIES {
+        return Err(ApiError::BadRequest(format!(
+            "zip has more than {MAX_ENTRIES} entries"
+        )));
+    }
 
     match detect_layout(&mut archive)? {
         ContentLayout::SingleLua(name) => hash_single_file(&mut archive, &name),
@@ -68,6 +75,7 @@ fn hash_single_file(
 
 fn hash_all_files(archive: &mut zip::ZipArchive<Cursor<&[u8]>>) -> Result<[u8; 32], ApiError> {
     let mut files = BTreeMap::new();
+    let mut total: u64 = 0;
 
     for i in 0..archive.len() {
         let name = archive
@@ -84,6 +92,12 @@ fn hash_all_files(archive: &mut zip::ZipArchive<Cursor<&[u8]>>) -> Result<[u8; 3
         }
 
         let bytes = read_entry(archive, &name)?;
+        total += bytes.len() as u64;
+        if total > MAX_TOTAL_UNCOMPRESSED {
+            return Err(ApiError::BadRequest(format!(
+                "zip contents exceed {MAX_TOTAL_UNCOMPRESSED} bytes uncompressed"
+            )));
+        }
         files.insert(name, Sha256::digest(&bytes).to_vec());
     }
 
@@ -300,5 +314,38 @@ mod tests {
             compute_content_sha256(&zip_a).unwrap(),
             compute_content_sha256(&zip_b).unwrap()
         );
+    }
+
+    #[test]
+    fn rejects_too_many_entries() {
+        let names: Vec<String> = (0..=MAX_ENTRIES).map(|i| format!("lib/{i}.lua")).collect();
+        let entries: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b""[..])).collect();
+        let zip_bytes = build_zip(&entries);
+
+        assert!(compute_content_sha256(&zip_bytes).is_err());
+    }
+
+    #[test]
+    fn rejects_too_much_uncompressed_content() {
+        let chunk = vec![0u8; MAX_ENTRY_UNCOMPRESSED as usize];
+        let count = (MAX_TOTAL_UNCOMPRESSED / MAX_ENTRY_UNCOMPRESSED) as usize + 1;
+        let names: Vec<String> = (0..count).map(|i| format!("lib/{i}.bin")).collect();
+        let entries: Vec<(&str, &[u8])> = names
+            .iter()
+            .map(|n| (n.as_str(), chunk.as_slice()))
+            .collect();
+        let mut buf = Vec::new();
+        {
+            let mut writer = zip::ZipWriter::new(Cursor::new(&mut buf));
+            let options =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            for (name, contents) in &entries {
+                writer.start_file(*name, options).unwrap();
+                writer.write_all(contents).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        assert!(compute_content_sha256(&buf).is_err());
     }
 }

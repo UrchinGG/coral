@@ -13,6 +13,8 @@ export type Permission =
   | "sign_in_blocks_write"
   | "key_limits_write"
   | "reviews_manage"
+  | "keys_lookup"
+  | "status_read"
   | "keys_manage"
   | "traffic"
   | "starfish"

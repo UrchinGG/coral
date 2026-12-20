@@ -151,6 +151,8 @@ pub async fn download_body(
     Path(slug): Path<String>,
     Query(q): Query<BodyQuery>,
 ) -> Result<Response, ApiError> {
+    crate::routes::starfish::rate_limit(&state, &format!("sf:plugin-body:{}", caller.user.id), 120)
+        .await?;
     let repo = PluginRegistryRepository::new(state.db.pool());
 
     let plugin = repo

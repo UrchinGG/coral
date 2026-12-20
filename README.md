@@ -9,12 +9,12 @@ Coral is a Hypixel stats and player-blacklist platform.
 - `coral-sync` — second bot handling account linking and Minecraft verification
 - `coral-admin` — internal admin panel (Discord OAuth, audit log)
 - `mc-verify` — 1.8 Minecraft server players join to prove ownership of an account
-- `web` — the urchin.gg and starfish.urchin.gg static sites (Astro); see [web/README.md](web/README.md)
+- `web` — the urchin.gg, Starfish and admin dashboard sites (Astro); see [web/README.md](web/README.md)
 - `replay` — the Rust and wasm replay viewer behind urchin.gg/replays; see [replay/README.md](replay/README.md)
 
 ## Stack
 
-Rust (tokio, axum, sqlx, serenity), Postgres, Redis, Next.js + Tailwind.
+Rust (tokio, axum, sqlx, serenity), Postgres, Redis, Astro.
 
 ## Deployment
 

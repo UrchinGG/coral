@@ -408,11 +408,19 @@ async fn redeem_code(
     })
 }
 
+const SOCIAL_ATTEMPTS_PER_WINDOW: i64 = 10;
+
 async fn check_social(
     state: &AppState,
     discord_id: u64,
     player: &str,
 ) -> Result<LinkedAccount, ApiError> {
+    crate::routes::starfish::rate_limit(
+        state,
+        &format!("link:social:{discord_id}"),
+        SOCIAL_ATTEMPTS_PER_WINDOW,
+    )
+    .await?;
     let discord_name = state
         .discord
         .current_username(discord_id)

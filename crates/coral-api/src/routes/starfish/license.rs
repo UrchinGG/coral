@@ -57,6 +57,9 @@ async fn validate_session(
 ) -> Result<Json<ValidateResponse>, ApiError> {
     let config = require_starfish(&state)?;
     super::auth::validate_hwid(&req.hwid)?;
+    if !super::is_session_token(&req.session_token) {
+        return Ok(failed_validation("invalid_session"));
+    }
     rate_limit(&state, &format!("sf:sess:{}", req.session_token), 30).await?;
     let repo = database::StarfishRepository::new(state.db.pool());
 
@@ -132,6 +135,9 @@ async fn heartbeat(
 ) -> Result<Json<HeartbeatResponse>, ApiError> {
     require_starfish(&state)?;
     super::auth::validate_hwid(&req.hwid)?;
+    if !super::is_session_token(&req.session_token) {
+        return Ok(fail_heartbeat("invalid"));
+    }
     rate_limit(&state, &format!("sf:sess:{}", req.session_token), 30).await?;
     let repo = database::StarfishRepository::new(state.db.pool());
 
@@ -181,7 +187,7 @@ async fn check_license(
         .and_then(|s| s.strip_prefix("Bearer "))
         .ok_or_else(|| ApiError::Unauthorized("Invalid credentials".into()))?;
 
-    let has_license = resolve_discord_user(&state, token)
+    let has_license = resolve_discord_user(&state, &headers, token)
         .await?
         .is_some_and(|u| u.license_status == "active");
 

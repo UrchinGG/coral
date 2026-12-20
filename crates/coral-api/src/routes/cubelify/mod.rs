@@ -1,7 +1,7 @@
 use std::fmt::Display;
 
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::get;
 use axum::{Json, Router};
 use chrono::Utc;
@@ -120,16 +120,22 @@ pub fn router(_state: AppState) -> Router<AppState> {
 )]
 pub async fn get_cubelify(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(query): Query<CubelifyQuery>,
 ) -> Result<Json<CubelifyResponse>, Rejected> {
-    run_cubelify(&state, &query).await.map(Json)
+    let client = crate::reqlog::client_ip(&headers);
+    run_cubelify(&state, &query, client).await.map(Json)
 }
 
 async fn run_cubelify(
     state: &AppState,
     query: &CubelifyQuery,
+    client: Option<std::net::IpAddr>,
 ) -> Result<CubelifyResponse, Rejected> {
-    let discord_id = validate_api_key(state, &query.key).await?;
+    if crate::auth::too_many_invalid_keys(state, client).await {
+        return Err(reject(&RATE_LIMITED));
+    }
+    let discord_id = validate_api_key(state, &query.key, client).await?;
     check_rate_limit(state, discord_id).await?;
     if !is_player_uuid(&query.uuid) {
         return Err(reject(&NOT_A_PLAYER));
@@ -140,7 +146,11 @@ async fn run_cubelify(
     Ok(build_response(state, &tags).await)
 }
 
-async fn validate_api_key(state: &AppState, api_key: &str) -> Result<i64, Rejected> {
+async fn validate_api_key(
+    state: &AppState,
+    api_key: &str,
+    client: Option<std::net::IpAddr>,
+) -> Result<i64, Rejected> {
     if let Some(member) = remembered_block(state, api_key).await {
         record_caller(Caller::member(KeyKind::Personal, member));
         return Err(reject(&WASTING_HYPIXEL_CALLS));
@@ -151,6 +161,7 @@ async fn validate_api_key(state: &AppState, api_key: &str) -> Result<i64, Reject
         .map_err(|e| internal_failure("member key lookup failed", e))?
     else {
         record_caller(Caller::anonymous(KeyKind::Invalid));
+        crate::auth::count_invalid_key(state, client).await;
         return Err(reject(&INVALID_KEY));
     };
     record_caller(Caller::member(KeyKind::Personal, member.id));

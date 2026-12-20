@@ -3,6 +3,7 @@ use serde_json::Value;
 
 const MAX_DEPTH: usize = 16;
 const MAX_OUTPUT_LEN: usize = 256;
+const MAX_PRECISION: usize = 20;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Token {
@@ -462,7 +463,10 @@ impl std::fmt::Display for EvalResult {
 fn parse_format_spec(fmt: &str) -> Option<usize> {
     let fmt = fmt.trim();
     if fmt.starts_with('.') && fmt.ends_with('f') {
-        fmt[1..fmt.len() - 1].parse().ok()
+        fmt[1..fmt.len() - 1]
+            .parse::<usize>()
+            .ok()
+            .map(|p| p.min(MAX_PRECISION))
     } else {
         None
     }
@@ -633,7 +637,13 @@ pub fn render_template(template: &str, ctx: &Value) -> RenderedNickname {
         }
     }
 
-    output.truncate(MAX_OUTPUT_LEN);
+    if output.len() > MAX_OUTPUT_LEN {
+        let mut end = MAX_OUTPUT_LEN;
+        while !output.is_char_boundary(end) {
+            end -= 1;
+        }
+        output.truncate(end);
+    }
 
     match truncatable_segment {
         Some((start, len)) => {
@@ -800,6 +810,23 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn output_is_cut_on_a_char_boundary() {
+        let template = format!("{}{}", "a".repeat(MAX_OUTPUT_LEN - 1), "\u{e9}".repeat(4));
+        let rendered = render_template(&template, &json!({}));
+        assert_eq!(rendered.before.len(), MAX_OUTPUT_LEN - 1);
+        assert!(rendered.before.ends_with('a'));
+    }
+
+    #[test]
+    fn format_precision_is_capped() {
+        let rendered = render_template("{x:.70000f}", &json!({ "x": 1.5 }));
+        assert_eq!(
+            rendered.before,
+            format!("1.5{}", "0".repeat(MAX_PRECISION - 1))
+        );
+    }
 
     #[test]
     fn root_fields_move_under_the_prefix_and_nothing_else_does() {

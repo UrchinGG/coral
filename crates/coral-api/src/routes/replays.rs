@@ -245,19 +245,23 @@ pub(crate) async fn archive(recording: &ReplayRecording) -> Result<Response, Api
         )));
     }
     let file_name = format!("{replay_id}.{RECORDING_EXTENSION}");
-    let archive = tokio::fs::read(recordings_directory().join(&file_name))
+    let unreadable = |error: std::io::Error| {
+        ApiError::Internal(format!("recording {file_name} is unreadable: {error}"))
+    };
+    let file = tokio::fs::File::open(recordings_directory().join(&file_name))
         .await
-        .map_err(|error| {
-            ApiError::Internal(format!("recording {file_name} is unreadable: {error}"))
-        })?;
+        .map_err(unreadable)?;
+    let length = file.metadata().await.map_err(unreadable)?.len();
     let headers = [
         (header::CONTENT_TYPE, RECORDING_CONTENT_TYPE.to_owned()),
         (
             header::CONTENT_DISPOSITION,
             format!("attachment; filename=\"{file_name}\""),
         ),
+        (header::CONTENT_LENGTH, length.to_string()),
     ];
-    Ok((headers, Body::from(archive)).into_response())
+    let body = Body::from_stream(tokio_util::io::ReaderStream::new(file));
+    Ok((headers, body).into_response())
 }
 
 fn recordings_directory() -> PathBuf {

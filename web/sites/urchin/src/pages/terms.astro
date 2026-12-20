@@ -4,13 +4,18 @@ import { DISCORD_URL, STARFISH_TERMS_URL } from "@shared/links";
 import Layout from "@/layouts/Layout.astro";
 
 const PRIVACY_EMAIL = "privacy@racon.rip";
+const SECURITY_EMAIL = PRIVACY_EMAIL;
 ---
 
 <Layout
   title="Terms of Service"
   description="The terms for using Urchin, its Discord bot, Coral API and website"
 >
-  <LegalPage title="Terms of Service" updated="6 December 2026">
+  <LegalPage
+    title="Terms of Service"
+    updated="18 December 2026"
+    jurisdiction="England & Wales"
+  >
     <p>
       These Terms of Service (the "Terms") govern your use of Urchin, including
       the Urchin Discord bot, the Urchin blacklist, the Coral API (published as
@@ -96,7 +101,7 @@ const PRIVACY_EMAIL = "privacy@racon.rip";
         of the Service, including to other users through the bot, the Coral API
         and Starfish. Subject to your statutory rights under our{" "}
         <a href="/privacy">Privacy Policy</a>, this licence continues after your
-        account is deleted so that verified tags and the moderation records
+        account is deleted so that confirmed tags and the moderation records
         behind them remain accurate.
       </p>
     </section>
@@ -105,10 +110,12 @@ const PRIVACY_EMAIL = "privacy@racon.rip";
       <h2>5. The Coral API</h2>
       <p>
         API keys are personal. You must not share, sell or publish your key, or
-        use multiple keys to get around rate limits. We may change rate limits,
-        endpoints or access at any time, and may suspend or revoke a key that is
-        shared, abused or used in breach of these Terms. If you build something
-        on the Coral API, you must not present it as an official Urchin product.
+        obtain or use multiple keys, or another person's key, to bypass rate
+        limits, permission scopes, suspensions, or bans. We may change rate
+        limits, endpoints or access at any time, and may suspend or revoke a key
+        that is shared, abused or used in breach of these Terms. If you build
+        something on the Coral API, you must not present it as an official
+        Urchin product.
       </p>
       <p>
         You may use data from the Coral API in your own tools and to show to
@@ -142,11 +149,35 @@ const PRIVACY_EMAIL = "privacy@racon.rip";
         </li>
         <li>impersonate another person or link an account you do not own;</li>
         <li>
+          evade, or help another person evade, a suspension, ban, IP block, or
+          revoked API key, including by creating alternate accounts or using
+          another user's credentials;
+        </li>
+        <li>
           use the Service to harass anyone, including players who have been
           tagged; or
         </li>
         <li>use the Service for anything unlawful.</li>
       </ul>
+
+      <h3>Security testing and vulnerability reports</h3>
+      <p>
+        Public availability of any Urchin source code does not authorise
+        security testing against our live infrastructure. All security testing,
+        fuzzing, load testing, or proof-of-concept reproduction must take place
+        solely on an isolated instance you control. Without our prior written
+        permission, you must not send malformed, fuzzing, or exploit payloads to{" "}
+        <code>api.urchin.gg</code>, <code>urchin.gg</code>, the Discord bot, or
+        any other live Service endpoint to probe for vulnerabilities, verify
+        impact, or prepare a bug report.
+      </p>
+      <p>
+        We welcome good-faith vulnerability reports based on our public source
+        code or local testing; see Section 16 for how to report privately. We do
+        not operate a bug bounty programme and do not offer financial rewards
+        unless agreed in writing beforehand. Do not make demands conditioned on
+        disclosing or withholding a vulnerability.
+      </p>
     </section>
 
     <section>
@@ -186,10 +217,18 @@ const PRIVACY_EMAIL = "privacy@racon.rip";
         Service, including the bot, the Coral API, tagging and the website, at
         any time and at our sole discretion, with or without notice. You may
         stop using the Service at any time, and you can ask us to delete your
-        account at any time as described in our
+        account at any time as described in our{" "}
         <a href="/privacy">Privacy Policy</a>. This section does not change your
-        rights under the <a href={STARFISH_TERMS_URL}>Starfish Terms</a>
-        for a Starfish licence you have purchased.
+        rights under the <a href={STARFISH_TERMS_URL}>Starfish Terms</a> for a
+        Starfish licence you have purchased.
+      </p>
+      <p>
+        Termination does not affect any rights or remedies we have in respect of
+        breaches occurring before termination. Provisions that by their nature
+        should survive termination continue to apply, including licences for
+        submitted content and vulnerability reports, API and ban-evasion
+        restrictions, disclaimers, limitations of liability, severability, and
+        governing law.
       </p>
     </section>
 
@@ -254,6 +293,24 @@ const PRIVACY_EMAIL = "privacy@racon.rip";
         Discord server or not holding a Discord account never removes your
         ability to contact us by email or exercise your statutory data
         protection rights under our <a href="/privacy">Privacy Policy</a>.
+      </p>
+      <p>
+        <strong>Security vulnerabilities:</strong> Report privately by email to{" "}
+        <a href={`mailto:${SECURITY_EMAIL}`}>{SECURITY_EMAIL}</a>. Please do not
+        post exploit payloads, proof-of-concept scripts, or API keys in Discord
+        channels or support tickets. Submitting a report gives us permission to
+        use it to fix the issue without compensation.
+      </p>
+    </section>
+
+    <section>
+      <h2>17. Governing Law and Jurisdiction</h2>
+      <p>
+        These Terms are governed by the laws of England and Wales, and the
+        courts of England and Wales have exclusive jurisdiction over any dispute
+        arising out of or relating to them, except that consumers retain any
+        mandatory statutory protections and forum rights of their country of
+        residence.
       </p>
     </section>
   </LegalPage>
