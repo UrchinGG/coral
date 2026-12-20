@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use axum::extract::State;
 use axum::routing::post;
 use axum::{Extension, Json, Router};
+use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -18,7 +19,7 @@ use crate::{
     error::ApiError,
     player_uuid::player_uuids,
     responses::{TagResponse, tag_responses},
-    routes::player::cached_display_name,
+    routes::player::{cached_display_name, display_name_key},
     state::AppState,
 };
 
@@ -161,15 +162,37 @@ pub async fn batch_lookup(
         .await
         .map_err(|e| ApiError::Internal(format!("batch lookup failed: {e}")))?;
 
-    let mut names = HashMap::new();
-    let mut players = HashMap::new();
+    let tagged: Vec<&String> = batch
+        .iter()
+        .filter(|(_, tags)| !tags.is_empty())
+        .map(|(uuid, _)| uuid)
+        .collect();
+    let keys: Vec<String> = tagged.iter().map(|uuid| display_name_key(uuid)).collect();
+    let cached: Vec<Option<String>> = if keys.is_empty() {
+        Vec::new()
+    } else {
+        state
+            .redis
+            .connection()
+            .mget(&keys)
+            .await
+            .unwrap_or_else(|_| vec![None; keys.len()])
+    };
     let mut displaynames = HashMap::new();
-    for (uuid, tags) in batch {
-        if !tags.is_empty()
-            && let Some(displayname) = cached_display_name(&state, &uuid).await
-        {
+    for (uuid, cached) in tagged.into_iter().zip(cached) {
+        let displayname = match cached {
+            Some(cached) => (!cached.is_empty()).then_some(cached),
+            // One at a time: a miss rebuilds the player's latest snapshot.
+            None => cached_display_name(&state, uuid).await,
+        };
+        if let Some(displayname) = displayname {
             displaynames.insert(uuid.clone(), displayname);
         }
+    }
+
+    let mut names = HashMap::new();
+    let mut players = HashMap::new();
+    for (uuid, tags) in batch {
         players.insert(
             uuid,
             tag_responses(&tags, &state.discord, &mut names, false).await,

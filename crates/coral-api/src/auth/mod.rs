@@ -4,6 +4,7 @@ use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
+use tokio::sync::Semaphore;
 
 use coral_redis::minecraft_session;
 use database::{
@@ -648,12 +649,16 @@ async fn authenticate_key(
             PERSONAL_RATE_LIMIT,
         )
         .await?;
-        if let Err(e) = MemberRepository::new(state.db.pool())
-            .increment_request_count(api_key)
-            .await
-        {
-            tracing::warn!("Failed to increment request count for member key: {e}");
-        }
+        let (pool, api_key) = (state.db.pool().clone(), api_key.to_owned());
+        count_request(async move {
+            if let Err(e) = MemberRepository::new(&pool)
+                .increment_request_count(&api_key)
+                .await
+            {
+                tracing::warn!("Failed to increment request count for member key: {e}");
+            }
+        })
+        .await;
         return Ok(AuthResult::Personal(member));
     }
 
@@ -674,16 +679,38 @@ async fn authenticate_key(
                 internal_failure("developer key member lookup failed", "member row missing")
             })?;
         check_rate_limit(state, api_key, dev_key.rate_limit as i64).await?;
-        if let Err(e) = DeveloperKeyRepository::new(state.db.pool())
-            .increment_request_count(api_key)
-            .await
-        {
-            tracing::warn!("Failed to increment request count for developer key: {e}");
-        }
+        let (pool, api_key) = (state.db.pool().clone(), api_key.to_owned());
+        count_request(async move {
+            if let Err(e) = DeveloperKeyRepository::new(&pool)
+                .increment_request_count(&api_key)
+                .await
+            {
+                tracing::warn!("Failed to increment request count for developer key: {e}");
+            }
+        })
+        .await;
         return Ok(AuthResult::Developer(member, dev_key.permissions));
     }
 
     Err(refuse_invalid_key(state, client).await)
+}
+
+const BACKGROUND_COUNT_UPDATES: usize = 16;
+
+static COUNT_UPDATES: Semaphore = Semaphore::const_new(BACKGROUND_COUNT_UPDATES);
+
+/// Runs a request-count UPDATE in the background while few are in flight, and waits on it
+/// once they back up, so a slow database slows callers down instead of piling up UPDATEs.
+async fn count_request(update: impl Future<Output = ()> + Send + 'static) {
+    match COUNT_UPDATES.try_acquire() {
+        Ok(permit) => {
+            tokio::spawn(async move {
+                let _permit = permit;
+                update.await;
+            });
+        }
+        Err(_) => update.await,
+    }
 }
 
 async fn refuse_wasteful_key(

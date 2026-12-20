@@ -188,9 +188,13 @@ pub(crate) async fn stored_display_name(state: &AppState, uuid: &str) -> Option<
 const DISPLAY_NAME_TTL_SECS: u64 = 600;
 const NO_DISPLAY_NAME_TTL_SECS: u64 = 60;
 
+pub(crate) fn display_name_key(uuid: &str) -> String {
+    format!("cache:displayname:{uuid}")
+}
+
 pub(crate) async fn cached_display_name(state: &AppState, uuid: &str) -> Option<String> {
     use redis::AsyncCommands;
-    let key = format!("cache:displayname:{uuid}");
+    let key = display_name_key(uuid);
     let mut redis = state.redis.connection();
     if let Ok(Some(cached)) = redis.get::<_, Option<String>>(&key).await {
         return (!cached.is_empty()).then_some(cached);
@@ -252,11 +256,17 @@ pub async fn player_tags(
 
     let identifier = query.identifier()?;
     let (uuid, _) = resolve_identifier(&state, identifier).await?;
-    let tags = BlacklistRepository::new(state.db.pool())
-        .get_active_tags(&uuid)
-        .await?;
-    let tags = tag_responses(&tags, &state.discord, &mut HashMap::new(), reveal_hidden).await;
-    let displayname = stored_display_name(&state, &uuid).await;
+    let tags = async {
+        let tags = BlacklistRepository::new(state.db.pool())
+            .get_active_tags(&uuid)
+            .await?;
+        Ok::<_, ApiError>(
+            tag_responses(&tags, &state.discord, &mut HashMap::new(), reveal_hidden).await,
+        )
+    };
+    let (tags, displayname) = tokio::join!(tags, cached_display_name(&state, &uuid));
+    let tags = tags?;
+    spawn_background_refresh(&state, &uuid);
     Ok(Json(PlayerTagsResponse {
         uuid,
         displayname,
