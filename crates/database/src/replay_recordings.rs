@@ -212,8 +212,8 @@ impl<'a> ReplayRecordingRepository<'a> {
         claimed_at: Option<DateTime<Utc>>,
         duration_ms: i32,
         size_bytes: i64,
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query(
+    ) -> Result<bool, sqlx::Error> {
+        let result = sqlx::query(
             "UPDATE replay_recordings
              SET state = 'ready', state_detail = '', duration_ms = $2, size_bytes = $3,
                  finished_at = NOW()
@@ -225,7 +225,7 @@ impl<'a> ReplayRecordingRepository<'a> {
         .bind(claimed_at)
         .execute(self.pool)
         .await?;
-        Ok(())
+        Ok(result.rows_affected() == 1)
     }
 
     pub async fn mark_failed(

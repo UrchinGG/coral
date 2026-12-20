@@ -560,11 +560,19 @@ impl Service {
             let duration_ms = recording
                 .coverage
                 .map_or(0, |coverage| coverage.duration_ms);
+            // The file is shared by every claim of this replay, so an earlier claim must not
+            // overwrite what a later one already finished.
+            let current = queue.get(replay_id).await?;
+            if current.is_none_or(|row| row.started_at != claimed_at) {
+                return Ok(());
+            }
             let size_bytes = self.store(replay_id, recording).await?;
-            queue
+            let marked = queue
                 .mark_ready(replay_id, claimed_at, duration_ms as i32, size_bytes as i64)
                 .await?;
-            self.store_players(replay_id).await;
+            if marked {
+                self.store_players(replay_id).await;
+            }
             return Ok(());
         };
         let top_rank = rank == HypixelRank::MvpPlusPlus.as_str();
