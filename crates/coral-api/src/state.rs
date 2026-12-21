@@ -26,6 +26,12 @@ pub struct PayNowConfig {
 }
 
 #[derive(Clone)]
+pub struct HealthProbe {
+    pub pool: sqlx::PgPool,
+    pub redis: redis::aio::ConnectionManager,
+}
+
+#[derive(Clone)]
 pub struct AppState {
     pub db: Arc<Database>,
     pub hypixel: Option<Arc<HypixelClient>>,
@@ -40,6 +46,7 @@ pub struct AppState {
     pub starfish: Option<Arc<StarfishConfig>>,
     pub home_guild_id: Option<u64>,
     pub blocked_keys: BlockedKeys,
+    pub health: HealthProbe,
 }
 
 impl AppState {
@@ -54,7 +61,12 @@ impl AppState {
         starfish: Option<StarfishConfig>,
         home_guild_id: Option<u64>,
     ) -> Self {
+        let health = HealthProbe {
+            pool: db.pool().clone(),
+            redis: redis.connection(),
+        };
         Self {
+            health,
             event_publisher: EventPublisher::new(redis.clone()),
             sync_events: SyncEventPublisher::new(redis.clone()),
             rate_limiter: RateLimiter::new(redis.clone()),
@@ -72,6 +84,11 @@ impl AppState {
             home_guild_id,
             blocked_keys: blocked_keys(),
         }
+    }
+
+    pub fn with_health_probe(mut self, health: HealthProbe) -> Self {
+        self.health = health;
+        self
     }
 
     pub fn require_hypixel(&self) -> Result<&HypixelClient, ApiError> {

@@ -21,6 +21,7 @@ const BULK_CONCURRENCY: usize = 5;
 const NICKNAME_BYPASS_ROLE_ENV: &str = "NICKNAME_BYPASS_ROLE_ID";
 const MEMBERS_PER_PAGE: u16 = 1000;
 const SHADOW_SAMPLES: usize = 25;
+const INTERACTION_YIELD_MAX: Duration = Duration::from_secs(1);
 
 pub type CancelToken = Arc<AtomicBool>;
 
@@ -91,7 +92,8 @@ impl Progress {
 }
 
 async fn yield_to_interactions(data: &Data) {
-    while data.active_interactions.load(Ordering::Relaxed) > 0 {
+    let deadline = Instant::now() + INTERACTION_YIELD_MAX;
+    while data.active_interactions.load(Ordering::Relaxed) > 0 && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -100,20 +102,26 @@ fn is_cancelled(token: &CancelToken) -> bool {
     token.load(Ordering::Relaxed)
 }
 
-pub async fn handle_member_update(ctx: &Context, data: &Data, member: &Member) {
-    if member.user.bot() {
-        return;
-    }
-    let guild_id = member.guild_id;
+pub async fn handle_member_update(ctx: &Context, data: &Data, guild_id: GuildId, user_id: UserId) {
     let Ok(Some(settings)) = load_settings(data, guild_id).await else {
         return;
     };
     if !settings.syncs_anything() {
         return;
     }
-    let Some(uuid) = linked_uuid(data, member.user.id).await else {
+    let Some(uuid) = linked_uuid(data, user_id).await else {
         return;
     };
+    let member = match guild_id.member(&ctx.http, user_id).await {
+        Ok(member) => member,
+        Err(e) => {
+            tracing::debug!("Failed to fetch member for update: {e}");
+            return;
+        }
+    };
+    if member.user.bot() {
+        return;
+    }
     let Ok(hypixel) = sources::hypixel(data, &uuid, HypixelRead::Fresh).await else {
         return;
     };
@@ -122,7 +130,7 @@ pub async fn handle_member_update(ctx: &Context, data: &Data, member: &Member) {
         ctx,
         data,
         guild_id,
-        member,
+        &member,
         &uuid,
         &settings,
         hypixel.as_ref(),

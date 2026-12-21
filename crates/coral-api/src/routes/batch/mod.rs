@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use axum::extract::State;
 use axum::routing::post;
 use axum::{Extension, Json, Router};
+use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -18,7 +19,7 @@ use crate::{
     error::ApiError,
     player_uuid::player_uuids,
     responses::{TagResponse, tag_responses},
-    routes::player::cached_display_name,
+    routes::player::{cached_display_name, display_name_key},
     state::AppState,
 };
 
@@ -37,6 +38,8 @@ pub fn router() -> Router<AppState> {
     Router::new().route("/players", post(batch_lookup))
 }
 
+const DEVELOPER_REFRESH_BUDGET: i64 = 1000;
+
 async fn enforce_uuid_budget(state: &AppState, budget: &str, count: usize) -> Result<(), ApiError> {
     match state
         .rate_limiter
@@ -47,6 +50,24 @@ async fn enforce_uuid_budget(state: &AppState, budget: &str, count: usize) -> Re
         Ok(_) => Err(ApiError::RateLimited),
         Err(_) => Ok(()),
     }
+}
+
+async fn within_developer_refresh_budget(
+    state: &AppState,
+    discord_id: i64,
+    uuids: &[String],
+) -> bool {
+    !matches!(
+        state
+            .rate_limiter
+            .admit_distinct(
+                &format!("devrefresh:{discord_id}"),
+                uuids,
+                DEVELOPER_REFRESH_BUDGET,
+            )
+            .await,
+        Ok(coral_redis::RateLimitResult::Exceeded { .. })
+    )
 }
 
 async fn enforce_distinct_uuid_budget(
@@ -118,11 +139,20 @@ pub async fn batch_lookup(
             .await?
         }
         _ => {
-            if let (Some(Extension(member)), None) = (&member, &developer) {
-                enforce_distinct_uuid_budget(&state, member.0.discord_id, &uuids).await?;
-            }
-            for uuid in &uuids {
-                spawn_background_refresh(&state, uuid);
+            let refresh = match (&member, &developer) {
+                (Some(Extension(member)), None) => {
+                    enforce_distinct_uuid_budget(&state, member.0.discord_id, &uuids).await?;
+                    true
+                }
+                (Some(Extension(member)), Some(_)) => {
+                    within_developer_refresh_budget(&state, member.0.discord_id, &uuids).await
+                }
+                _ => true,
+            };
+            if refresh {
+                for uuid in &uuids {
+                    spawn_background_refresh(&state, uuid);
+                }
             }
         }
     }
@@ -132,15 +162,37 @@ pub async fn batch_lookup(
         .await
         .map_err(|e| ApiError::Internal(format!("batch lookup failed: {e}")))?;
 
-    let mut names = HashMap::new();
-    let mut players = HashMap::new();
+    let tagged: Vec<&String> = batch
+        .iter()
+        .filter(|(_, tags)| !tags.is_empty())
+        .map(|(uuid, _)| uuid)
+        .collect();
+    let keys: Vec<String> = tagged.iter().map(|uuid| display_name_key(uuid)).collect();
+    let cached: Vec<Option<String>> = if keys.is_empty() {
+        Vec::new()
+    } else {
+        state
+            .redis
+            .connection()
+            .mget(&keys)
+            .await
+            .unwrap_or_else(|_| vec![None; keys.len()])
+    };
     let mut displaynames = HashMap::new();
-    for (uuid, tags) in batch {
-        if !tags.is_empty()
-            && let Some(displayname) = cached_display_name(&state, &uuid).await
-        {
+    for (uuid, cached) in tagged.into_iter().zip(cached) {
+        let displayname = match cached {
+            Some(cached) => (!cached.is_empty()).then_some(cached),
+            // One at a time: a miss rebuilds the player's latest snapshot.
+            None => cached_display_name(&state, uuid).await,
+        };
+        if let Some(displayname) = displayname {
             displaynames.insert(uuid.clone(), displayname);
         }
+    }
+
+    let mut names = HashMap::new();
+    let mut players = HashMap::new();
+    for (uuid, tags) in batch {
         players.insert(
             uuid,
             tag_responses(&tags, &state.discord, &mut names, false).await,

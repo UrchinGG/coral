@@ -26,5 +26,5 @@ postgres_data/
 .cargo/
 
 # Claude
-.claude/
-CLAUDE.md
+.claude/*
+!.claude/settings.json

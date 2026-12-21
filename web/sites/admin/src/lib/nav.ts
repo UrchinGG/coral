@@ -48,6 +48,7 @@ export const SECTIONS: Section[] = [
   {
     name: "API",
     pages: [
+      { title: "Status", path: "/platform/status", needs: "status_read" },
       { title: "Traffic", path: "/platform/traffic", needs: "traffic" },
       { title: "Hypixel", path: "/platform/hypixel", needs: "owner" },
       {

@@ -58,15 +58,29 @@ pub async fn publish_plugin(
         .find(|a| a.name == ASSET_NAME)
         .ok_or_else(|| ApiError::BadRequest(format!("release has no '{ASSET_NAME}' asset")))?;
 
-    let zip_bytes = github_api::download_asset(&req.github_access_token, asset).await?;
+    if u64::try_from(asset.size).map_or(true, |size| size > manifest::MAX_ZIP_SIZE) {
+        return Err(ApiError::BadRequest(format!(
+            "{ASSET_NAME} exceeds {} bytes",
+            manifest::MAX_ZIP_SIZE
+        )));
+    }
+    let zip_bytes =
+        github_api::download_asset(&req.github_access_token, asset, manifest::MAX_ZIP_SIZE).await?;
     let asset_sha = manifest::sha256_bytes(&zip_bytes);
     verify_github_digest(asset, &asset_sha)?;
-    let content_sha = content_hash::compute_content_sha256(&zip_bytes)?;
 
+    let version = req.version.clone();
+    let (zip_bytes, content_sha, extracted) = tokio::task::spawn_blocking(move || {
+        let content_sha = content_hash::compute_content_sha256(&zip_bytes)?;
+        let extracted = manifest::extract_and_validate(&zip_bytes, &version)?;
+        Ok::<_, ApiError>((zip_bytes, content_sha, extracted))
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("plugin inspection failed: {e}")))??;
     let ExtractedPlugin {
         manifest,
         manifest_json,
-    } = manifest::extract_and_validate(&zip_bytes, &req.version)?;
+    } = extracted;
 
     let plugins_repo = PluginRegistryRepository::new(state.db.pool());
 

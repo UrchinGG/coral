@@ -252,7 +252,7 @@ pub(crate) async fn archive(recording: &ReplayRecording) -> Result<Response, Api
             recording.state
         )));
     }
-    let archive = read_mcpr(&recordings_directory(), replay_id)
+    let (body, length) = read_mcpr(&recordings_directory(), replay_id)
         .await
         .map_err(|error| {
             ApiError::Internal(format!("recording {replay_id} is unreadable: {error}"))
@@ -264,19 +264,28 @@ pub(crate) async fn archive(recording: &ReplayRecording) -> Result<Response, Api
             header::CONTENT_DISPOSITION,
             format!("attachment; filename=\"{file_name}\""),
         ),
+        (header::CONTENT_LENGTH, length.to_string()),
     ];
-    Ok((headers, Body::from(archive)).into_response())
+    Ok((headers, body).into_response())
 }
 
-// The recorder stores URP1 archives; recordings from before it are still .mcpr files.
-async fn read_mcpr(directory: &std::path::Path, replay_id: Uuid) -> Result<Vec<u8>, String> {
+// The recorder stores URP1 archives, rebuilt into .mcpr per download; recordings from before
+// it are still .mcpr files and stream straight from disk.
+async fn read_mcpr(directory: &std::path::Path, replay_id: Uuid) -> Result<(Body, u64), String> {
     let stored = directory.join(format!("{replay_id}.{RECORDING_EXTENSION}"));
     match tokio::fs::metadata(&stored).await {
         Ok(_) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            return tokio::fs::read(stored.with_extension(DOWNLOAD_EXTENSION))
+            let file = tokio::fs::File::open(stored.with_extension(DOWNLOAD_EXTENSION))
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(|error| error.to_string())?;
+            let length = file
+                .metadata()
+                .await
+                .map_err(|error| error.to_string())?
+                .len();
+            let body = Body::from_stream(tokio_util::io::ReaderStream::new(file));
+            return Ok((body, length));
         }
         Err(error) => return Err(error.to_string()),
     }
@@ -295,6 +304,10 @@ async fn read_mcpr(directory: &std::path::Path, replay_id: Uuid) -> Result<Vec<u
     })
     .await
     .map_err(|error| error.to_string())?
+    .map(|archive| {
+        let length = archive.len() as u64;
+        (Body::from(archive), length)
+    })
     .map_err(|error| error.to_string())
 }
 
@@ -504,6 +517,13 @@ mod tests {
             .unwrap();
     }
 
+    async fn mcpr_bytes(read: Result<(Body, u64), String>) -> Vec<u8> {
+        let (body, length) = read.unwrap();
+        let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        assert_eq!(bytes.len() as u64, length);
+        bytes.to_vec()
+    }
+
     #[tokio::test]
     async fn a_urp_recording_downloads_as_the_mcpr_it_replaces() {
         let directory = std::env::temp_dir().join(format!("recordings-{}", Uuid::new_v4()));
@@ -517,8 +537,11 @@ mod tests {
         let mcpr = replay_file::Recording::from_packets(packets, "mc.hypixel.net")
             .to_mcpr()
             .unwrap();
-        assert_eq!(read_mcpr(&directory, stored).await.unwrap(), mcpr);
-        assert_eq!(read_mcpr(&directory, legacy).await.unwrap(), ARCHIVE);
+        assert_eq!(mcpr_bytes(read_mcpr(&directory, stored).await).await, mcpr);
+        assert_eq!(
+            mcpr_bytes(read_mcpr(&directory, legacy).await).await,
+            ARCHIVE
+        );
         assert!(read_mcpr(&directory, Uuid::new_v4()).await.is_err());
 
         let busy = MCPR_REBUILDS.acquire_many(2).await.unwrap();
@@ -526,11 +549,14 @@ mod tests {
             let directory = directory.clone();
             async move { read_mcpr(&directory, stored).await }
         });
-        assert_eq!(read_mcpr(&directory, legacy).await.unwrap(), ARCHIVE);
+        assert_eq!(
+            mcpr_bytes(read_mcpr(&directory, legacy).await).await,
+            ARCHIVE
+        );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(!waiting.is_finished());
         drop(busy);
-        assert_eq!(waiting.await.unwrap().unwrap(), mcpr);
+        assert_eq!(mcpr_bytes(waiting.await.unwrap()).await, mcpr);
         std::fs::remove_dir_all(&directory).unwrap();
     }
 

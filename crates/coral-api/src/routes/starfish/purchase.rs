@@ -276,7 +276,7 @@ async fn paynow_customer_id(paynow: &PayNowConfig, discord_id: i64) -> Result<St
 }
 
 fn paynow_request(paynow: &PayNowConfig, method: Method, path: &str) -> reqwest::RequestBuilder {
-    reqwest::Client::new()
+    crate::http::client()
         .request(
             method,
             format!("{PAYNOW_STORES_URL}/{}/{path}", paynow.store_id),
@@ -331,7 +331,7 @@ fn verify_signature(
     let sent_ms: i64 = timestamp
         .parse()
         .map_err(|_| ApiError::Unauthorized("invalid_timestamp".into()))?;
-    if (now_ms - sent_ms).abs() > SIGNATURE_TOLERANCE_MS {
+    if now_ms.abs_diff(sent_ms) > SIGNATURE_TOLERANCE_MS.unsigned_abs() {
         return Err(ApiError::Unauthorized("stale_timestamp".into()));
     }
 

@@ -204,12 +204,15 @@ async fn render_tag_history(
     let page = page.min(total_pages - 1);
     let slice = &tag_events[page * HISTORY_PER_PAGE..((page + 1) * HISTORY_PER_PAGE).min(total)];
 
-    let mut names: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
-    for id in slice.iter().filter_map(|e| e.author) {
-        if !names.contains_key(&id) {
-            names.insert(id, get_username(ctx, id as u64).await);
-        }
-    }
+    let authors: std::collections::HashSet<i64> = slice.iter().filter_map(|e| e.author).collect();
+    let names: std::collections::HashMap<i64, String> = futures::future::join_all(
+        authors
+            .into_iter()
+            .map(|id| async move { (id, get_username(ctx, id as u64).await) }),
+    )
+    .await
+    .into_iter()
+    .collect();
 
     let mut out = vec![header];
     for event in slice {
@@ -226,15 +229,15 @@ async fn respond_history(
     page: usize,
     update: bool,
 ) -> Result<()> {
-    let events = BlacklistRepository::new(data.db.pool())
-        .get_tag_history(uuid)
-        .await
-        .unwrap_or_default();
-    let username = resolve_username_or_fetch(uuid, data)
-        .await
-        .unwrap_or_else(|| uuid.to_string());
-    let reveal_hidden =
-        super::tag::get_rank(data, component.user.id.get()).await? >= AccessRank::Helper;
+    let blacklist = BlacklistRepository::new(data.db.pool());
+    let (events, username, rank) = tokio::join!(
+        blacklist.get_tag_history(uuid),
+        resolve_username_or_fetch(uuid, data),
+        super::tag::get_rank(data, component.user.id.get())
+    );
+    let events = events.unwrap_or_default();
+    let username = username.unwrap_or_else(|| uuid.to_string());
+    let reveal_hidden = rank? >= AccessRank::Helper;
     let (content, total_pages) =
         render_tag_history(ctx, &username, &events, page, reveal_hidden).await;
     let page = page.min(total_pages.saturating_sub(1));
@@ -497,12 +500,18 @@ pub async fn post_tag_removed(
     uuid: &str,
     name: &str,
     tag: &PlayerEvent,
-    removed_by: u64,
+    removed_by: Option<u64>,
     silent: bool,
 ) {
     let dashed_uuid = format_uuid_dashed(uuid);
     let ign = ign_line(data, uuid, name).await;
-    let username = get_username(ctx, removed_by).await;
+    let (title, removed_line) = match removed_by {
+        Some(id) => (
+            "Tag Removed",
+            format!("-# Removed by `@{}`\n", get_username(ctx, id).await),
+        ),
+        None => ("Tag Expired", String::new()),
+    };
     let detail = format_tag_detail(tag);
     let tag_type = tag.tag_type.as_deref().unwrap_or("");
 
@@ -510,13 +519,13 @@ pub async fn post_tag_removed(
         |added_line: String| format_tag_block(tag_type, &detail, "", Some(&added_line), None, true);
     let log_block = make_block(format_mod_added_line(ctx, tag).await);
     let pub_block = make_block(format_added_line(ctx, tag).await);
-    let log_footer = format!("-# Removed by `@{username}`\n-# UUID: {dashed_uuid}");
+    let log_footer = format!("{removed_line}-# UUID: {dashed_uuid}");
     let pub_footer = format!("-# UUID: {dashed_uuid}");
 
     let make_container = |block: String, footer: String| {
         CreateContainer::new(vec![
             face_section(vec![
-                format!("## {EMOTE_REMOVETAG} Tag Removed\n{ign}\n"),
+                format!("## {EMOTE_REMOVETAG} {title}\n{ign}\n"),
                 block,
                 footer,
             ]),

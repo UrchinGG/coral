@@ -75,8 +75,12 @@ pub async fn get_release_by_tag(
     .await
 }
 
-pub async fn download_asset(access_token: &str, asset: &Asset) -> Result<Vec<u8>, ApiError> {
-    let response = reqwest::Client::new()
+pub async fn download_asset(
+    access_token: &str,
+    asset: &Asset,
+    max_bytes: u64,
+) -> Result<Vec<u8>, ApiError> {
+    let mut response = crate::http::client()
         .get(&asset.url)
         .bearer_auth(access_token)
         .header("Accept", "application/octet-stream")
@@ -94,18 +98,29 @@ pub async fn download_asset(access_token: &str, asset: &Asset) -> Result<Vec<u8>
         )));
     }
 
-    response
-        .bytes()
+    let too_large = || ApiError::BadRequest(format!("{} exceeds {max_bytes} bytes", asset.name));
+    if response.content_length().is_some_and(|len| len > max_bytes) {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map(|b| b.to_vec())
-        .map_err(|e| ApiError::Upstream(format!("asset download: {e}")))
+        .map_err(|e| ApiError::Upstream(format!("asset download: {e}")))?
+    {
+        if (bytes.len() + chunk.len()) as u64 > max_bytes {
+            return Err(too_large());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 async fn request<T: for<'de> Deserialize<'de>>(
     access_token: &str,
     url: &str,
 ) -> Result<T, ApiError> {
-    let response = reqwest::Client::new()
+    let response = crate::http::client()
         .get(url)
         .bearer_auth(access_token)
         .header("Accept", "application/vnd.github+json")
