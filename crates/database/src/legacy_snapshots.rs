@@ -3,7 +3,8 @@
 //! view with the old table once it is empty.
 
 use crate::cache::{
-    calculate_undo, deep_merge_mut, pack_undo, read_current, split_quests, unpack_undo,
+    CHECKPOINT_EVERY, calculate_undo, deep_merge_mut, pack_undo, pack_whole, read_current,
+    split_quests, unpack_undo,
 };
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
@@ -18,6 +19,15 @@ struct OldRow {
     data: Value,
 }
 
+#[derive(FromRow)]
+struct StoredRow {
+    id: i64,
+    timestamp: DateTime<Utc>,
+    data: Vec<u8>,
+    cached_name: bool,
+    checkpoint: bool,
+}
+
 /// A `player_history` row with the player as it was then. `state` is None
 /// when the player has no `player_current`, which leaves only the usernames
 /// recorded by linking an account.
@@ -28,6 +38,7 @@ struct NewRow {
     state: Option<Value>,
     /// Written by `cache_username`: a name, no stats.
     name_only: bool,
+    checkpoint: bool,
 }
 
 enum Row {
@@ -137,6 +148,9 @@ async fn convert_player(conn: &mut PgConnection, uuid: &str) -> Result<(), sqlx:
     let mut previous: Option<Value> = None;
     let mut legacy_state: Option<Value> = None;
     let mut updated_at = None;
+    // Rows the conversion leaves alone keep their checkpoints, which stay
+    // true: it only changes the state of name-only rows, which have none.
+    let mut since_checkpoint = 0;
     for row in rows {
         let timestamp = row.timestamp();
         let state = match row {
@@ -158,21 +172,35 @@ async fn convert_player(conn: &mut PgConnection, uuid: &str) -> Result<(), sqlx:
                     }
                     state
                 };
+                since_checkpoint += 1;
+                let checkpoint = state
+                    .as_ref()
+                    .filter(|_| since_checkpoint >= CHECKPOINT_EVERY)
+                    .map(pack_whole);
+                if checkpoint.is_some() {
+                    since_checkpoint = 0;
+                }
                 sqlx::query(
-                    "INSERT INTO player_history (uuid, timestamp, source, username, data)
-                     VALUES ($1, $2, $3, $4, $5)",
+                    "INSERT INTO player_history (uuid, timestamp, source, username, data, checkpoint)
+                     VALUES ($1, $2, $3, $4, $5, $6)",
                 )
                 .bind(uuid)
                 .bind(timestamp)
                 .bind(&row.source)
                 .bind(&row.username)
                 .bind(pack_undo(&undo_between(state.as_ref(), previous.as_ref())))
+                .bind(checkpoint)
                 .execute(&mut *conn)
                 .await?;
                 legacy_state = state.clone();
                 state
             }
             Row::New(row) => {
+                since_checkpoint = if row.checkpoint {
+                    0
+                } else {
+                    since_checkpoint + 1
+                };
                 // A cached name keeps the player as they were. Walking back
                 // would give one cached before the player's first fetch that
                 // fetch's stats, since the fetch's undo is empty too.
@@ -221,8 +249,9 @@ async fn convert_player(conn: &mut PgConnection, uuid: &str) -> Result<(), sqlx:
 // deploy and the conversion; stream them if a player ever has thousands.
 async fn new_rows(conn: &mut PgConnection, uuid: &str) -> Result<Vec<NewRow>, sqlx::Error> {
     let mut state = read_current(&mut *conn, uuid).await?;
-    let stored: Vec<(i64, DateTime<Utc>, Vec<u8>, bool)> = sqlx::query_as(
-        "SELECT id, timestamp, data, source IS NULL AND username IS NOT NULL
+    let stored: Vec<StoredRow> = sqlx::query_as(
+        "SELECT id, timestamp, data, source IS NULL AND username IS NOT NULL AS cached_name,
+                checkpoint IS NOT NULL AS checkpoint
          FROM player_history WHERE uuid = $1
          ORDER BY timestamp DESC, id DESC",
     )
@@ -230,19 +259,20 @@ async fn new_rows(conn: &mut PgConnection, uuid: &str) -> Result<Vec<NewRow>, sq
     .fetch_all(&mut *conn)
     .await?;
     let mut rows = Vec::with_capacity(stored.len());
-    for (id, timestamp, undo, cached_name) in stored {
-        let undo = unpack_undo(&undo)?;
-        let name_only = cached_name && undo.as_object().is_some_and(Map::is_empty);
+    for row in stored {
+        let undo = unpack_undo(&row.data)?;
+        let name_only = row.cached_name && undo.as_object().is_some_and(Map::is_empty);
         let row_state = state.clone();
         if let Some(state) = &mut state {
             deep_merge_mut(state, &undo)?;
         }
         rows.push(NewRow {
-            id,
-            timestamp,
+            id: row.id,
+            timestamp: row.timestamp,
             undo,
             state: row_state,
             name_only,
+            checkpoint: row.checkpoint,
         });
     }
     rows.reverse();
@@ -545,6 +575,47 @@ mod tests {
             ]
         );
         assert_eq!(latest, Some(last));
+    }
+
+    #[tokio::test]
+    async fn a_long_old_history_gets_checkpoints() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let uuid = fresh_uuid();
+        let rows = CHECKPOINT_EVERY + 1;
+        sqlx::query(
+            "INSERT INTO player_snapshots (uuid, timestamp, source, username, is_baseline, data)
+             SELECT $1, $2 + make_interval(mins => n), 'api', 'Old', n = 0,
+                    jsonb_build_object('wins', n)
+             FROM generate_series(0, $3 - 1) AS n",
+        )
+        .bind(&uuid)
+        .bind(day(1))
+        .bind(rows as i32)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        convert(&pool, &uuid).await;
+        let checkpoint: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT timestamp FROM player_history WHERE uuid = $1 AND checkpoint IS NOT NULL",
+        )
+        .bind(&uuid)
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        let cache = CacheRepository::new(&pool);
+        let first = cache.get_snapshot_at(&uuid, day(1)).await.unwrap();
+        let latest = cache.get_latest_snapshot(&uuid).await.unwrap();
+        forget(&pool, &uuid).await;
+
+        assert_eq!(
+            checkpoint,
+            Some(day(1) + chrono::Duration::minutes(CHECKPOINT_EVERY - 1))
+        );
+        assert_eq!(first, Some(json!({"wins": 0})));
+        assert_eq!(latest, Some(json!({"wins": rows - 1})));
     }
 
     #[tokio::test]

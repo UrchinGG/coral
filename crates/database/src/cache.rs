@@ -6,6 +6,8 @@ use sqlx::{PgExecutor, PgPool};
 use std::sync::LazyLock;
 use zstd_safe::{CCtx, CDict, DCtx, DDict};
 
+pub(crate) const CHECKPOINT_EVERY: i64 = 500;
+
 pub enum SnapshotResult {
     Stored { first: bool },
     NoChange,
@@ -14,7 +16,9 @@ pub enum SnapshotResult {
 /// History is stored backwards: `player_current` holds each player's latest
 /// object, and every `player_history` row holds the undo for the change
 /// observed at its timestamp, so applying the undos newest-first walks back in
-/// time. A player's first row has an empty undo.
+/// time. A player's first row has an empty undo. Every `CHECKPOINT_EVERY`th
+/// row also holds the whole player as of it, so a walk back starts from the
+/// nearest checkpoint after its target and never applies more undos than that.
 pub struct CacheRepository<'a> {
     pool: &'a PgPool,
 }
@@ -111,7 +115,22 @@ impl<'a> CacheRepository<'a> {
                 }
             },
         };
-        insert_change(&mut *tx, uuid, &undo, source, username).await?;
+        let since_checkpoint: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM (
+                 SELECT 1 FROM player_history
+                 WHERE uuid = $1 AND timestamp > coalesce(
+                     (SELECT max(timestamp) FROM player_history
+                      WHERE uuid = $1 AND checkpoint IS NOT NULL),
+                     '-infinity')
+                 LIMIT $2
+             ) recent",
+        )
+        .bind(uuid)
+        .bind(CHECKPOINT_EVERY)
+        .fetch_one(&mut *tx)
+        .await?;
+        let checkpoint = (since_checkpoint >= CHECKPOINT_EVERY).then(|| pack_whole(data));
+        insert_change(&mut *tx, uuid, &undo, checkpoint, source, username).await?;
         let (rest, quests) = split_quests(data);
         sqlx::query(
             "INSERT INTO player_current (uuid, updated_at, data, quests)
@@ -140,21 +159,51 @@ impl<'a> CacheRepository<'a> {
         uuid: &str,
         timestamp: DateTime<Utc>,
     ) -> Result<Option<Value>, sqlx::Error> {
-        let Some(mut current) = self.get_latest_snapshot(uuid).await? else {
+        let Some(latest) = self.get_latest_snapshot(uuid).await? else {
             return Ok(None);
         };
+        self.walk_back(uuid, latest, with_millis_tolerance(timestamp))
+            .await
+            .map(Some)
+    }
+
+    /// `latest` walked back to the newest change at or before `target`, or to
+    /// the first when `target` precedes them all.
+    async fn walk_back(
+        &self,
+        uuid: &str,
+        latest: Value,
+        target: DateTime<Utc>,
+    ) -> Result<Value, sqlx::Error> {
+        let checkpoint: Option<(DateTime<Utc>, i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT timestamp, id, checkpoint FROM player_history
+             WHERE uuid = $1 AND timestamp > $2 AND checkpoint IS NOT NULL
+             ORDER BY timestamp, id LIMIT 1",
+        )
+        .bind(uuid)
+        .bind(target)
+        .fetch_optional(self.pool)
+        .await?;
+        let (mut state, from) = match checkpoint {
+            Some((timestamp, id, packed)) => (unpack_whole(&packed)?, Some((timestamp, id))),
+            None => (latest, None),
+        };
+        let (from_timestamp, from_id) = from.unzip();
         let mut undos = sqlx::query_scalar::<_, Vec<u8>>(
             "SELECT data FROM player_history
              WHERE uuid = $1 AND timestamp > $2
+               AND (timestamp, id) <= (coalesce($3, 'infinity'::timestamptz), $4)
              ORDER BY timestamp DESC, id DESC",
         )
         .bind(uuid)
-        .bind(with_millis_tolerance(timestamp))
+        .bind(target)
+        .bind(from_timestamp)
+        .bind(from_id.unwrap_or(i64::MAX))
         .fetch(self.pool);
         while let Some(undo) = undos.try_next().await? {
-            deep_merge_mut(&mut current, &unpack_undo(&undo)?)?;
+            deep_merge_mut(&mut state, &unpack_undo(&undo)?)?;
         }
-        Ok(Some(current))
+        Ok(state)
     }
 
     pub async fn list_snapshot_timestamps(
@@ -271,6 +320,7 @@ impl<'a> CacheRepository<'a> {
             uuid,
             &Value::Object(Map::new()),
             None,
+            None,
             Some(username),
         )
         .await
@@ -304,32 +354,30 @@ impl<'a> CacheRepository<'a> {
         uuid: &str,
         timestamps: &[DateTime<Utc>],
     ) -> Result<Vec<Option<(DateTime<Utc>, Value)>>, sqlx::Error> {
-        let mut results = vec![None; timestamps.len()];
         if timestamps.is_empty() {
-            return Ok(results);
+            return Ok(Vec::new());
         }
-        let Some(mut current) = self.get_latest_snapshot(uuid).await? else {
-            return Ok(results);
+        let Some(latest) = self.get_latest_snapshot(uuid).await? else {
+            return Ok(vec![None; timestamps.len()]);
         };
-
-        let mut newest_first: Vec<(usize, DateTime<Utc>)> =
-            timestamps.iter().copied().enumerate().collect();
-        newest_first.sort_by_key(|&(_, ts)| std::cmp::Reverse(ts));
-
-        let mut changes = self.changes_newest_first(uuid);
-        let mut next = changes.try_next().await?;
-        let mut first_seen = None;
-        for (index, target) in newest_first {
-            while let Some((timestamp, undo)) = next.take_if(|(timestamp, _)| *timestamp > target) {
-                deep_merge_mut(&mut current, &undo)?;
-                first_seen = Some(timestamp);
-                next = changes.try_next().await?;
-            }
-            let seen_at = next
-                .as_ref()
-                .map(|(timestamp, _)| *timestamp)
-                .or(first_seen);
-            results[index] = seen_at.map(|timestamp| (timestamp, current.clone()));
+        let mut results = Vec::with_capacity(timestamps.len());
+        for &target in timestamps {
+            let seen_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+                "SELECT coalesce(
+                     (SELECT max(timestamp) FROM player_history
+                      WHERE uuid = $1 AND timestamp <= $2),
+                     (SELECT min(timestamp) FROM player_history WHERE uuid = $1))",
+            )
+            .bind(uuid)
+            .bind(target)
+            .fetch_one(self.pool)
+            .await?;
+            results.push(match seen_at {
+                Some(seen_at) => {
+                    Some((seen_at, self.walk_back(uuid, latest.clone(), target).await?))
+                }
+                None => None,
+            });
         }
         Ok(results)
     }
@@ -371,16 +419,19 @@ async fn insert_change(
     conn: impl PgExecutor<'_>,
     uuid: &str,
     undo: &Value,
+    checkpoint: Option<Vec<u8>>,
     source: Option<&str>,
     username: Option<&str>,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO player_history (uuid, source, username, data) VALUES ($1, $2, $3, $4)",
+        "INSERT INTO player_history (uuid, source, username, data, checkpoint)
+         VALUES ($1, $2, $3, $4, $5)",
     )
     .bind(uuid)
     .bind(source)
     .bind(username)
     .bind(pack_undo(undo))
+    .bind(checkpoint)
     .execute(conn)
     .await?;
     Ok(())
@@ -418,7 +469,19 @@ pub(crate) fn unpack_undo(stored: &[u8]) -> Result<Value, sqlx::Error> {
 const QUESTS: &str = "quests";
 // The knee of size against time on 60 KB of quests: about 5 ms, where level 19
 // takes 15 ms to save another 6% and level 3 leaves a third more.
-const QUESTS_ZSTD_LEVEL: i32 = 15;
+const WHOLE_ZSTD_LEVEL: i32 = 15;
+
+/// Quests or a checkpoint as stored: a zstd frame of the JSON, or the JSON
+/// itself when that is shorter.
+pub(crate) fn pack_whole(value: &Value) -> Vec<u8> {
+    zstd_or_json(value, |packed, json| {
+        zstd_safe::compress(packed, json, WHOLE_ZSTD_LEVEL)
+    })
+}
+
+pub(crate) fn unpack_whole(stored: &[u8]) -> Result<Value, sqlx::Error> {
+    read_zstd_or_json(stored, zstd_safe::decompress)
+}
 
 /// `player` without its quests, and the quests packed for `player_current`.
 pub(crate) fn split_quests(player: &Value) -> (Value, Option<Vec<u8>>) {
@@ -426,18 +489,12 @@ pub(crate) fn split_quests(player: &Value) -> (Value, Option<Vec<u8>>) {
     let quests = rest
         .as_object_mut()
         .and_then(|fields| fields.remove(QUESTS));
-    let packed = quests.map(|quests| {
-        zstd_or_json(&quests, |packed, json| {
-            zstd_safe::compress(packed, json, QUESTS_ZSTD_LEVEL)
-        })
-    });
-    (rest, packed)
+    (rest, quests.as_ref().map(pack_whole))
 }
 
 pub(crate) fn join_quests(mut data: Value, quests: Option<&[u8]>) -> Result<Value, sqlx::Error> {
     if let (Some(fields), Some(quests)) = (data.as_object_mut(), quests) {
-        let quests = read_zstd_or_json(quests, zstd_safe::decompress)?;
-        fields.insert(QUESTS.to_string(), quests);
+        fields.insert(QUESTS.to_string(), unpack_whole(quests)?);
     }
     Ok(data)
 }
@@ -772,6 +829,54 @@ mod tests {
         );
         assert_eq!(latest.as_ref(), Some(&states[3]));
         assert_eq!(name.as_deref(), Some("Renamed"));
+    }
+
+    #[tokio::test]
+    async fn walks_back_through_checkpoints_to_the_same_states() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let uuid = format!("{:032x}", Utc::now().timestamp_nanos_opt().unwrap());
+        let repo = CacheRepository::new(&pool);
+        let changes = CHECKPOINT_EVERY * 2 + 3;
+        for wins in 0..changes {
+            repo.store_snapshot(&uuid, &json!({"wins": wins}), Some(TEST_SOURCE), None)
+                .await
+                .unwrap();
+        }
+        let checkpoints: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM player_history WHERE uuid = $1 AND checkpoint IS NOT NULL",
+        )
+        .bind(&uuid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let times = repo
+            .list_snapshot_timestamps(&uuid, None, None)
+            .await
+            .unwrap();
+        let rows = [
+            0,
+            CHECKPOINT_EVERY - 1,
+            CHECKPOINT_EVERY,
+            CHECKPOINT_EVERY + 1,
+            changes - 1,
+        ];
+        let targets = rows.map(|row| times[row as usize]);
+        let picked = repo.get_snapshots_at_times(&uuid, &targets).await.unwrap();
+        let before_first = times[0] - chrono::Duration::seconds(1);
+        let earliest = repo.get_snapshot_at(&uuid, before_first).await.unwrap();
+        forget_player(&pool, &uuid).await;
+
+        assert_eq!(checkpoints, 2);
+        assert_eq!(
+            picked,
+            rows.iter()
+                .zip(targets)
+                .map(|(row, at)| Some((at, json!({"wins": row}))))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(earliest, Some(json!({"wins": 0})));
     }
 
     #[tokio::test]
