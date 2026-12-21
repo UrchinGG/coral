@@ -14,10 +14,10 @@ done
 starfish_port=$((urchin_port + 1))
 
 export URCHIN_URL="http://localhost:$urchin_port" STARFISH_URL="http://localhost:$starfish_port"
-trap 'kill 0' EXIT
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
 # npm 12 runs scripts in their own session and orphans them on stop, so call astro
 # directly. --ignore-lock stops Astro 7 from detaching itself when an agent runs this.
 astro=node_modules/.bin/astro
 "$astro" dev --root sites/urchin --port "$urchin_port" --ignore-lock &
 "$astro" dev --root sites/starfish --port "$starfish_port" --ignore-lock &
-wait
+wait -n
