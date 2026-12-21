@@ -13,7 +13,6 @@ use utoipa::ToSchema;
 use clients::normalize_uuid;
 use coral_redis::SyncEvent;
 use database::{AccountRepository, CacheRepository, LinkRole, MemberRepository, permissions};
-use redis::AsyncCommands;
 
 use crate::auth::{AuthenticatedMember, DeveloperKeyAuth, InternalAuth};
 use crate::cache::spawn_snapshot_store;
@@ -382,24 +381,27 @@ async fn redeem_code(
     let buckets = caller.failed_code_buckets(discord_id);
     // Count the guess before redeeming it, so parallel guesses can't all read the
     // count before any failure lands. Only a wrong guess keeps its count.
-    for (counted, (bucket, limit)) in buckets.iter().enumerate() {
-        let guesses: i64 = redis.incr(bucket, 1).await.map_err(redis_failure)?;
-        if guesses == 1 {
-            let _: () = redis
-                .expire(bucket, FAILED_CODE_WINDOW_SECS)
-                .await
-                .map_err(redis_failure)?;
-        }
-        if guesses > *limit {
-            uncount(&mut redis, &buckets[..=counted]).await?;
-            return Err(ApiError::RateLimited);
-        }
+    let mut count = COUNT_GUESS.prepare_invoke();
+    count.arg(FAILED_CODE_WINDOW_SECS);
+    for (bucket, limit) in &buckets {
+        count.key(bucket).arg(limit);
     }
+    let Some(expiries): Option<Vec<i64>> = count
+        .invoke_async(&mut redis)
+        .await
+        .map_err(redis_failure)?
+    else {
+        return Err(ApiError::RateLimited);
+    };
     let Some(player) = coral_redis::verify::redeem_code(&mut redis, code).await else {
         return Err(ApiError::NotFound("invalid or expired code".into()));
     };
     // The code is spent now, so a failure here must not fail the link.
-    if let Err(error) = uncount(&mut redis, &buckets).await {
+    let mut refund = REFUND_GUESS.prepare_invoke();
+    for ((bucket, _), expiry) in buckets.iter().zip(expiries) {
+        refund.key(bucket).arg(expiry);
+    }
+    if let Err(error) = refund.invoke_async::<()>(&mut redis).await {
         tracing::warn!("link code limit not refunded: {error:?}");
     }
     Ok(LinkedAccount {
@@ -518,32 +520,42 @@ async fn resync(state: &AppState, discord_ids: impl IntoIterator<Item = u64>) {
     }
 }
 
-// A plain DECR on a bucket that expired since its INCR would recreate it below zero with no
-// TTL, handing out extra guesses forever.
-static UNCOUNT: LazyLock<redis::Script> = LazyLock::new(|| {
+// Counts a guess against every bucket, or refuses it without counting if any bucket is
+// full. Returns each bucket's PEXPIRETIME, which is fixed at creation and so tells this
+// bucket apart from a later one under the same key.
+static COUNT_GUESS: LazyLock<redis::Script> = LazyLock::new(|| {
     redis::Script::new(
         r"
-        if redis.call('EXISTS', KEYS[1]) == 1 then
-            return redis.call('DECR', KEYS[1])
+        for i, key in ipairs(KEYS) do
+            if (tonumber(redis.call('GET', key)) or 0) >= tonumber(ARGV[i + 1]) then
+                return false
+            end
         end
-        return 0
+        local expiries = {}
+        for i, key in ipairs(KEYS) do
+            if redis.call('INCR', key) == 1 then
+                redis.call('EXPIRE', key, ARGV[1])
+            end
+            expiries[i] = redis.call('PEXPIRETIME', key)
+        end
+        return expiries
         ",
     )
 });
 
-async fn uncount(
-    redis: &mut redis::aio::ConnectionManager,
-    buckets: &[(String, i64)],
-) -> Result<(), ApiError> {
-    for (bucket, _) in buckets {
-        let _: i64 = UNCOUNT
-            .key(bucket)
-            .invoke_async(redis)
-            .await
-            .map_err(redis_failure)?;
-    }
-    Ok(())
-}
+// Gives a guess back only to the bucket it was counted against, never below zero.
+static REFUND_GUESS: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r"
+        for i, key in ipairs(KEYS) do
+            if redis.call('PEXPIRETIME', key) == tonumber(ARGV[i])
+                and (tonumber(redis.call('GET', key)) or 0) > 0 then
+                redis.call('DECR', key)
+            end
+        end
+        ",
+    )
+});
 
 fn redis_failure(error: redis::RedisError) -> ApiError {
     ApiError::Internal(format!("link code limit: {error}"))
@@ -555,6 +567,7 @@ fn not_linked() -> ApiError {
 
 #[cfg(test)]
 mod tests {
+    use redis::AsyncCommands;
     use serde_json::json;
 
     use super::*;
@@ -581,6 +594,38 @@ mod tests {
         assert!(social.primary);
 
         assert!(serde_json::from_value::<LinkRequest>(json!({"method": "trust_me"})).is_err());
+    }
+
+    #[tokio::test]
+    async fn guesses_are_refunded_only_to_the_bucket_that_counted_them() {
+        let Ok(url) = std::env::var("REDIS_URL") else {
+            return;
+        };
+        let mut redis = coral_redis::RedisPool::connect(&url)
+            .await
+            .unwrap()
+            .connection();
+        let bucket = format!("link_code_failures:test:{}", uuid::Uuid::new_v4());
+        let mut count = COUNT_GUESS.prepare_invoke();
+        count.key(&bucket).arg(FAILED_CODE_WINDOW_SECS).arg(1);
+
+        let first: Option<Vec<i64>> = count.invoke_async(&mut redis).await.unwrap();
+        let refused: Option<Vec<i64>> = count.invoke_async(&mut redis).await.unwrap();
+        assert_eq!(refused, None);
+        assert_eq!(redis.get::<_, i64>(&bucket).await.unwrap(), 1);
+
+        let _: () = redis
+            .set_ex(&bucket, 1, 2 * FAILED_CODE_WINDOW_SECS as u64)
+            .await
+            .unwrap();
+        let _: () = REFUND_GUESS
+            .key(&bucket)
+            .arg(first.unwrap()[0])
+            .invoke_async(&mut redis)
+            .await
+            .unwrap();
+        assert_eq!(redis.get::<_, i64>(&bucket).await.unwrap(), 1);
+        let _: () = redis.del(&bucket).await.unwrap();
     }
 }
 
