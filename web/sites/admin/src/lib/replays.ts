@@ -56,6 +56,8 @@ const HEAD_PIXELS = 18;
 const LEAD_MS = 3000;
 const COPIED_MS = 1500;
 const UNKNOWN_NAME = "Unknown";
+const OPEN_QUESTION =
+  "Let anyone watch this replay? Only staff can make it private again.";
 const SCORES = [
   ["K", "Kills", "kills"],
   ["F", "Final kills", "finals"],
@@ -74,7 +76,7 @@ function inTeamColor(content: string, team: string | null) {
   return name;
 }
 
-/** How a list shows its replays; only staff get links to players and the access button. */
+/** How a list shows its replays; only staff get links to players and can make a replay private. */
 export interface Shown {
   labels: Labels;
   terms: string[];
@@ -355,6 +357,7 @@ function footer(
   const showAccess = () =>
     (access.textContent = replay.public ? "Make Private" : "Make Public");
   access.addEventListener("click", async () => {
+    if (!staff && !confirm(OPEN_QUESTION)) return;
     access.disabled = true;
     problem.textContent = "";
     try {
@@ -366,6 +369,7 @@ function footer(
       replay.public = changed.public;
       replay.watch_url = changed.watch_url;
       showAccess();
+      if (!staff) access.remove();
       accessChanged();
     } catch (error) {
       problem.textContent = (error as Error).message;
@@ -385,7 +389,9 @@ function footer(
       ...(replay.state === "ready"
         ? [copyButton("Copy Link", () => replay.watch_url)]
         : []),
-      ...(replay.state === "ready" && staff ? [access] : []),
+      ...(replay.state === "ready" && (staff || !replay.public)
+        ? [access]
+        : []),
     ),
   );
 }

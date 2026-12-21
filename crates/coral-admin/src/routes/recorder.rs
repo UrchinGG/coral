@@ -405,6 +405,7 @@ async fn retry_recording(
     Ok(Json(()))
 }
 
+/// Staff change any recording's access; whoever requested one may make it public.
 async fn set_recording_access(
     State(state): State<AppState>,
     Extension(actor): Extension<AdminActor>,
@@ -412,20 +413,40 @@ async fn set_recording_access(
     Json(body): Json<RecordingAccessBody>,
 ) -> Result<Json<RecordingView>, AdminError> {
     let repo = ReplayRecordingRepository::new(state.db.pool());
+    let recording = repo
+        .get(replay_id)
+        .await?
+        .filter(|recording| recording.requested_by == actor.discord_id || is_staff(&actor))
+        .ok_or_else(|| no_recording(replay_id))?;
+    if !is_staff(&actor) && !only_opens(&body) {
+        return Err(AdminError::Forbidden(
+            "Only staff can make a replay private or replace its link.".into(),
+        ));
+    }
     if let Some(public) = body.public {
         repo.set_public(replay_id, public).await?;
     }
     if body.reset_link {
         repo.reset_share_key(replay_id).await?;
     }
-    let recording = repo
-        .get(replay_id)
-        .await?
-        .ok_or_else(|| AdminError::NotFound(format!("No recording of {replay_id}.")))?;
+    let recording = repo.get(replay_id).await?.unwrap_or(recording);
     let change = json!({ "public": body.public, "reset_link": body.reset_link });
     let target = replay_id.to_string();
     audit::log(&state, actor.discord_id, ACCESS_ACTION, &target, change).await;
     Ok(Json(recording.into()))
+}
+
+fn no_recording(replay_id: Uuid) -> AdminError {
+    AdminError::NotFound(format!("No recording of {replay_id}."))
+}
+
+fn is_staff(actor: &AdminActor) -> bool {
+    actor.can(Permission::Staff)
+}
+
+/// The one change members may make to a replay they requested.
+fn only_opens(change: &RecordingAccessBody) -> bool {
+    change.public == Some(true) && !change.reset_link
 }
 
 async fn managed_account(
@@ -497,6 +518,20 @@ mod tests {
         assert!(may_manage(&helper, &account(7)));
         assert!(!may_manage(&helper, &account(9)));
         assert!(may_manage(&owner, &account(9)));
+    }
+
+    #[test]
+    fn members_may_only_make_a_replay_public() {
+        let change = |public, reset_link| RecordingAccessBody { public, reset_link };
+        assert!(only_opens(&change(Some(true), false)));
+        for refused in [
+            change(Some(false), false),
+            change(Some(true), true),
+            change(None, true),
+            change(None, false),
+        ] {
+            assert!(!only_opens(&refused));
+        }
     }
 
     #[test]

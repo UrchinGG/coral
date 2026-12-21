@@ -84,7 +84,7 @@ impl From<LibraryReplay> for ListedReplay {
     }
 }
 
-/// The recordings last played that match a search: every one for staff, for others those they submitted.
+/// The recordings last played that match a search: every one for staff, for others those they requested.
 pub async fn list(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -93,7 +93,7 @@ pub async fn list(
     let user = signed_in(&state, &headers).await?;
     let staff = is_staff(&state, user.discord_id).await?;
     let filter = ReplayFilter {
-        submitted_by: (!staff).then_some(user.discord_id),
+        requested_by: (!staff).then_some(user.discord_id),
         state: Some(READY.to_owned()),
         ..ReplayFilter::searching(&query.q)
     };

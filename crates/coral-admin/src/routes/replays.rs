@@ -101,7 +101,7 @@ pub fn router() -> Router<AppState> {
         .route("/facets", get(facets))
 }
 
-/// Every recording for staff; for anyone else, the ones they submitted.
+/// Every recording for staff; for anyone else, the ones they requested.
 async fn list_replays(
     State(state): State<AppState>,
     Extension(actor): Extension<AdminActor>,
@@ -145,7 +145,7 @@ async fn facets(
     Extension(actor): Extension<AdminActor>,
 ) -> Result<Json<Facets>, AdminError> {
     let mut facets = ReplayLibrary::new(state.db.pool())
-        .facets(only_submitted_by(&actor))
+        .facets(only_requested_by(&actor))
         .await
         .context("list what replays can be filtered by")?;
     if !actor.can(Permission::Staff) {
@@ -163,7 +163,7 @@ async fn facets(
     }))
 }
 
-fn only_submitted_by(actor: &AdminActor) -> Option<i64> {
+fn only_requested_by(actor: &AdminActor) -> Option<i64> {
     (!actor.can(Permission::Staff)).then_some(actor.discord_id)
 }
 
@@ -216,10 +216,8 @@ impl ReplayParams {
                 "{state:?} is not a recording state"
             )));
         }
-        let submitted_by = only_submitted_by(actor);
         let requested_by = self
             .requested_by
-            .filter(|_| submitted_by.is_none())
             .map(|raw| {
                 raw.parse::<i64>()
                     .map_err(|_| AdminError::BadRequest(format!("{raw:?} is not a Discord id")))
@@ -238,8 +236,7 @@ impl ReplayParams {
                 ANY_TAG => TaggedWith::AnyTag,
                 _ => TaggedWith::Tag(tag),
             }),
-            requested_by,
-            submitted_by,
+            requested_by: only_requested_by(actor).or(requested_by),
             reviewed: self.reviewed,
             public: self.public,
             state: self.state,
@@ -314,19 +311,17 @@ mod tests {
         assert_eq!(filter.max_duration_ms, Some(i32::MAX));
         assert_eq!(filter.tagged, Some(TaggedWith::AnyTag));
         assert_eq!(filter.requested_by, Some(354_598_337_325_826_048));
-        assert_eq!(filter.submitted_by, None);
     }
 
     #[test]
-    fn a_member_only_ever_finds_what_they_submitted() {
+    fn a_member_only_ever_finds_what_they_requested() {
         let filter = ReplayParams {
             requested_by: Some("354598337325826048".into()),
             ..ReplayParams::default()
         }
         .into_filter(&actor(AccessRank::Default))
         .unwrap();
-        assert_eq!(filter.submitted_by, Some(MEMBER));
-        assert_eq!(filter.requested_by, None);
+        assert_eq!(filter.requested_by, Some(MEMBER));
     }
 
     #[test]
