@@ -49,7 +49,10 @@ export const bindPanel = (actions: {
   const panel = $("#match");
   const stage = $("#stage");
   const toggle = $("#panel-toggle");
+  const close = $("#panel-close");
   const chatView = $("#chat");
+  const views = [...panel.querySelectorAll<HTMLElement>("[role=tabpanel]")];
+  const compact = matchMedia("(width < 40rem)");
   const tabs = [...panel.querySelectorAll<HTMLElement>("[role=tab]")];
   const chips = [...panel.querySelectorAll<HTMLElement>("[data-kind]")];
   const savedKinds = safely(() =>
@@ -67,11 +70,17 @@ export const bindPanel = (actions: {
   let events: (Row & { event: GameEvent })[] = [];
   let scrolledAt = -Infinity;
 
+  // On phones the closed panel stays docked as a tab bar, so only its views go inert.
   const setOpen = (open: boolean) => {
-    if (!open && panel.contains(document.activeElement)) toggle.focus();
-    panel.inert = !open;
+    if (!open && panel.contains(document.activeElement)) {
+      (compact.matches ? close : toggle).focus();
+    }
+    panel.inert = !open && !compact.matches;
+    for (const view of views) view.inert = !open;
+    panel.toggleAttribute("data-open", open);
     stage.toggleAttribute("data-panel", open);
     toggle.ariaExpanded = String(open);
+    close.ariaExpanded = String(open);
   };
 
   const select = (tab: Tab) => {
@@ -86,7 +95,7 @@ export const bindPanel = (actions: {
   };
 
   const togglePinned = () => {
-    pinned = panel.inert;
+    pinned = !panel.hasAttribute("data-open");
     setOpen(pinned);
   };
 
@@ -109,8 +118,15 @@ export const bindPanel = (actions: {
       : "players",
   );
   toggle.addEventListener("click", togglePinned);
+  close.addEventListener("click", togglePinned);
+  compact.addEventListener("change", () =>
+    setOpen(panel.hasAttribute("data-open")),
+  );
   for (const tab of tabs) {
-    tab.addEventListener("click", () => select(tab.dataset.tab as Tab));
+    tab.addEventListener("click", () => {
+      select(tab.dataset.tab as Tab);
+      if (compact.matches) setOpen(true);
+    });
   }
   tabs[0].parentElement!.addEventListener("keydown", (event) => {
     const step =
@@ -177,7 +193,7 @@ export const bindPanel = (actions: {
         dimEvents(time);
         const reached = dimLines(time);
         if (
-          !panel.inert &&
+          panel.hasAttribute("data-open") &&
           !chatView.hidden &&
           performance.now() - scrolledAt > HAND_SCROLL_MS
         ) {

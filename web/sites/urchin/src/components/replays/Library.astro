@@ -85,6 +85,10 @@ import Icon from "./Icon.astro";
   .note {
     color: var(--color-text-muted);
     line-height: 1.5;
+
+    @media not (any-pointer: fine) {
+      display: none;
+    }
   }
 
   .drop {

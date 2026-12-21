@@ -74,12 +74,20 @@ import { viewerWasm } from "@/viewer/wasm";
     --panel-inset: 0px;
     --transport-inset: 6rem;
     --bar-height: 2.5rem;
+    --dock: 0px;
+    --sheet: 0px;
+    --drawer: 300ms cubic-bezier(0.32, 0.72, 0, 1);
     position: relative;
     isolation: isolate;
     overflow: hidden;
 
     @media (pointer: coarse) {
       --bar-height: 3.25rem;
+    }
+
+    @media (width < 40rem) {
+      --dock: calc(3.5rem + env(safe-area-inset-bottom));
+      --sheet: min(26rem, 44dvh);
     }
 
     @media (width > 56.25rem) {
