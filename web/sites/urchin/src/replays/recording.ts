@@ -53,6 +53,8 @@ export const recordingSource = (id: string, key: string | null) => {
     return {
       name: `${id}.mcpr`,
       link,
+      // The fetched bytes may be URP1, which ReplayMod can't open.
+      saveUrl: `${address}/download${access ? `${access}&` : "?"}mcpr=true`,
       read: async (progress: (fraction: number | null) => void) =>
         (await fetched)(progress),
     };
