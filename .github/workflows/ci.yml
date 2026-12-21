@@ -29,6 +29,9 @@ env:
   RUSTUP_HOME: /home/ci-runner/.rustup
   # Every cargo command holds this shared; .github/rust-toolchain.sh takes it exclusively.
   RUST_LOCK: /tmp/coral-ci-rustup.lock
+  # Each runner builds in its own folder here. Cargo tells what to rebuild by file times, so in a
+  # shared one it reuses what another runner built from a different branch.
+  BUILDS: /srv/ci/coral/builds
   REGISTRY: infra-vm:5000
   VM: debian@coral-vm.tailde25ae.ts.net
 
@@ -85,11 +88,11 @@ jobs:
     if: needs.changes.outputs.rust == 'true'
     runs-on: [self-hosted, linux, coral]
     env:
-      CARGO_TARGET_DIR: /srv/ci/coral/clippy
       PACKAGES: ${{ needs.changes.outputs.packages }}
     steps:
       - uses: actions/checkout@v6
       - run: echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+      - run: echo "CARGO_TARGET_DIR=$BUILDS/$RUNNER_NAME/clippy" >> "$GITHUB_ENV"
       - run: flock -s "$RUST_LOCK" cargo fmt --all -- --check
       - run: flock -s "$RUST_LOCK" cargo clippy --all-targets $(printf -- '-p %s ' $PACKAGES)
 
@@ -112,11 +115,11 @@ jobs:
         ports: ["6379"]
         options: --health-cmd "redis-cli ping" --health-interval 2s --health-retries 30
     env:
-      CARGO_TARGET_DIR: /srv/ci/coral/test
       PACKAGES: ${{ needs.changes.outputs.packages }}
     steps:
       - uses: actions/checkout@v6
       - run: echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+      - run: echo "CARGO_TARGET_DIR=$BUILDS/$RUNNER_NAME/test" >> "$GITHUB_ENV"
       - name: Point the tests at the datastores and apply the migrations
         env:
           POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
@@ -160,11 +163,10 @@ jobs:
     defaults:
       run:
         working-directory: replay
-    env:
-      CARGO_TARGET_DIR: /srv/ci/coral/replay
     steps:
       - uses: actions/checkout@v6
       - run: echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+      - run: echo "CARGO_TARGET_DIR=$BUILDS/$RUNNER_NAME/replay" >> "$GITHUB_ENV"
       - run: flock -s "$RUST_LOCK" cargo fmt --all -- --check
       - run: flock -s "$RUST_LOCK" cargo clippy --workspace --exclude xtask --exclude replay-recorder --target wasm32-unknown-unknown
       - run: flock -s "$RUST_LOCK" cargo clippy -p xtask -p replay-recorder --all-targets
@@ -194,7 +196,7 @@ jobs:
       - run: echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
       - name: Build the replay viewer, or reuse the build of the same replay sources
         env:
-          CARGO_TARGET_DIR: /srv/ci/coral/replay
+          CARGO_TARGET_DIR: ${{ env.BUILDS }}/${{ runner.name }}/replay
           VIEWERS: /srv/ci/coral/viewer
         run: |
           pkg=sites/urchin/src/viewer/pkg
