@@ -135,6 +135,13 @@ pub fn schedule_notice(
     if notifiable_type(&tag).is_none() {
         return;
     }
+    // a previous tag overwritten inside its own window never reached the player,
+    // so this notice reads as a new tag rather than a change
+    let previous = previous.filter(|prev| {
+        (tag.ts - prev.ts)
+            .to_std()
+            .is_ok_and(|age| age >= NOTICE_DELAY)
+    });
     tokio::spawn(async move {
         tokio::time::sleep(NOTICE_DELAY).await;
         let active = match BlacklistRepository::new(data.db.pool())
