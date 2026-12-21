@@ -57,12 +57,12 @@ pub struct SearchedPlayer {
         ("order" = Option<String>, Query, description = "`desc` (default) or `asc`"),
         ("limit" = Option<i64>, Query, description = "Players per page, 1 to 100 (default 50)"),
         ("after" = Option<String>, Query, description = "The `next` value of the previous page"),
-        ("rank" = Option<i64>, Query, description = "Start the page at this place on the board, 1 at the top"),
+        ("rank" = Option<i64>, Query, description = "Start the page at this place on the board, 1 at the top. Up to 1,000,000 on `bw_stars`, `bw_final_kills`, `bw_wins`, `bw_fkdr` and `duels_wins` with no filter, and up to 10,000 on any other board; page on from there with `after`"),
         ("player" = Option<String>, Query, description = "Start the page at this player, by username or UUID, to find their place. 404 when they are not on the board"),
     ),
     responses(
         (status = 200, description = "One page of players", body = PlayerSearchResponse),
-        (status = 400, description = "Unknown stat, malformed filter, bad cursor, or more than one of `after`, `rank` and `player`", body = ErrorResponse),
+        (status = 400, description = "Unknown stat, malformed filter, bad cursor, `rank` past the board's limit, or more than one of `after`, `rank` and `player`", body = ErrorResponse),
         (status = 401, description = "Unauthorized", body = ErrorResponse),
         (status = 403, description = "Missing the Player Data permission", body = ErrorResponse),
         (status = 404, description = "The `player` has no value for the sort or fails a filter", body = ErrorResponse),
@@ -188,12 +188,19 @@ fn parse_search(query: &str) -> Result<(Search, Anchor), ApiError> {
             let (position, rank) = decode_cursor(&search, &cursor)?;
             Anchor::After { position, rank }
         }
-        (None, Some(rank), None) => Anchor::Rank(
-            rank.parse()
-                .ok()
-                .filter(|rank| *rank >= 1)
-                .ok_or_else(|| bad_request("rank must be a whole number from 1"))?,
-        ),
+        (None, Some(rank), None) => {
+            let max_rank = search.max_rank();
+            Anchor::Rank(
+                rank.parse()
+                    .ok()
+                    .filter(|rank| (1..=max_rank).contains(rank))
+                    .ok_or_else(|| {
+                        bad_request(format!(
+                            "rank must be a whole number from 1 to {max_rank} on this board"
+                        ))
+                    })?,
+            )
+        }
         (None, None, Some(player)) => Anchor::Player(player),
         _ => return Err(bad_request("Pass at most one of after, rank and player")),
     };
@@ -357,7 +364,21 @@ mod tests {
         assert_eq!(error("sort=bw_wins&limit=101"), "limit must be 1 to 100");
         assert_eq!(
             error("sort=bw_wins&rank=0"),
-            "rank must be a whole number from 1"
+            "rank must be a whole number from 1 to 1000000 on this board"
+        );
+        assert!(parse_search("sort=bw_wins&rank=1000000").is_ok());
+        assert_eq!(
+            error("sort=bw_wins&rank=1000001"),
+            "rank must be a whole number from 1 to 1000000 on this board"
+        );
+        assert!(parse_search("sort=sw_kdr&rank=10000").is_ok());
+        assert_eq!(
+            error("sort=sw_kdr&rank=10001"),
+            "rank must be a whole number from 1 to 10000 on this board"
+        );
+        assert_eq!(
+            error("sort=bw_wins&filter=karma%3E0&rank=2000000000"),
+            "rank must be a whole number from 1 to 10000 on this board"
         );
         assert_eq!(
             error("sort=bw_wins&rank=5&player=Notch"),

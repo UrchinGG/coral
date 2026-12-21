@@ -133,6 +133,29 @@ pub struct Search {
     pub start: Start,
 }
 
+/// The boards migration 088 indexes.
+const INDEXED_SORTS: [&str; 5] = [
+    "bw_stars",
+    "bw_final_kills",
+    "bw_wins",
+    "bw_fkdr",
+    "duels_wins",
+];
+
+impl Search {
+    /// The deepest place a page may start at by rank. Finding it reads the
+    /// board down to it: the index of an indexed board, under 60 ms for a
+    /// million places, or else every matching row sorted, which past ten
+    /// thousand places costs as much as sorting the whole board.
+    pub fn max_rank(&self) -> i64 {
+        if self.filters.is_empty() && INDEXED_SORTS.contains(&self.sort.name) {
+            1_000_000
+        } else {
+            10_000
+        }
+    }
+}
+
 /// Where a page starts in the board's order.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Start {
