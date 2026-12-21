@@ -263,23 +263,71 @@ pub(crate) async fn recording(
 
 pub(crate) async fn archive(recording: &ReplayRecording) -> Result<Response, ApiError> {
     let replay_id = recording.replay_id;
-    if recording.state != READY {
-        return Err(ApiError::NotFound(format!(
-            "replay {replay_id} is {}, not recorded yet",
-            recording.state
-        )));
-    }
+    require_ready(recording)?;
     let (body, length) = read_mcpr(&recordings_directory(), replay_id).await?;
-    let file_name = format!("{replay_id}.{DOWNLOAD_EXTENSION}");
+    Ok(attachment(
+        format!("{replay_id}.{DOWNLOAD_EXTENSION}"),
+        RECORDING_CONTENT_TYPE,
+        body,
+        length,
+    ))
+}
+
+/// The recording exactly as stored, for the web viewer, which reads both formats. Streaming it
+/// means a page view never pays for a .mcpr rebuild.
+pub(crate) async fn stored_archive(recording: &ReplayRecording) -> Result<Response, ApiError> {
+    let replay_id = recording.replay_id;
+    require_ready(recording)?;
+    let urp = recordings_directory().join(format!("{replay_id}.{RECORDING_EXTENSION}"));
+    let (path, content_type) = match tokio::fs::try_exists(&urp).await {
+        Ok(true) => (urp, "application/octet-stream"),
+        Ok(false) => (
+            urp.with_extension(DOWNLOAD_EXTENSION),
+            RECORDING_CONTENT_TYPE,
+        ),
+        Err(error) => return Err(unreadable(replay_id, error)),
+    };
+    let (body, length) = stream_file(&path)
+        .await
+        .map_err(|error| unreadable(replay_id, error))?;
+    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+    Ok(attachment(
+        file_name.into_owned(),
+        content_type,
+        body,
+        length,
+    ))
+}
+
+fn require_ready(recording: &ReplayRecording) -> Result<(), ApiError> {
+    if recording.state == READY {
+        return Ok(());
+    }
+    Err(ApiError::NotFound(format!(
+        "replay {} is {}, not recorded yet",
+        recording.replay_id, recording.state
+    )))
+}
+
+fn attachment(file_name: String, content_type: &str, body: Body, length: u64) -> Response {
     let headers = [
-        (header::CONTENT_TYPE, RECORDING_CONTENT_TYPE.to_owned()),
+        (header::CONTENT_TYPE, content_type.to_owned()),
         (
             header::CONTENT_DISPOSITION,
             format!("attachment; filename=\"{file_name}\""),
         ),
         (header::CONTENT_LENGTH, length.to_string()),
     ];
-    Ok((headers, body).into_response())
+    (headers, body).into_response()
+}
+
+async fn stream_file(path: &std::path::Path) -> std::io::Result<(Body, u64)> {
+    let file = tokio::fs::File::open(path).await?;
+    let length = file.metadata().await?.len();
+    Ok((
+        Body::from_stream(tokio_util::io::ReaderStream::new(file)),
+        length,
+    ))
 }
 
 // The recorder stores URP1 archives, rebuilt into .mcpr on first download; recordings from
@@ -289,16 +337,9 @@ async fn read_mcpr(directory: &FilePath, replay_id: Uuid) -> Result<(Body, u64),
     match tokio::fs::metadata(&stored).await {
         Ok(_) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            let file = tokio::fs::File::open(stored.with_extension(DOWNLOAD_EXTENSION))
+            return stream_file(&stored.with_extension(DOWNLOAD_EXTENSION))
                 .await
-                .map_err(|error| unreadable(replay_id, error))?;
-            let length = file
-                .metadata()
-                .await
-                .map_err(|error| unreadable(replay_id, error))?
-                .len();
-            let body = Body::from_stream(tokio_util::io::ReaderStream::new(file));
-            return Ok((body, length));
+                .map_err(|error| unreadable(replay_id, error));
         }
         Err(error) => return Err(unreadable(replay_id, error)),
     }

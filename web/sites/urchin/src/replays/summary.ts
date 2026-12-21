@@ -42,6 +42,7 @@ export const showSummary = (
   match: Match,
   name: string,
   bytes: Uint8Array<ArrayBuffer>,
+  saveUrl?: string,
 ) => {
   const { game, mode, map, date, time, players } = match.info;
   const heading = [game, mode, map].filter(Boolean).join(" · ") || name;
@@ -65,7 +66,7 @@ export const showSummary = (
 
   const download = $<HTMLAnchorElement>("#download");
   URL.revokeObjectURL(download.href);
-  download.href = URL.createObjectURL(new Blob([bytes]));
+  download.href = saveUrl ?? URL.createObjectURL(new Blob([bytes]));
   download.download = name;
   download.hidden = false;
 };
