@@ -1,5 +1,9 @@
+use std::time::Duration;
+
 use blacklist::{REPLAYS_NEEDED, lookup as lookup_tag};
-use database::{AccountRepository, PendingTagNotice, PlayerEvent, TagNoticeRepository};
+use database::{
+    AccountRepository, BlacklistRepository, PendingTagNotice, PlayerEvent, TagNoticeRepository,
+};
 use serenity::all::*;
 
 use crate::framework::Data;
@@ -7,33 +11,24 @@ use crate::utils::format_uuid_dashed;
 
 const TICKET_URL: &str = "https://discord.com/channels/1339318572069158962/1563910345532113027";
 
+/// Grace period so a tag removed shortly after being added never reaches the player.
+const NOTICE_DELAY: Duration = Duration::from_secs(5 * 60);
+
 #[derive(Default)]
-pub struct NoticeDelivery {
-    /// The tag type does not warrant a notice (e.g. Replays Needed).
-    not_notifiable: bool,
+struct NoticeDelivery {
     /// Members who got their DM.
     dmed: Vec<UserId>,
     queued: Vec<UserId>,
 }
 
 impl NoticeDelivery {
-    fn not_notifiable() -> Self {
-        Self {
-            not_notifiable: true,
-            ..Self::default()
-        }
-    }
-
     fn no_owner(&self) -> bool {
         self.dmed.is_empty() && self.queued.is_empty()
     }
 
     /// Staff-log summary, so mods can see whether the tagged player heard about
     /// it and which accounts were reached.
-    pub fn log_line(&self) -> String {
-        if self.not_notifiable {
-            return "-# Player notice: not sent for this tag type".to_string();
-        }
+    fn log_line(&self) -> String {
         if self.no_owner() {
             return "-# Player notice: not registered with Urchin, nothing sent".to_string();
         }
@@ -109,22 +104,97 @@ fn appeal_body(
     )
 }
 
-pub async fn notify_tagged_player(
+fn notifiable_type(tag: &PlayerEvent) -> Option<&str> {
+    // Replays Needed is a request for footage, not an accusation to appeal.
+    tag.tag_type
+        .as_deref()
+        .filter(|tag_type| *tag_type != REPLAYS_NEEDED.name)
+}
+
+/// Staff-log line written when the tag is posted, before the delayed notice goes out.
+pub fn pending_log_line(tag: &PlayerEvent) -> &'static str {
+    if notifiable_type(tag).is_some() {
+        "-# Player notice: sending in 5 minutes unless the tag is removed"
+    } else {
+        "-# Player notice: not sent for this tag type"
+    }
+}
+
+/// DMs the tagged player after [`NOTICE_DELAY`] if the tag is still their latest
+/// of its type, then replies to the staff-log post with who was reached.
+// ponytail: in-memory timer, a bot restart inside the window drops the notice; persist it if restarts mid-window matter
+pub fn schedule_notice(
+    ctx: Context,
+    data: Data,
+    uuid: String,
+    username: String,
+    tag: PlayerEvent,
+    previous: Option<PlayerEvent>,
+    log_message: Option<MessageId>,
+) {
+    let Some(tag_type) = notifiable_type(&tag).map(str::to_string) else {
+        return;
+    };
+    tokio::spawn(async move {
+        tokio::time::sleep(NOTICE_DELAY).await;
+        match BlacklistRepository::new(data.db.pool())
+            .latest_tag_event(&uuid, &tag_type)
+            .await
+        {
+            Ok(Some(latest)) if latest.id == tag.id => {}
+            Ok(_) => return,
+            Err(e) => {
+                tracing::error!("Failed to check tag {} before notice: {e}", tag.id);
+                return;
+            }
+        }
+        let delivery = notify_tagged_player(
+            &ctx,
+            &data,
+            &uuid,
+            &username,
+            &tag_type,
+            &tag,
+            previous.as_ref(),
+        )
+        .await;
+        if let (Some(channel_id), Some(message_id)) = (data.mod_channel_id, log_message) {
+            reply_with_delivery(&ctx, channel_id, message_id, &delivery).await;
+        }
+    });
+}
+
+async fn reply_with_delivery(
+    ctx: &Context,
+    channel_id: ChannelId,
+    message_id: MessageId,
+    delivery: &NoticeDelivery,
+) {
+    let message = CreateMessage::new()
+        .content(delivery.log_line())
+        .allowed_mentions(CreateAllowedMentions::new())
+        .reference_message(
+            MessageReference::new(MessageReferenceKind::Default, channel_id.into())
+                .message_id(message_id),
+        );
+    if let Err(e) = ctx
+        .http
+        .send_message(channel_id.into(), Vec::new(), &message)
+        .await
+    {
+        tracing::warn!("Failed to post tag notice result to {channel_id}: {e}");
+    }
+}
+
+async fn notify_tagged_player(
     ctx: &Context,
     data: &Data,
     uuid: &str,
     username: &str,
+    tag_type: &str,
     tag: &PlayerEvent,
     previous: Option<&PlayerEvent>,
 ) -> NoticeDelivery {
-    let Some(tag_type) = tag.tag_type.as_deref() else {
-        return NoticeDelivery::not_notifiable();
-    };
-    // Replays Needed is a request for footage, not an accusation to appeal.
-    if tag_type == REPLAYS_NEEDED.name {
-        return NoticeDelivery::not_notifiable();
-    }
-
     let pool = data.db.pool();
     let owners = match AccountRepository::new(pool).owner_discord_ids(uuid).await {
         Ok(owners) => owners,

@@ -393,9 +393,8 @@ pub async fn post_new_tag(
     silent: bool,
     review_url: Option<&str>,
 ) -> Option<MessageId> {
-    let notice = appeal::notify_tagged_player(ctx, data, uuid, name, tag, None).await;
     let ign = ign_line(data, uuid, name).await;
-    post_tag_to_log(
+    let log_message = post_tag_to_log(
         ctx,
         data,
         uuid,
@@ -404,9 +403,18 @@ pub async fn post_new_tag(
         "New Tag",
         EMOTE_ADDTAG,
         review_url,
-        Some(&notice),
+        Some(appeal::pending_log_line(tag)),
     )
     .await;
+    appeal::schedule_notice(
+        ctx.clone(),
+        data.clone(),
+        uuid.to_string(),
+        name.to_string(),
+        tag.clone(),
+        None,
+        log_message,
+    );
     if silent {
         return None;
     }
@@ -438,13 +446,8 @@ pub async fn post_overwritten_tag(
     notify: bool,
     review_url: Option<&str>,
 ) -> Option<MessageId> {
-    let notice = if notify {
-        Some(appeal::notify_tagged_player(ctx, data, uuid, name, tag, Some(previous)).await)
-    } else {
-        None
-    };
     let ign = ign_line(data, uuid, name).await;
-    post_tag_to_log(
+    let log_message = post_tag_to_log(
         ctx,
         data,
         uuid,
@@ -453,9 +456,20 @@ pub async fn post_overwritten_tag(
         "Tag Overwritten",
         EMOTE_EDITTAG,
         review_url,
-        notice.as_ref(),
+        notify.then(|| appeal::pending_log_line(tag)),
     )
     .await;
+    if notify {
+        appeal::schedule_notice(
+            ctx.clone(),
+            data.clone(),
+            uuid.to_string(),
+            name.to_string(),
+            tag.clone(),
+            Some(previous.clone()),
+            log_message,
+        );
+    }
     if silent {
         return None;
     }
@@ -876,8 +890,8 @@ async fn post_tag_to_log(
     title: &str,
     emote: &str,
     review_url: Option<&str>,
-    notice: Option<&appeal::NoticeDelivery>,
-) {
+    notice_line: Option<&str>,
+) -> Option<MessageId> {
     let dashed_uuid = format_uuid_dashed(uuid);
     let added_line = format_mod_added_line(ctx, tag).await;
     let reviewed_line = format_reviewed_line(ctx, tag.reviewed_by.as_deref()).await;
@@ -898,15 +912,15 @@ async fn post_tag_to_log(
         face_section(vec![
             format!("## {emote} {title}\n{ign}\n"),
             block,
-            match notice {
-                Some(notice) => format!("{footer}\n{}", notice.log_line()),
+            match notice_line {
+                Some(line) => format!("{footer}\n{line}"),
                 None => footer,
             },
         ]),
         CreateContainerComponent::Separator(CreateSeparator::new(true)),
     ]);
 
-    send_to_mod_channel(ctx, data, container, vec![face]).await;
+    send_to_mod_channel(ctx, data, container, vec![face]).await
 }
 
 async fn send_to_mod_channel(
@@ -914,16 +928,13 @@ async fn send_to_mod_channel(
     data: &Data,
     container: CreateContainer<'static>,
     files: Vec<CreateAttachment<'static>>,
-) {
-    let Some(channel_id) = data.mod_channel_id else {
-        return;
-    };
-    if send_container(ctx, channel_id, container, files, &[])
-        .await
-        .is_none()
-    {
+) -> Option<MessageId> {
+    let channel_id = data.mod_channel_id?;
+    let message = send_container(ctx, channel_id, container, files, &[]).await;
+    if message.is_none() {
         tracing::warn!("Failed to post to mod channel {channel_id}");
     }
+    message
 }
 
 #[allow(clippy::too_many_arguments)]
