@@ -91,7 +91,6 @@ pub struct ReplayFilter {
     pub tagged: Option<TaggedWith>,
     pub requested_by: Option<i64>,
     pub reviewed: Option<bool>,
-    pub public: Option<bool>,
     pub state: Option<String>,
 }
 
@@ -182,9 +181,6 @@ impl ReplayFilter {
         }
         if let Some(requester) = self.requested_by {
             sql.push(" AND r.requested_by = ").push_bind(requester);
-        }
-        if let Some(public) = self.public {
-            sql.push(" AND r.public = ").push_bind(public);
         }
         if let Some(reviewed) = self.reviewed {
             sql.push(format!(" AND {REVIEWED} = ")).push_bind(reviewed);
@@ -426,7 +422,7 @@ mod tests {
         for (index, summary) in summaries.iter().enumerate() {
             let replay = Uuid::new_v4();
             let queue = ReplayRecordingRepository::new(pool);
-            queue.enqueue(replay, requester, false).await.unwrap();
+            queue.enqueue(replay, requester).await.unwrap();
             let minutes = 10 + index as i32;
             queue
                 .mark_ready(replay, minutes * 60_000, 1_000)
@@ -587,7 +583,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn filters_narrow_by_game_time_length_and_access() {
+    async fn filters_narrow_by_game_time_and_length() {
         let Some(pool) = test_pool().await else {
             return;
         };
@@ -604,10 +600,6 @@ mod tests {
             &[game("Solo", "Speedway", 9), game("Doubles", "Aqueduct", 4)],
         )
         .await;
-        ReplayRecordingRepository::new(&pool)
-            .set_public(replays[0], true)
-            .await
-            .unwrap();
         let find = |filter| found(&pool, requester, filter);
         let base = ReplayFilter::default;
         let between = DateTime::parse_from_rfc3339("2026-05-06T00:00:00Z")
@@ -654,20 +646,6 @@ mod tests {
                 1,
                 ReplayFilter {
                     min_duration_ms: Some(600_001),
-                    ..base()
-                },
-            ),
-            (
-                0,
-                ReplayFilter {
-                    public: Some(true),
-                    ..base()
-                },
-            ),
-            (
-                1,
-                ReplayFilter {
-                    public: Some(false),
                     ..base()
                 },
             ),

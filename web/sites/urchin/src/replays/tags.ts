@@ -49,10 +49,9 @@ const timing = new Intl.RelativeTimeFormat("en");
 
 export const activeTags = async (link?: SourceLink) => {
   if (!link) return {};
-  const access = link.key ? `?key=${encodeURIComponent(link.key)}` : "";
   try {
     const response = await fetch(
-      `/me/replays/${encodeURIComponent(link.id)}/tags${access}`,
+      `/me/replays/${encodeURIComponent(link.id)}/tags`,
     );
     if (!response.ok) throw new Error(`Tags: ${response.status}`);
     return (await response.json()) as Record<string, Tag[]>;

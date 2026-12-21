@@ -7,7 +7,7 @@
       <span>Players</span>
       <span class="num">Length</span>
       <span>Played</span>
-      <span>Access</span>
+      <span>State</span>
       <span></span>
     </div>
     <div data-rows></div>
@@ -358,12 +358,6 @@
         { value: "other", label: "Not in a review" },
       ],
       params: (source) => ({ reviewed: String(source === "review") }),
-    },
-    {
-      key: "access",
-      label: "Access",
-      values: () => ["Public", "Private"].map(same),
-      params: (access) => ({ public: String(access === "Public") }),
     },
     {
       key: "state",

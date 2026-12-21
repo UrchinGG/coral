@@ -9,12 +9,12 @@ use axum::{
 use chrono::{DateTime, Utc};
 use database::{
     AccessRank, BlacklistRepository, LibraryReplay, MemberRepository, ReplayFilter, ReplayLibrary,
-    ReplayRecording, ReplayRecordingRepository,
+    ReplayRecordingRepository,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{session, signed_in};
+use super::signed_in;
 use crate::{
     error::ApiError,
     responses::{TagResponse, tag_responses},
@@ -46,11 +46,6 @@ pub struct ListedReplay {
 pub struct ListedPlayer {
     username: String,
     team: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub struct WatchQuery {
-    key: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -107,11 +102,9 @@ pub async fn list(
 
 pub async fn status(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(replay_id): Path<Uuid>,
-    Query(query): Query<WatchQuery>,
 ) -> Result<Json<WatchedRecording>, ApiError> {
-    let recording = watchable(&state, &headers, replay_id, query.key.as_deref()).await?;
+    let recording = replays::recording(&state, replay_id).await?;
     Ok(Json(WatchedRecording {
         state: recording.state,
         detail: recording.state_detail,
@@ -122,21 +115,17 @@ pub async fn status(
 
 pub async fn download(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(replay_id): Path<Uuid>,
-    Query(query): Query<WatchQuery>,
 ) -> Result<Response, ApiError> {
-    let recording = watchable(&state, &headers, replay_id, query.key.as_deref()).await?;
+    let recording = replays::recording(&state, replay_id).await?;
     replays::archive(&recording).await
 }
 
 pub async fn tags(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(replay_id): Path<Uuid>,
-    Query(query): Query<WatchQuery>,
 ) -> Result<Json<HashMap<String, Vec<TagResponse>>>, ApiError> {
-    watchable(&state, &headers, replay_id, query.key.as_deref()).await?;
+    replays::recording(&state, replay_id).await?;
     let players = ReplayRecordingRepository::new(state.db.pool())
         .players(replay_id)
         .await?;
@@ -152,26 +141,6 @@ pub async fn tags(
         );
     }
     Ok(Json(tags))
-}
-
-async fn watchable(
-    state: &AppState,
-    headers: &HeaderMap,
-    replay_id: Uuid,
-    key: Option<&str>,
-) -> Result<ReplayRecording, ApiError> {
-    let recording = replays::recording(state, replay_id).await?;
-    if recording.public || key == Some(recording.share_key.as_str()) {
-        return Ok(recording);
-    }
-    let user = session::current_user(state, headers)
-        .await
-        .ok_or_else(|| ApiError::Unauthorized("Sign in to watch this replay".into()))?;
-    if user.discord_id == recording.requested_by || is_staff(state, user.discord_id).await? {
-        Ok(recording)
-    } else {
-        Err(ApiError::Forbidden("This replay is private".into()))
-    }
 }
 
 async fn is_staff(state: &AppState, discord_id: i64) -> Result<bool, ApiError> {

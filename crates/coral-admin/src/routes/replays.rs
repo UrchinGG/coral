@@ -43,7 +43,6 @@ struct ReplayParams {
     tag: Option<String>,
     requested_by: Option<String>,
     reviewed: Option<bool>,
-    public: Option<bool>,
     state: Option<String>,
     cursor: Option<Cursor>,
 }
@@ -62,7 +61,6 @@ struct ReplayView {
     #[serde(serialize_with = "serde_id::discord_id_opt")]
     requested_by: Option<i64>,
     reviewed: bool,
-    public: bool,
     watch_url: String,
     state: String,
     state_detail: String,
@@ -238,7 +236,6 @@ impl ReplayParams {
             }),
             requested_by: only_requested_by(actor).or(requested_by),
             reviewed: self.reviewed,
-            public: self.public,
             state: self.state,
             ..ReplayFilter::searching(&self.q)
         })
@@ -252,7 +249,6 @@ impl ReplayView {
             replay_id: recording.replay_id,
             requested_by: staff.then_some(recording.requested_by),
             reviewed: replay.reviewed,
-            public: recording.public,
             watch_url: recording.watch_url(),
             state: recording.state,
             state_detail: recording.state_detail,

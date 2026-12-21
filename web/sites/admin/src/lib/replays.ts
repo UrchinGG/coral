@@ -1,6 +1,5 @@
 import { teamOrder, teamTextColor } from "@shared/teams";
 
-import { call } from "@/lib/api";
 import { el } from "@/lib/dom";
 import { FORMATS, MISSING, titleCase } from "@/lib/format";
 import type { Labels } from "@/lib/members";
@@ -35,7 +34,6 @@ export interface Replay {
   /** Only given to staff. */
   requested_by: string | null;
   reviewed: boolean;
-  public: boolean;
   watch_url: string;
   state: "queued" | "recording" | "ready" | "failed";
   state_detail: string;
@@ -56,8 +54,6 @@ const HEAD_PIXELS = 18;
 const LEAD_MS = 3000;
 const COPIED_MS = 1500;
 const UNKNOWN_NAME = "Unknown";
-const OPEN_QUESTION =
-  "Let anyone watch this replay? Only staff can make it private again.";
 const SCORES = [
   ["K", "Kills", "kills"],
   ["F", "Final kills", "finals"],
@@ -76,7 +72,7 @@ function inTeamColor(content: string, team: string | null) {
   return name;
 }
 
-/** How a list shows its replays; only staff get links to players and can make a replay private. */
+/** How a list shows its replays; only staff get links to players. */
 export interface Shown {
   labels: Labels;
   terms: string[];
@@ -86,7 +82,6 @@ export interface Shown {
 /** replayEntry is one replay's row, which opens to the match's teams and events. */
 export function replayEntry(replay: Replay, shown: Shown) {
   const toggle = el("button", { type: "button", className: "replay-toggle" });
-  const access = text("");
   const entry = el("div", { className: "replay" });
   const row = el(
     "div",
@@ -100,7 +95,7 @@ export function replayEntry(replay: Replay, shown: Shown) {
     Object.assign(text(ago(replay.played_at), "dim"), {
       title: moment(replay.played_at),
     }),
-    access,
+    text(titleCase(replay.state), replay.state === "failed" ? "bad" : "dim"),
     replay.state === "ready" ? watchLink(replay) : text(""),
   );
   toggle.append(
@@ -111,19 +106,9 @@ export function replayEntry(replay: Replay, shown: Shown) {
     ),
   );
 
-  const showAccess = () => {
-    const ready = replay.state === "ready";
-    access.textContent = ready
-      ? replay.public
-        ? "Public"
-        : "Private"
-      : titleCase(replay.state);
-    access.className = replay.state === "failed" ? "bad" : "dim";
-  };
-
   let detail: HTMLElement | undefined;
   const setOpen = (open: boolean) => {
-    if (open) detail ??= replayDetail(replay, shown, showAccess);
+    if (open) detail ??= replayDetail(replay, shown);
     if (open) entry.append(detail!);
     else detail?.remove();
     toggle.setAttribute("aria-expanded", String(open));
@@ -133,7 +118,6 @@ export function replayEntry(replay: Replay, shown: Shown) {
     setOpen(toggle.getAttribute("aria-expanded") !== "true");
   });
 
-  showAccess();
   setOpen(false);
   entry.prepend(row);
   return entry;
@@ -186,7 +170,7 @@ function playerNames(players: ReplayPlayer[], terms: string[]) {
   );
 }
 
-function replayDetail(replay: Replay, shown: Shown, accessChanged: () => void) {
+function replayDetail(replay: Replay, shown: Shown) {
   const sections = [
     ...(replay.state_detail
       ? [text(replay.state_detail, replay.state === "failed" ? "bad" : "dim")]
@@ -210,7 +194,7 @@ function replayDetail(replay: Replay, shown: Shown, accessChanged: () => void) {
     "div",
     { className: "row-detail" },
     ...sections,
-    footer(replay, shown, accessChanged),
+    footer(replay, shown),
   );
 }
 
@@ -327,11 +311,7 @@ function requester(id: string, labels: Labels) {
   return refLink({ kind: "account", discord_id: id, member_id: null }, labels);
 }
 
-function footer(
-  replay: Replay,
-  { labels, staff }: Shown,
-  accessChanged: () => void,
-) {
+function footer(replay: Replay, { labels }: Shown) {
   const facts = el(
     "div",
     { className: "meta" },
@@ -351,32 +331,6 @@ function footer(
       : [text(FORMATS.bytes(replay.size_bytes))]),
     text(replay.replay_id, "mono"),
   );
-  const problem = text("", "bad");
-  problem.setAttribute("role", "status");
-  const access = el("button", { type: "button", className: "button small" });
-  const showAccess = () =>
-    (access.textContent = replay.public ? "Make Private" : "Make Public");
-  access.addEventListener("click", async () => {
-    if (!staff && !confirm(OPEN_QUESTION)) return;
-    access.disabled = true;
-    problem.textContent = "";
-    try {
-      const changed = await call<Pick<Replay, "public" | "watch_url">>(
-        `/recorder/recordings/${replay.replay_id}/access`,
-        "POST",
-        { public: !replay.public },
-      );
-      replay.public = changed.public;
-      replay.watch_url = changed.watch_url;
-      showAccess();
-      if (!staff) access.remove();
-      accessChanged();
-    } catch (error) {
-      problem.textContent = (error as Error).message;
-    }
-    access.disabled = false;
-  });
-  showAccess();
   return el(
     "div",
     { className: "replay-foot" },
@@ -384,13 +338,9 @@ function footer(
     el(
       "div",
       { className: "actions" },
-      problem,
       copyButton("Copy ID", () => replay.replay_id),
       ...(replay.state === "ready"
         ? [copyButton("Copy Link", () => replay.watch_url)]
-        : []),
-      ...(replay.state === "ready" && (staff || !replay.public)
-        ? [access]
         : []),
     ),
   );

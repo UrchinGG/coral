@@ -900,7 +900,7 @@ mod tests {
         let _queue = QUEUE.lock().await;
         let replay = Uuid::new_v4();
         let recordings = ReplayRecordingRepository::new(&pool);
-        recordings.enqueue(replay, source, false).await.unwrap();
+        recordings.enqueue(replay, source).await.unwrap();
 
         let outcome = TransferRepository::new(&pool)
             .transfer(source, target, 1)

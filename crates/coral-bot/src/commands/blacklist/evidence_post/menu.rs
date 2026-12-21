@@ -244,9 +244,7 @@ pub async fn attach_replays(
         ops::add_replays(ctx, data, thread_id, &fresh, staff, Credit::Confirmer).await?;
     let recordings = ReplayRecordingRepository::new(data.db.pool());
     for replay in &fresh {
-        recordings
-            .enqueue_public(replay.replay_id, staff as i64)
-            .await?;
+        recordings.enqueue(replay.replay_id, staff as i64).await?;
     }
     let mut added = match fresh.len() {
         1 => "Added the replay.".to_string(),

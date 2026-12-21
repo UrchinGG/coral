@@ -49,7 +49,6 @@ const ROUTES: &[(Option<Method>, &str, Permission)] = &[
     (GET, "/status/*", Permission::StatusRead),
     (GET, "/moderation/recent", Permission::Staff),
     (ANY, "/recorder/recordings", Permission::Staff),
-    (POST, "/recorder/recordings/*/access", Permission::SignedIn),
     (POST, "/recorder/recordings/*/retry", Permission::Staff),
     (GET, "/recorder/replays", Permission::SignedIn),
     (GET, "/recorder/replays/facets", Permission::SignedIn),
@@ -243,10 +242,6 @@ mod tests {
     fn routes_map_to_the_tier_the_bot_uses() {
         assert_eq!(needs(Method::GET, "/players/abc"), AccessRank::Helper);
         assert_eq!(needs(Method::GET, "/recorder/replays"), AccessRank::Default);
-        assert_eq!(
-            needs(Method::POST, "/recorder/recordings/1/access"),
-            AccessRank::Default
-        );
         assert_eq!(
             needs(Method::POST, "/recorder/recordings/1/retry"),
             AccessRank::Helper

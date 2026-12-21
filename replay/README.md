@@ -57,8 +57,7 @@ the API (`POST /v3/replays`) and the admin dashboard add to, and writes each one
 `$RECORDINGS_DIR/<replay id>.mcpr` (`/recordings` by default). `GET /v3/replays/{id}/download` serves
 those files, so coral-api mounts the same volume read-only.
 
-A recording is watched at `urchin.gg/replays?id=<replay id>`. Recordings from tag reviews are public; the
-others are private to staff, their requester and holders of the keyed link in `watch_url`, until made public.
+Anyone with its link, `urchin.gg/replays?id=<replay id>`, can watch a recording.
 
 After each recording the service reads the file back and stores a summary of the game: its map, mode, time,
 players and their kills, and the beds and final kills. Staff search those at `urchin.gg/dashboard/urchin/replays`
