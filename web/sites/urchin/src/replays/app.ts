@@ -50,8 +50,9 @@ const STEP_MARGIN_MS = 1500;
 const cameras = matchMedia("(any-pointer: fine)").matches
   ? CAMERAS
   : CAMERAS.filter(({ id }) => id !== "fly");
+// Started now so the recording downloads while the viewer starts up.
 const requestedRecording = requested.id
-  ? recordingSource(requested.id, requested.key)
+  ? recordingSource(requested.id, requested.key)(loading.waiting)
   : undefined;
 
 const run = async (viewer: Viewer) => {
@@ -181,7 +182,7 @@ const run = async (viewer: Viewer) => {
     loading.progress(null);
     try {
       const { name, link, read } =
-        input instanceof File ? fileSource(input) : input(loading.waiting);
+        input instanceof File ? fileSource(input) : input;
       const bytes = await read((fraction) =>
         loading.progress(fraction === null ? null : fraction * DOWNLOADED),
       );

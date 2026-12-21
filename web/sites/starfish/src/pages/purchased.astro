@@ -91,9 +91,9 @@ const signInHref = `${SIGN_IN}?return=${encodeURIComponent(
     setTimeout(check, POLL_MS);
   }
 
+  check();
   const user = await account();
   if (user) page.querySelector(".username")!.textContent = `@${user.username}`;
-  check();
 </script>
 
 <style>
