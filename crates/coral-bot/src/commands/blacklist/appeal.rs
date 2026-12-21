@@ -120,8 +120,8 @@ pub fn pending_log_line(tag: &PlayerEvent) -> &'static str {
     }
 }
 
-/// DMs the tagged player after [`NOTICE_DELAY`] if the tag is still their latest
-/// of its type, then replies to the staff-log post with who was reached.
+/// DMs the tagged player after [`NOTICE_DELAY`] if the tag is still active, then
+/// replies to the staff-log post with who was reached.
 // ponytail: in-memory timer, a bot restart inside the window drops the notice; persist it if restarts mid-window matter
 pub fn schedule_notice(
     ctx: Context,
@@ -132,29 +132,36 @@ pub fn schedule_notice(
     previous: Option<PlayerEvent>,
     log_message: Option<MessageId>,
 ) {
-    let Some(tag_type) = notifiable_type(&tag).map(str::to_string) else {
+    if notifiable_type(&tag).is_none() {
         return;
-    };
+    }
     tokio::spawn(async move {
         tokio::time::sleep(NOTICE_DELAY).await;
-        match BlacklistRepository::new(data.db.pool())
-            .latest_tag_event(&uuid, &tag_type)
+        let active = match BlacklistRepository::new(data.db.pool())
+            .get_active_tags(&uuid)
             .await
         {
-            Ok(Some(latest)) if latest.id == tag.id => {}
-            Ok(_) => return,
+            Ok(active) => active,
             Err(e) => {
                 tracing::error!("Failed to check tag {} before notice: {e}", tag.id);
                 return;
             }
-        }
+        };
+        // an edit replaces the row but keeps its ts, so match on ts to follow edits;
+        // removals and real overwrites (which schedule their own notice) leave no match
+        let Some(current) = active.iter().find(|t| t.ts == tag.ts) else {
+            return;
+        };
+        let Some(tag_type) = notifiable_type(current) else {
+            return;
+        };
         let delivery = notify_tagged_player(
             &ctx,
             &data,
             &uuid,
             &username,
-            &tag_type,
-            &tag,
+            tag_type,
+            current,
             previous.as_ref(),
         )
         .await;
