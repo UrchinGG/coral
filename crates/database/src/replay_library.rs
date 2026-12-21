@@ -8,7 +8,10 @@ use crate::replay_recordings::{COLUMNS, ReplayRecording};
 const HYPIXEL_TIME_ZONE: &str = "America/New_York";
 const PLAYED: &str = "COALESCE(r.played_at, r.played_before)";
 const REVIEWED: &str = "(EXISTS (SELECT 1 FROM review_evidence cited
-          WHERE cited.kind = 'replay' AND LOWER(cited.replay_id) = r.replay_id::text)
+          JOIN review_revision revision
+            ON revision.review_id = cited.review_id AND revision.revision = cited.revision
+          WHERE cited.kind = 'replay' AND LOWER(cited.replay_id) = r.replay_id::text
+            AND revision.published_at IS NOT NULL)
      OR EXISTS (SELECT 1 FROM evidence_post_replays posted WHERE posted.replay_id = r.replay_id))";
 const MAX_TERMS: usize = 8;
 const REPLAY_ID_TERM_CHARS: usize = 8;
@@ -35,6 +38,7 @@ pub struct ReplayPlayer {
     pub real_name: Option<String>,
     /// Set for a nick nobody can see through; its UUID is a stand-in that belongs to no account.
     pub unidentified: bool,
+    /// Final kills count too, as in the viewer.
     pub kills: i16,
     pub finals: i16,
     pub beds: i16,
@@ -65,7 +69,7 @@ pub struct LibraryReplay {
     pub map: Option<String>,
     /// When the game was played, or for a recording without that the time it was known to exist by.
     pub played: DateTime<Utc>,
-    /// Whether a tag review or evidence post cites the replay.
+    /// Whether a published tag review or an evidence post cites the replay.
     pub reviewed: bool,
     #[sqlx(json)]
     pub moments: Vec<ReplayMoment>,
@@ -705,6 +709,58 @@ mod tests {
         assert_eq!(theirs.requesters, [requester]);
         let nobodys = library.facets(Some(requester + 1)).await.unwrap();
         assert_eq!(nobodys, ReplayFacets::default());
+        forget(&pool, requester).await;
+    }
+
+    #[tokio::test]
+    async fn a_replay_counts_as_reviewed_once_the_review_is_published() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let _queue = QUEUE.lock().await;
+        let (requester, replays) = recorded(&pool, &[ReplaySummary::default()]).await;
+        let review: i64 = sqlx::query_scalar(
+            "INSERT INTO review (player_uuid, submitter_id) VALUES ($1, 1) RETURNING id",
+        )
+        .bind(Uuid::new_v4().simple().to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO review_revision (review_id, revision, reason, tag_type)
+             VALUES ($1, 1, 'test', 'closet')",
+        )
+        .bind(review)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO review_evidence (review_id, revision, kind, replay_id, added_by, position)
+             VALUES ($1, 1, 'replay', $2, 1, 0)",
+        )
+        .bind(review)
+        .bind(replays[0].to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        let reviewed = || ReplayFilter {
+            reviewed: Some(true),
+            ..ReplayFilter::default()
+        };
+
+        assert_eq!(found(&pool, requester, reviewed()).await, NONE);
+        sqlx::query("UPDATE review_revision SET published_at = NOW() WHERE review_id = $1")
+            .bind(review)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(found(&pool, requester, reviewed()).await, replays);
+
+        sqlx::query("DELETE FROM review WHERE id = $1")
+            .bind(review)
+            .execute(&pool)
+            .await
+            .unwrap();
         forget(&pool, requester).await;
     }
 

@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use database::{MomentKind, ReplayMoment, ReplayPlayer, ReplaySummary};
 use replay_file::Recording;
-use replay_model::{EventKind, Player, Replay, is_emoji};
+use replay_model::{Event, EventKind, Player, is_emoji};
 use sha1::{Digest, Sha1};
 use uuid::Builder;
 
@@ -61,7 +61,7 @@ pub fn summarize(recording: &Recording) -> ReplaySummary {
             ..identity
         })
         .collect();
-    let moments = tally(&replay, &mut players);
+    let moments = tally(&replay.events, &replay.players, &mut players);
     let info = replay.info;
     ReplaySummary {
         game: info.game,
@@ -168,9 +168,8 @@ fn hypixel_time(date: &str, time: &str) -> Option<NaiveDateTime> {
 }
 
 /// Counts each player's kills, final kills and beds, and returns the beds and final kills in order.
-fn tally(replay: &Replay, players: &mut [ReplayPlayer]) -> Vec<ReplayMoment> {
-    let names: Vec<String> = replay
-        .players
+fn tally(events: &[Event], roster: &[Player], players: &mut [ReplayPlayer]) -> Vec<ReplayMoment> {
+    let names: Vec<String> = roster
         .iter()
         .map(|player| player.username.to_ascii_lowercase())
         .collect();
@@ -180,14 +179,14 @@ fn tally(replay: &Replay, players: &mut [ReplayPlayer]) -> Vec<ReplayMoment> {
         .map(|(index, name)| (name.as_str(), index))
         .collect();
     let mut moments = Vec::new();
-    for event in &replay.events {
+    for event in events {
         let EventKind::Chat { text, .. } = &event.kind else {
             continue;
         };
         let Some(announced) = read(text, &names, &by_name) else {
             continue;
         };
-        let name = |index: usize| replay.players[index].username.clone();
+        let name = |index: usize| roster[index].username.clone();
         let (by, kind) = match announced {
             Announced::Kill { by } => {
                 players[by].kills += 1;
@@ -201,6 +200,7 @@ fn tally(replay: &Replay, players: &mut [ReplayPlayer]) -> Vec<ReplayMoment> {
             }
             Announced::Final { victim, by } => {
                 if let Some(by) = by {
+                    players[by].kills += 1;
                     players[by].finals += 1;
                 }
                 let victim = name(victim);
@@ -355,6 +355,30 @@ mod tests {
         assert_eq!(read_line("timothytim12353 fell into the void."), None);
         assert_eq!(read_line("SadFish greets timothytim12353"), None);
         assert_eq!(read_line("Guild > Rindolph left."), None);
+    }
+
+    #[test]
+    fn a_final_kill_counts_as_a_kill_too() {
+        let roster = PLAYERS.map(|name| Player {
+            username: name.to_owned(),
+            ..Player::default()
+        });
+        let events = [
+            "Fish was killed by SadFish.",
+            "timothytim12353 was killed by SadFish. FINAL KILL!",
+        ]
+        .map(|text| Event {
+            t: 0,
+            kind: EventKind::Chat {
+                text: text.to_owned(),
+                segments: Vec::new(),
+            },
+        });
+        let mut players = vec![ReplayPlayer::default(); PLAYERS.len()];
+
+        assert_eq!(tally(&events, &roster, &mut players).len(), 1);
+        let scorer = &players[SAD_FISH];
+        assert_eq!((scorer.kills, scorer.finals), (2, 1));
     }
 
     #[test]

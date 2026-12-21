@@ -1,5 +1,6 @@
 <section id="replay-list" class="list">
   <div data-filters></div>
+  <p class="bad" data-unavailable role="status" hidden></p>
   <div class="table">
     <div class="table-row replay-row head">
       <span>Map</span>
@@ -245,6 +246,8 @@
     tags: [],
     labels: { discord: {}, minecraft: {} },
   };
+  /** Filters kept from a link even when nothing on offer matches them, so it never shows more. */
+  const FROM_FACETS = new Set(["mode", "map", "tag", "by"]);
   const LENGTHS = [5, 10, 15, 20, 30].map(minutes);
   const STATES = ["ready", "recording", "queued", "failed"].map((state) => ({
     value: state,
@@ -296,7 +299,7 @@
           label: `${game} ${mode}`,
         })),
       params: (value) => {
-        const [game, mode] = value.split("/");
+        const [game, mode = ""] = value.split("/");
         return { game, mode };
       },
     },
@@ -371,7 +374,12 @@
   ];
 
   const facets = await load<Facets>("/recorder/replays/facets").catch(
-    () => NO_FACETS,
+    (error: Error) => {
+      const unavailable = part("unavailable");
+      unavailable.textContent = `Some filters could not be loaded: ${error.message}`;
+      unavailable.hidden = false;
+      return NO_FACETS;
+    },
   );
   const filters = filtersOf(facets);
   const state: FilterState = { q: "", picks: {}, range: ALL };
@@ -446,7 +454,10 @@
       const value = query.get(key);
       if (!value) continue;
       const known = (await values?.())?.find((pick) => pick.value === value);
-      const pick = known ?? parse?.(value);
+      const pick =
+        known ??
+        parse?.(value) ??
+        (FROM_FACETS.has(key) ? { value, label: value } : null);
       if (pick) state.picks[key] = pick;
     }
   }
