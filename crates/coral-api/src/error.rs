@@ -10,7 +10,7 @@ const RATE_LIMITED: &str = "Rate limited";
 const UPSTREAM_FAILED: &str = "Upstream request failed";
 const INTERNAL_ERROR: &str = "Internal error";
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum ApiError {
     NotFound(String),
     BadRequest(String),

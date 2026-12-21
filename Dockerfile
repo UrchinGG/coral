@@ -15,6 +15,9 @@ WORKDIR /app
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY replay/Cargo.toml ./replay/
+COPY replay/crates/replay-file ./replay/crates/replay-file
+COPY replay/crates/replay-protocol ./replay/crates/replay-protocol
 COPY migrations ./migrations
 COPY --from=admin-ui /app/sites/admin/dist ./web/sites/admin/dist
 

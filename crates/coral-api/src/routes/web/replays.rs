@@ -23,6 +23,9 @@ use crate::{
 #[derive(Deserialize)]
 pub struct WatchQuery {
     key: Option<String>,
+    /// Asks for a ReplayMod .mcpr, rebuilt if the recording is stored as URP1.
+    #[serde(default)]
+    mcpr: bool,
 }
 
 #[derive(Serialize)]
@@ -55,7 +58,10 @@ pub async fn download(
     Query(query): Query<WatchQuery>,
 ) -> Result<Response, ApiError> {
     let recording = watchable(&state, &headers, replay_id, query.key.as_deref()).await?;
-    replays::archive(&recording).await
+    if query.mcpr {
+        return replays::archive(&recording).await;
+    }
+    replays::stored_archive(&recording).await
 }
 
 pub async fn tags(

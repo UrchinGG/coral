@@ -1,13 +1,18 @@
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path as FilePath, PathBuf};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{FromRequestParts, Path, State};
 use axum::http::header;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use moka::future::Cache;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -19,10 +24,28 @@ use crate::state::AppState;
 
 const RECORDINGS_DIRECTORY: &str = "RECORDINGS_DIR";
 const DEFAULT_RECORDINGS_DIRECTORY: &str = "/recordings";
-const RECORDING_EXTENSION: &str = "mcpr";
+const RECORDING_EXTENSION: &str = "urp";
+const DOWNLOAD_EXTENSION: &str = "mcpr";
 const RECORDING_CONTENT_TYPE: &str = "application/zip";
 const READY: &str = "ready";
 const CORAL_SERVICES: i64 = 0;
+
+const CONCURRENT_MCPR_REBUILDS: usize = 2;
+const REBUILD_QUEUE_TIMEOUT: Duration = Duration::from_secs(10);
+const CACHED_MCPR_BYTES: u64 = 256 * 1024 * 1024;
+const CACHE_MCPR_FOR: Duration = Duration::from_secs(60 * 60);
+
+// Rebuilding a long recording takes seconds of CPU and hundreds of MB, so each .mcpr is
+// rebuilt once and cached, few rebuilds run at once, and a download that can't start one
+// in time gets a 503 instead of waiting.
+static MCPR_REBUILDS: Semaphore = Semaphore::const_new(CONCURRENT_MCPR_REBUILDS);
+static REBUILT_MCPRS: LazyLock<Cache<Uuid, Bytes>> = LazyLock::new(|| {
+    Cache::builder()
+        .weigher(|_, archive: &Bytes| u32::try_from(archive.len()).unwrap_or(u32::MAX))
+        .max_capacity(CACHED_MCPR_BYTES)
+        .time_to_idle(CACHE_MCPR_FOR)
+        .build()
+});
 
 #[derive(Deserialize, ToSchema)]
 pub struct ReplayRequest {
@@ -55,6 +78,7 @@ pub struct ReplayRecordingResponse {
     pub detail: String,
     /// The game's length, once recorded.
     pub duration_ms: Option<i32>,
+    /// Size of the stored archive, which can be smaller than the .mcpr download.
     pub size_bytes: Option<i64>,
     pub queued_at: String,
     pub finished_at: Option<String>,
@@ -214,6 +238,7 @@ pub async fn set_replay_access(
         (status = 200, description = "The `.mcpr` archive", content_type = "application/zip"),
         (status = 403, description = "Missing the Replays permission", body = ErrorResponse),
         (status = 404, description = "Never submitted, or not recorded yet", body = ErrorResponse),
+        (status = 503, description = "Too many downloads are being prepared; retry shortly", body = ErrorResponse),
     ),
     tag = "Replays",
     security(("api_key" = []))
@@ -238,30 +263,121 @@ pub(crate) async fn recording(
 
 pub(crate) async fn archive(recording: &ReplayRecording) -> Result<Response, ApiError> {
     let replay_id = recording.replay_id;
-    if recording.state != READY {
-        return Err(ApiError::NotFound(format!(
-            "replay {replay_id} is {}, not recorded yet",
-            recording.state
-        )));
-    }
-    let file_name = format!("{replay_id}.{RECORDING_EXTENSION}");
-    let unreadable = |error: std::io::Error| {
-        ApiError::Internal(format!("recording {file_name} is unreadable: {error}"))
+    require_ready(recording)?;
+    let (body, length) = read_mcpr(&recordings_directory(), replay_id).await?;
+    Ok(attachment(
+        format!("{replay_id}.{DOWNLOAD_EXTENSION}"),
+        RECORDING_CONTENT_TYPE,
+        body,
+        length,
+    ))
+}
+
+/// The recording exactly as stored, for the web viewer, which reads both formats. Streaming it
+/// means a page view never pays for a .mcpr rebuild.
+pub(crate) async fn stored_archive(recording: &ReplayRecording) -> Result<Response, ApiError> {
+    let replay_id = recording.replay_id;
+    require_ready(recording)?;
+    let urp = recordings_directory().join(format!("{replay_id}.{RECORDING_EXTENSION}"));
+    let (path, content_type) = match tokio::fs::try_exists(&urp).await {
+        Ok(true) => (urp, "application/octet-stream"),
+        Ok(false) => (
+            urp.with_extension(DOWNLOAD_EXTENSION),
+            RECORDING_CONTENT_TYPE,
+        ),
+        Err(error) => return Err(unreadable(replay_id, error)),
     };
-    let file = tokio::fs::File::open(recordings_directory().join(&file_name))
+    let (body, length) = stream_file(&path)
         .await
-        .map_err(unreadable)?;
-    let length = file.metadata().await.map_err(unreadable)?.len();
+        .map_err(|error| unreadable(replay_id, error))?;
+    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+    Ok(attachment(
+        file_name.into_owned(),
+        content_type,
+        body,
+        length,
+    ))
+}
+
+fn require_ready(recording: &ReplayRecording) -> Result<(), ApiError> {
+    if recording.state == READY {
+        return Ok(());
+    }
+    Err(ApiError::NotFound(format!(
+        "replay {} is {}, not recorded yet",
+        recording.replay_id, recording.state
+    )))
+}
+
+fn attachment(file_name: String, content_type: &str, body: Body, length: u64) -> Response {
     let headers = [
-        (header::CONTENT_TYPE, RECORDING_CONTENT_TYPE.to_owned()),
+        (header::CONTENT_TYPE, content_type.to_owned()),
         (
             header::CONTENT_DISPOSITION,
             format!("attachment; filename=\"{file_name}\""),
         ),
         (header::CONTENT_LENGTH, length.to_string()),
     ];
-    let body = Body::from_stream(tokio_util::io::ReaderStream::new(file));
-    Ok((headers, body).into_response())
+    (headers, body).into_response()
+}
+
+async fn stream_file(path: &std::path::Path) -> std::io::Result<(Body, u64)> {
+    let file = tokio::fs::File::open(path).await?;
+    let length = file.metadata().await?.len();
+    Ok((
+        Body::from_stream(tokio_util::io::ReaderStream::new(file)),
+        length,
+    ))
+}
+
+// The recorder stores URP1 archives, rebuilt into .mcpr on first download; recordings from
+// before it are still .mcpr files and stream straight from disk.
+async fn read_mcpr(directory: &FilePath, replay_id: Uuid) -> Result<(Body, u64), ApiError> {
+    let stored = directory.join(format!("{replay_id}.{RECORDING_EXTENSION}"));
+    match tokio::fs::metadata(&stored).await {
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return stream_file(&stored.with_extension(DOWNLOAD_EXTENSION))
+                .await
+                .map_err(|error| unreadable(replay_id, error));
+        }
+        Err(error) => return Err(unreadable(replay_id, error)),
+    }
+    let archive = REBUILT_MCPRS
+        .try_get_with(replay_id, rebuild_mcpr(&stored, replay_id))
+        .await
+        .map_err(Arc::unwrap_or_clone)?;
+    let length = archive.len() as u64;
+    Ok((Body::from(archive), length))
+}
+
+async fn rebuild_mcpr(stored: &FilePath, replay_id: Uuid) -> Result<Bytes, ApiError> {
+    // Taken before reading so queued requests don't each hold a whole archive in memory.
+    let permit = tokio::time::timeout(REBUILD_QUEUE_TIMEOUT, MCPR_REBUILDS.acquire())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| {
+            ApiError::ServiceUnavailable(
+                "too many replay downloads are being prepared; retry shortly".into(),
+            )
+        })?;
+    let urp = tokio::fs::read(stored)
+        .await
+        .map_err(|error| unreadable(replay_id, error))?;
+    tokio::task::spawn_blocking(move || {
+        // Held here so a dropped request can't free the slot while its rebuild still runs.
+        let _permit = permit;
+        replay_file::Recording::open(&urp)?.to_mcpr()
+    })
+    .await
+    .map_err(|error| unreadable(replay_id, error))?
+    .map(Bytes::from)
+    .map_err(|error| unreadable(replay_id, error))
+}
+
+fn unreadable(replay_id: Uuid, error: impl std::fmt::Display) -> ApiError {
+    ApiError::Internal(format!("recording {replay_id} is unreadable: {error}"))
 }
 
 fn recordings_directory() -> PathBuf {
@@ -468,6 +584,58 @@ mod tests {
             .execute(api.state.db.pool())
             .await
             .unwrap();
+    }
+
+    async fn mcpr_bytes(read: Result<(Body, u64), ApiError>) -> Vec<u8> {
+        let (body, length) = read.unwrap();
+        let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        assert_eq!(bytes.len() as u64, length);
+        bytes.to_vec()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_urp_recording_downloads_as_the_mcpr_it_replaces() {
+        let directory = std::env::temp_dir().join(format!("recordings-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let (stored, queued, legacy) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let packets = [(0, &[0x02, 1][..]), (50, &[0x03, 2, 3][..])];
+        let urp = replay_file::encode_urp(packets, "mc.hypixel.net").unwrap();
+        std::fs::write(directory.join(format!("{stored}.urp")), &urp).unwrap();
+        std::fs::write(directory.join(format!("{queued}.urp")), &urp).unwrap();
+        std::fs::write(directory.join(format!("{legacy}.mcpr")), ARCHIVE).unwrap();
+
+        let mcpr = replay_file::Recording::from_packets(packets, "mc.hypixel.net")
+            .to_mcpr()
+            .unwrap();
+        assert_eq!(mcpr_bytes(read_mcpr(&directory, stored).await).await, mcpr);
+        assert_eq!(
+            mcpr_bytes(read_mcpr(&directory, legacy).await).await,
+            ARCHIVE
+        );
+        assert!(read_mcpr(&directory, Uuid::new_v4()).await.is_err());
+
+        let busy = MCPR_REBUILDS
+            .acquire_many(CONCURRENT_MCPR_REBUILDS as u32)
+            .await
+            .unwrap();
+        assert_eq!(mcpr_bytes(read_mcpr(&directory, stored).await).await, mcpr);
+        assert_eq!(
+            mcpr_bytes(read_mcpr(&directory, legacy).await).await,
+            ARCHIVE
+        );
+        assert!(matches!(
+            read_mcpr(&directory, queued).await,
+            Err(ApiError::ServiceUnavailable(_))
+        ));
+        let waiting = tokio::spawn({
+            let directory = directory.clone();
+            async move { read_mcpr(&directory, queued).await }
+        });
+        tokio::time::sleep(REBUILD_QUEUE_TIMEOUT / 2).await;
+        assert!(!waiting.is_finished());
+        drop(busy);
+        assert_eq!(mcpr_bytes(waiting.await.unwrap()).await, mcpr);
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[tokio::test]

@@ -73,6 +73,7 @@ export const download = (url: string) => {
 export const fileSource = (file: File) => ({
   name: file.name,
   link: undefined,
+  saveUrl: undefined,
   read: async () => new Uint8Array(await file.arrayBuffer()),
 });
 

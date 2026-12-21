@@ -1,7 +1,7 @@
 use replay_protocol::Reader;
 use replay_recorder::{
     Bot, BotState, Control, Coverage, Endpoint, Http, Identity, Job, PacketReader, PacketWriter,
-    Segment, Writer, write_mcpr,
+    Segment, Writer, write_recording,
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -268,8 +268,8 @@ async fn a_parked_bot_reconnects_after_a_kick_and_records_a_replay() {
         .map(|packet| i32::from(packet.data[0]));
     assert_eq!(action_bars(recorded.collect()), 4);
 
-    let archive = std::env::temp_dir().join(format!("replay-session-{port}.mcpr"));
-    write_mcpr(&archive, &recording.packets, "localhost").unwrap();
+    let archive = std::env::temp_dir().join(format!("replay-session-{port}.urp"));
+    write_recording(&archive, &recording.packets, "localhost").unwrap();
     let reopened = replay_file::Recording::open(&std::fs::read(&archive).unwrap()).unwrap();
     std::fs::remove_file(&archive).unwrap();
     assert_eq!(reopened.packets().count(), recording.packets.len());

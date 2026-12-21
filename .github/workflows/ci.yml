@@ -151,7 +151,7 @@ jobs:
       - run: flock -s "$RUST_LOCK" cargo fmt --all -- --check
       - run: flock -s "$RUST_LOCK" cargo clippy --workspace --exclude xtask --exclude replay-recorder --target wasm32-unknown-unknown
       - run: flock -s "$RUST_LOCK" cargo clippy -p xtask -p replay-recorder --all-targets
-      - run: flock -s "$RUST_LOCK" cargo test -p replay-recorder
+      - run: flock -s "$RUST_LOCK" cargo test -p replay-recorder -p replay-file
 
   web:
     needs: changes

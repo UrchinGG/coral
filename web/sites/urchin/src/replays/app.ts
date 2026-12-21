@@ -180,7 +180,7 @@ const run = async (viewer: Viewer) => {
     hideError();
     loading.progress(null);
     try {
-      const { name, link, read } =
+      const { name, link, saveUrl, read } =
         input instanceof File ? fileSource(input) : input(loading.waiting);
       const bytes = await read((fraction) =>
         loading.progress(fraction === null ? null : fraction * DOWNLOADED),
@@ -213,7 +213,7 @@ const run = async (viewer: Viewer) => {
         everyTick: [panel.show(match), showPill(match), watchAfterFinal(match)],
       };
       showSkins(viewer, match.info.skins);
-      showSummary(match, name, bytes);
+      showSummary(match, name, bytes, saveUrl);
       copy.hidden = !link;
       copy.onclick = link ? () => copyMoment(link) : null;
       keepSource(link);

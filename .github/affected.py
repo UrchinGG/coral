@@ -73,6 +73,8 @@ def main():
         touched = {owner(PurePosixPath(file), packages) for file in files} - {None}
         if any(file.startswith("migrations/") for file in files):
             touched.add("database")
+        if any(file.startswith(("replay/Cargo.toml", "replay/crates/replay-file/", "replay/crates/replay-protocol/")) for file in files):
+            touched.add("coral-api")
         if clients:
             touched.add("clients")
         if any(file.startswith(("web/sites/admin/", "web/shared/", "web/package")) for file in files):

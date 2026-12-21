@@ -35,5 +35,5 @@ pub enum Error {
     #[error("unreadable account file: {0}")]
     Json(#[from] serde_json::Error),
     #[error("could not write the recording: {0}")]
-    Zip(#[from] zip::result::ZipError),
+    Recording(#[from] replay_file::Error),
 }

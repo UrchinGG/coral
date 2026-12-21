@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use replay_recorder::{
     Bot, BotState, Control, Endpoint, Error, Http, Identity, Job, MergeError, Proxy, Segment,
-    TimedPacket, Writer, await_approval, merge, request_device_code, sign_in, write_mcpr,
+    TimedPacket, Writer, await_approval, merge, request_device_code, sign_in, write_recording,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -17,9 +17,9 @@ mod vault;
 
 const USAGE: &str = "usage:
   replay-recorder sign-in <account.json> [--proxy socks5://host:port]
-  replay-recorder record <account.json> (<replay-id> <output.mcpr>)...
+  replay-recorder record <account.json> (<replay-id> <output.urp|output.mcpr>)...
       [--proxy socks5://host:port] [--from <seconds>] [--to <seconds>] [--server <host>]
-  replay-recorder merge <output.mcpr> <piece.mcpr> <piece.mcpr>...
+  replay-recorder merge <output.urp|output.mcpr> <piece> <piece>...
   replay-recorder serve [--server <host>]";
 const DEFAULT_SERVER: &str = "mc.hypixel.net";
 const MINECRAFT_PORT: u16 = 25565;
@@ -162,7 +162,7 @@ async fn record_replay(
     let Ok(recording) = finished.await else {
         return std::future::pending().await;
     };
-    write_mcpr(output, &recording.packets, &options.server)?;
+    write_recording(output, &recording.packets, &options.server)?;
     println!(
         "Saved {} packets to {}",
         recording.packets.len(),
@@ -182,7 +182,7 @@ async fn record_replay(
 fn merge_pieces(output: &Path, pieces: &[&str], server: &str) -> Result<(), CliError> {
     let pieces: Result<Vec<_>, _> = pieces.iter().map(|path| read_piece(path)).collect();
     let merged = merge(pieces?)?;
-    write_mcpr(output, &merged.packets, server)?;
+    write_recording(output, &merged.packets, server)?;
     for seam in &merged.seams {
         println!(
             "Joined at {} ms: offset {} ms, {} samples, mean distance {:?}",
