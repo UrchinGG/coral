@@ -965,19 +965,70 @@ mod tests {
             return;
         };
         let repo = PluginRegistryRepository::new(&pool);
+        let nonce = Utc::now().timestamp_nanos_opt().unwrap();
 
+        let (user_id,): (i64,) =
+            sqlx::query_as("INSERT INTO starfish_users (discord_id) VALUES ($1) RETURNING id")
+                .bind(nonce)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+
+        let mut plugins = Vec::new();
+        for (offset, name) in ["visible", "unlisted", "disabled"].into_iter().enumerate() {
+            let plugin = repo
+                .create_plugin(NewPlugin {
+                    slug: &format!("test-listing-{nonce}-{name}"),
+                    owner_user_id: user_id,
+                    repo: "test/listing-repo",
+                    github_repo_id: nonce + offset as i64,
+                    display_name: "Listing Fixture",
+                    description: "fixture",
+                    homepage: None,
+                })
+                .await
+                .unwrap();
+            repo.create_release(NewRelease {
+                plugin_id: plugin.id,
+                version: "1.0.0",
+                git_sha: "0000000000000000000000000000000000000000",
+                asset_url: "https://example.com/plugin.zip",
+                asset_sha256: &[0u8; 32],
+                content_sha256: &[0u8; 32],
+                asset_size: 1,
+                body_cache: b"zip",
+                manifest_json: &serde_json::json!({}),
+                changelog: None,
+            })
+            .await
+            .unwrap();
+            plugins.push(plugin);
+        }
+        repo.set_unlisted(plugins[1].id, true).await.unwrap();
+        repo.set_disabled(plugins[2].id, true, None).await.unwrap();
+
+        // Searching for the nonce scopes both listings to this test's plugins,
+        // so plugins other tests create or delete concurrently can't skew them.
+        let query = nonce.to_string();
         let (visible_total, visible) = repo
-            .list_plugins(PluginSortMode::New, None, None, false, 200, 0)
+            .list_plugins(PluginSortMode::New, Some(&query), None, false, 200, 0)
             .await
             .expect("visible listing runs");
         let (hidden_total, hidden) = repo
-            .list_plugins(PluginSortMode::New, None, None, true, 200, 0)
+            .list_plugins(PluginSortMode::New, Some(&query), None, true, 200, 0)
             .await
             .expect("hidden listing runs");
 
-        assert!(hidden_total >= visible_total);
-        assert!(hidden.len() >= visible.len());
-        assert!(visible.iter().all(|p| !p.disabled && !p.unlisted));
+        assert_eq!(visible_total, 1);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].slug, plugins[0].slug);
+        assert_eq!(hidden_total, 3);
+        assert_eq!(hidden.len(), 3);
+
+        for plugin in &plugins {
+            repo.delete_plugin(plugin.id).await.unwrap();
+        }
+        cleanup_rating_fixtures(&pool, nonce, nonce).await;
     }
 
     #[tokio::test]
