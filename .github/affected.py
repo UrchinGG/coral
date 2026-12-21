@@ -9,6 +9,7 @@ from pathlib import Path, PurePosixPath
 
 SERVICES = {"coral-api", "coral-bot", "coral-admin", "coral-sync", "coral-verify"}
 REBUILD_EVERYTHING = {"Cargo.toml", "Cargo.lock", "Dockerfile"}
+NICK_SKINS = "web/sites/urchin/public/replay-assets/nick-skins.json"
 
 
 def git(*args):
@@ -84,7 +85,7 @@ def main():
     def changed(prefix):
         return everything or any(file.startswith(prefix) for file in files)
 
-    recorder = changed("replay/") or "database" in affected
+    recorder = changed("replay/") or changed(NICK_SKINS) or "database" in affected
 
     outputs = {
         "rust": bool(affected),

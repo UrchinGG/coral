@@ -184,6 +184,7 @@ pub fn router() -> Router<AppState> {
         .route("/recordings", get(list_recordings).post(request_recording))
         .route("/recordings/{replay_id}/access", post(set_recording_access))
         .route("/recordings/{replay_id}/retry", post(retry_recording))
+        .nest("/replays", super::replays::router())
 }
 
 async fn list_accounts(

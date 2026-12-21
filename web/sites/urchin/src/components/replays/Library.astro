@@ -13,6 +13,27 @@ import Icon from "./Icon.astro";
     <input id="file-input" type="file" accept=".mcpr,.urp" hidden />
     <p class="note">Or drop a .mcpr or .urp file anywhere on the page.</p>
   </section>
+
+  <section
+    id="recorded"
+    class="recorded"
+    aria-labelledby="recorded-title"
+    hidden
+  >
+    <h2 id="recorded-title">Recorded Replays</h2>
+    <input
+      id="recorded-search"
+      class="field"
+      type="search"
+      placeholder="Player, map, mode or replay ID"
+      aria-label="Search recorded replays"
+    />
+    <ul id="recorded-list"></ul>
+    <p id="recorded-status" class="note" role="status"></p>
+    <a class="note" href="/dashboard/urchin/replays">
+      All replays and filters
+    </a>
+  </section>
 </aside>
 
 <div id="drop" class="drop" hidden>
@@ -79,6 +100,70 @@ import Icon from "./Icon.astro";
         background: var(--color-text-secondary);
         color: var(--color-background);
       }
+    }
+  }
+
+  .recorded {
+    display: grid;
+    gap: 0.625rem;
+    padding: 1rem;
+    border-top: 1px solid var(--color-divider);
+
+    &[hidden] {
+      display: none;
+    }
+
+    & h2 {
+      font-size: var(--text-sm);
+      font-weight: 600;
+    }
+
+    & ul {
+      display: grid;
+      margin: 0 -0.5rem;
+      padding: 0;
+      list-style: none;
+    }
+
+    & p:empty {
+      display: none;
+    }
+
+    & :global(.replay) {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 0.125rem 0.75rem;
+      padding: 0.5rem;
+      border-radius: var(--radius-sm);
+      color: var(--color-text-muted);
+      font-size: var(--text-xs);
+      text-decoration: none;
+
+      @media (hover: hover) {
+        &:hover {
+          background: var(--color-surface-hover);
+        }
+      }
+
+      &[aria-current] {
+        background: var(--color-border);
+      }
+    }
+
+    & :global(.replay strong) {
+      overflow: hidden;
+      color: var(--color-text);
+      font-size: var(--text-sm);
+      font-weight: 500;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    & :global(.replay .names) {
+      grid-column: 1 / -1;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
   }
 

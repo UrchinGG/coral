@@ -276,7 +276,11 @@ mod tests {
     use axum::http::{Method, Request};
     use clients::MojangClient;
     use coral_redis::RedisPool;
-    use database::{BlacklistRepository, Database, MemberRepository};
+    use coral_redis::web_session::{self, WebUser};
+    use database::{
+        AccessRank, BlacklistRepository, Database, MemberRepository, ReplayLibrary, ReplayPlayer,
+        ReplaySummary,
+    };
     use serde_json::{Value, json};
     use tower::ServiceExt;
 
@@ -353,6 +357,42 @@ mod tests {
             .await
             .unwrap();
             api_key
+        }
+
+        async fn person(&self, rank: AccessRank) -> i64 {
+            let discord_id = 880_000_000_000_000_000 + i64::from(Uuid::new_v4().as_fields().1);
+            let member = MemberRepository::new(self.state.db.pool())
+                .create(discord_id)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE members SET access_level = $2 WHERE id = $1")
+                .bind(member.id)
+                .bind(rank.to_level())
+                .execute(self.state.db.pool())
+                .await
+                .unwrap();
+            discord_id
+        }
+
+        async fn signed_in_get(&self, uri: &str, discord_id: Option<i64>) -> (u16, Value) {
+            let mut request = Request::builder().uri(uri);
+            if let Some(discord_id) = discord_id {
+                let user = WebUser {
+                    discord_id,
+                    name: "Staff".into(),
+                    username: "staff".into(),
+                    avatar: String::new(),
+                };
+                let token = web_session::start(&self.state.redis, &user).await.unwrap();
+                request = request.header("Cookie", format!("{}={token}", web_session::COOKIE));
+            }
+            let request = request.body(Body::empty()).unwrap();
+            let response = self.router.clone().oneshot(request).await.unwrap();
+            let status = response.status().as_u16();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap())
         }
 
         async fn site_tags(&self, replay_id: Uuid) -> (u16, Value) {
@@ -481,7 +521,20 @@ mod tests {
         let players = [named, hidden, untagged].map(|player| player.simple().to_string());
         recordings.enqueue(public, TAGGER, true).await.unwrap();
         recordings.enqueue(private, TAGGER, false).await.unwrap();
-        recordings.set_players(public, &players).await.unwrap();
+        let summary = ReplaySummary {
+            players: players
+                .iter()
+                .map(|uuid| ReplayPlayer {
+                    uuid: uuid.clone(),
+                    ..ReplayPlayer::default()
+                })
+                .collect(),
+            ..ReplaySummary::default()
+        };
+        ReplayLibrary::new(api.state.db.pool())
+            .store_summary(public, &summary)
+            .await
+            .unwrap();
         let blacklist = BlacklistRepository::new(api.state.db.pool());
         for (player, hide_author) in [(&players[0], false), (&players[1], true)] {
             blacklist
@@ -510,6 +563,55 @@ mod tests {
         sqlx::query("DELETE FROM player_events WHERE uuid = ANY($1)")
             .bind(&players[..2])
             .execute(api.state.db.pool())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_staff_can_list_the_recorded_replays() {
+        let Some(api) = api().await else {
+            return;
+        };
+        let pool = api.state.db.pool();
+        let map = format!("Map{}", Uuid::new_v4().simple());
+        let recordings = ReplayRecordingRepository::new(pool);
+        let (ready, waiting) = (Uuid::new_v4(), Uuid::new_v4());
+        let summary = ReplaySummary {
+            map: Some(map.clone()),
+            players: vec![ReplayPlayer {
+                uuid: Uuid::new_v4().simple().to_string(),
+                username: Some("SadFish".into()),
+                team: Some("Red".into()),
+                ..ReplayPlayer::default()
+            }],
+            ..ReplaySummary::default()
+        };
+        for replay in [ready, waiting] {
+            recordings.enqueue(replay, TAGGER, false).await.unwrap();
+            ReplayLibrary::new(pool)
+                .store_summary(replay, &summary)
+                .await
+                .unwrap();
+        }
+        recordings.mark_ready(ready, 60_000, 1).await.unwrap();
+        let uri = format!("/me/replays?q={map}");
+
+        assert_eq!(api.signed_in_get(&uri, None).await.0, 401);
+        let member = api.person(AccessRank::Default).await;
+        assert_eq!(api.signed_in_get(&uri, Some(member)).await.0, 403);
+        let helper = api.person(AccessRank::Helper).await;
+        let (status, listed) = api.signed_in_get(&uri, Some(helper)).await;
+        assert_eq!(status, 200);
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(listed[0]["replay_id"], ready.to_string());
+        assert_eq!(
+            listed[0]["players"],
+            json!([{ "username": "SadFish", "team": "Red" }])
+        );
+
+        sqlx::query("DELETE FROM replay_recordings WHERE replay_id = ANY($1)")
+            .bind([ready, waiting])
+            .execute(pool)
             .await
             .unwrap();
     }

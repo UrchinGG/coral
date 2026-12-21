@@ -149,7 +149,7 @@ const expiry = (at: number) =>
     ? "- Expired"
     : `- Expires ${relative(at) ?? "in under a minute"}`;
 
-const relative = (at: number) => {
+export const relative = (at: number) => {
   const away = at - Date.now();
   const [unit, ms] = AGES.find(([, ms]) => Math.abs(away) >= ms) ?? [];
   return unit && ms ? timing.format(Math.trunc(away / ms), unit) : undefined;

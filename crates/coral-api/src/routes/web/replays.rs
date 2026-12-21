@@ -6,19 +6,47 @@ use axum::{
     http::HeaderMap,
     response::Response,
 };
+use chrono::{DateTime, Utc};
 use database::{
-    AccessRank, BlacklistRepository, MemberRepository, ReplayRecording, ReplayRecordingRepository,
+    AccessRank, BlacklistRepository, LibraryReplay, MemberRepository, ReplayFilter, ReplayLibrary,
+    ReplayRecording, ReplayRecordingRepository,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::session;
+use super::{session, signed_in};
 use crate::{
     error::ApiError,
     responses::{TagResponse, tag_responses},
     routes::replays,
     state::AppState,
 };
+
+const LISTED: usize = 20;
+const READY: &str = "ready";
+
+#[derive(Deserialize)]
+pub struct ListQuery {
+    #[serde(default)]
+    q: String,
+}
+
+#[derive(Serialize)]
+pub struct ListedReplay {
+    replay_id: Uuid,
+    game: Option<String>,
+    mode: Option<String>,
+    map: Option<String>,
+    duration_ms: Option<i32>,
+    played_at: DateTime<Utc>,
+    players: Vec<ListedPlayer>,
+}
+
+#[derive(Serialize)]
+pub struct ListedPlayer {
+    username: String,
+    team: Option<String>,
+}
 
 #[derive(Deserialize)]
 pub struct WatchQuery {
@@ -31,6 +59,51 @@ pub struct WatchedRecording {
     detail: String,
     duration_ms: Option<i32>,
     recorded_ms: Vec<i32>,
+}
+
+impl From<LibraryReplay> for ListedReplay {
+    fn from(replay: LibraryReplay) -> Self {
+        ListedReplay {
+            replay_id: replay.recording.replay_id,
+            game: replay.game,
+            mode: replay.mode,
+            map: replay.map,
+            duration_ms: replay.recording.duration_ms,
+            played_at: replay.played,
+            players: replay
+                .players
+                .into_iter()
+                .filter_map(|player| {
+                    Some(ListedPlayer {
+                        username: player.username?,
+                        team: player.team,
+                    })
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The recordings last played that match a search, for staff to open in the viewer.
+pub async fn list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<Vec<ListedReplay>>, ApiError> {
+    let user = signed_in(&state, &headers).await?;
+    if !is_staff(&state, user.discord_id).await? {
+        return Err(ApiError::Forbidden("Only staff can list replays".into()));
+    }
+    let filter = ReplayFilter {
+        state: Some(READY.to_owned()),
+        ..ReplayFilter::searching(&query.q)
+    };
+    let page = ReplayLibrary::new(state.db.pool())
+        .page(filter, None, LISTED)
+        .await?;
+    Ok(Json(
+        page.replays.into_iter().map(ListedReplay::from).collect(),
+    ))
 }
 
 pub async fn status(
@@ -95,13 +168,16 @@ async fn watchable(
     let user = session::current_user(state, headers)
         .await
         .ok_or_else(|| ApiError::Unauthorized("Sign in to watch this replay".into()))?;
-    let staff = MemberRepository::new(state.db.pool())
-        .get_by_discord_id(user.discord_id)
-        .await?
-        .is_some_and(|member| AccessRank::from_level(member.access_level) > AccessRank::Default);
-    if staff || user.discord_id == recording.requested_by {
+    if user.discord_id == recording.requested_by || is_staff(state, user.discord_id).await? {
         Ok(recording)
     } else {
         Err(ApiError::Forbidden("This replay is private".into()))
     }
+}
+
+async fn is_staff(state: &AppState, discord_id: i64) -> Result<bool, ApiError> {
+    Ok(MemberRepository::new(state.db.pool())
+        .get_by_discord_id(discord_id)
+        .await?
+        .is_some_and(|member| AccessRank::from_level(member.access_level) >= AccessRank::Helper))
 }

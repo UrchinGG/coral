@@ -2,7 +2,7 @@ use chrono::{DateTime, Duration, Utc};
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
-const COLUMNS: &str = "replay_id, requested_by, public, share_key, state, state_detail, account_id, attempts, \
+pub(crate) const COLUMNS: &str = "replay_id, requested_by, public, share_key, state, state_detail, account_id, attempts, \
      needs_rank_above, duration_ms, size_bytes, played_before, recorded_ms, ready_estimate, queued_at, started_at, finished_at";
 const RANK_ORDER: &str = "ARRAY['none', 'vip', 'vip_plus', 'mvp', 'mvp_plus', 'mvp_plus_plus']";
 const VIEWING_MINUTES: &str = "CASE $2 WHEN 'none' THEN 30 WHEN 'vip' THEN 1440 WHEN 'vip_plus' THEN 2880 WHEN 'mvp' THEN 4320 END";
@@ -375,35 +375,11 @@ impl<'a> ReplayRecordingRepository<'a> {
             .collect())
     }
 
-    pub async fn set_players(
-        &self,
-        replay_id: Uuid,
-        players: &[String],
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "INSERT INTO replay_recording_players (replay_id, uuid)
-             SELECT $1, UNNEST($2::text[]) ON CONFLICT DO NOTHING",
+    pub async fn players(&self, replay_id: Uuid) -> Result<Vec<String>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT uuid FROM replay_recording_players WHERE replay_id = $1 AND NOT unidentified",
         )
         .bind(replay_id)
-        .bind(players)
-        .execute(self.pool)
-        .await?;
-        Ok(())
-    }
-
-    pub async fn players(&self, replay_id: Uuid) -> Result<Vec<String>, sqlx::Error> {
-        sqlx::query_scalar("SELECT uuid FROM replay_recording_players WHERE replay_id = $1")
-            .bind(replay_id)
-            .fetch_all(self.pool)
-            .await
-    }
-
-    pub async fn ready_without_players(&self) -> Result<Vec<Uuid>, sqlx::Error> {
-        sqlx::query_scalar(
-            "SELECT replay_id FROM replay_recordings recording WHERE state = 'ready'
-             AND NOT EXISTS (SELECT 1 FROM replay_recording_players
-                             WHERE replay_id = recording.replay_id)",
-        )
         .fetch_all(self.pool)
         .await
     }
@@ -459,12 +435,14 @@ impl<'a> ReplayRecordingRepository<'a> {
     }
 }
 
+/// Held by every test that adds recordings, as some of them expect the whole queue to be theirs.
+#[cfg(test)]
+pub(crate) static QUEUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::RecorderRepository;
-
-    static QUEUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    use crate::{RecorderRepository, ReplayLibrary, ReplayPlayer, ReplaySummary};
 
     async fn test_pool() -> Option<PgPool> {
         dotenvy::dotenv().ok();
@@ -562,25 +540,22 @@ mod tests {
         let replay = Uuid::new_v4();
         repo.enqueue(replay, 46, false).await.unwrap();
         repo.mark_ready(replay, 1_000, 10).await.unwrap();
-        assert!(
-            repo.ready_without_players()
-                .await
-                .unwrap()
-                .contains(&replay)
-        );
+        let library = ReplayLibrary::new(&pool);
+        assert!(library.unsummarized().await.unwrap().contains(&replay));
 
-        let player = Uuid::new_v4().simple().to_string();
-        repo.set_players(replay, &[player.clone(), player.clone()])
-            .await
-            .unwrap();
-        assert_eq!(repo.players(replay).await.unwrap(), [player]);
-        assert!(
-            !repo
-                .ready_without_players()
-                .await
-                .unwrap()
-                .contains(&replay)
-        );
+        let player = |unidentified| ReplayPlayer {
+            uuid: Uuid::new_v4().simple().to_string(),
+            unidentified,
+            ..ReplayPlayer::default()
+        };
+        let (real, nick) = (player(false), player(true));
+        let summary = ReplaySummary {
+            players: vec![real.clone(), real.clone(), nick],
+            ..ReplaySummary::default()
+        };
+        library.store_summary(replay, &summary).await.unwrap();
+        assert_eq!(repo.players(replay).await.unwrap(), [real.uuid]);
+        assert!(!library.unsummarized().await.unwrap().contains(&replay));
     }
 
     #[tokio::test]
