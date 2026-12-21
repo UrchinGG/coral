@@ -55,7 +55,7 @@ pub async fn download(
     Query(query): Query<WatchQuery>,
 ) -> Result<Response, ApiError> {
     let recording = watchable(&state, &headers, replay_id, query.key.as_deref()).await?;
-    replays::archive(&recording).await
+    replays::stored_archive(&recording).await
 }
 
 pub async fn tags(
