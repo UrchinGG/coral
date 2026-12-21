@@ -10,6 +10,10 @@ const PLAYED: &str = "COALESCE(r.played_at, r.played_before)";
 const REVIEWED: &str = "(EXISTS (SELECT 1 FROM review_evidence cited
           WHERE cited.kind = 'replay' AND LOWER(cited.replay_id) = r.replay_id::text)
      OR EXISTS (SELECT 1 FROM evidence_post_replays posted WHERE posted.replay_id = r.replay_id))";
+const PUBLISHED_EVIDENCE: &str = "SELECT LOWER(e.replay_id) FROM review_evidence e
+     JOIN review_revision v ON v.review_id = e.review_id AND v.revision = e.revision
+     WHERE e.kind = 'replay' AND e.replay_id IS NOT NULL AND v.published_at IS NOT NULL
+       AND e.added_by = ";
 const MAX_TERMS: usize = 8;
 const REPLAY_ID_TERM_CHARS: usize = 8;
 
@@ -86,6 +90,8 @@ pub struct ReplayFilter {
     pub max_duration_ms: Option<i32>,
     pub tagged: Option<TaggedWith>,
     pub requested_by: Option<i64>,
+    /// Someone who requested the replay, or cited it in a published tag review.
+    pub submitted_by: Option<i64>,
     pub reviewed: Option<bool>,
     pub public: Option<bool>,
     pub state: Option<String>,
@@ -179,6 +185,9 @@ impl ReplayFilter {
         if let Some(requester) = self.requested_by {
             sql.push(" AND r.requested_by = ").push_bind(requester);
         }
+        if let Some(submitter) = self.submitted_by {
+            push_submitted_by(sql, submitter);
+        }
         if let Some(public) = self.public {
             sql.push(" AND r.public = ").push_bind(public);
         }
@@ -212,6 +221,18 @@ fn push_term(sql: &mut QueryBuilder<'_, Postgres>, term: String) {
     .push(" OR p.uuid IN (SELECT uuid FROM player_snapshots WHERE LOWER(username) = ")
     .push_bind(term)
     .push("))))");
+}
+
+/// A replay is recorded once, for whoever asked first. Others who cited it count as submitters
+/// while it is public, so citing a private replay never reveals it.
+fn push_submitted_by(sql: &mut QueryBuilder<'_, Postgres>, submitter: i64) {
+    sql.push(" AND (r.requested_by = ")
+        .push_bind(submitter)
+        .push(format!(
+            " OR (r.public AND r.replay_id::text IN ({PUBLISHED_EVIDENCE}"
+        ))
+        .push_bind(submitter)
+        .push(")))");
 }
 
 fn push_tagged(sql: &mut QueryBuilder<'_, Postgres>, tagged: TaggedWith) {
@@ -351,22 +372,37 @@ impl<'a> ReplayLibrary<'a> {
         Ok(())
     }
 
-    /// The maps, modes and requesters there is something to find under.
-    pub async fn facets(&self) -> Result<ReplayFacets, sqlx::Error> {
-        let maps = sqlx::query_scalar(
-            "SELECT DISTINCT map FROM replay_recordings WHERE map IS NOT NULL ORDER BY map",
+    /// The maps, modes and requesters there is something to find under, among every recording
+    /// or one submitter's.
+    pub async fn facets(&self, submitted_by: Option<i64>) -> Result<ReplayFacets, sqlx::Error> {
+        let among = |select: &str, rest: &str| {
+            let mut sql =
+                QueryBuilder::new(format!("{select} FROM replay_recordings r WHERE TRUE"));
+            if let Some(submitter) = submitted_by {
+                push_submitted_by(&mut sql, submitter);
+            }
+            sql.push(rest);
+            sql
+        };
+        let maps = among(
+            "SELECT DISTINCT r.map",
+            " AND r.map IS NOT NULL ORDER BY r.map",
         )
+        .build_query_scalar()
         .fetch_all(self.pool)
         .await?;
-        let modes = sqlx::query_as(
-            "SELECT DISTINCT game, mode FROM replay_recordings
-             WHERE game IS NOT NULL AND mode IS NOT NULL ORDER BY game, mode",
+        let modes = among(
+            "SELECT DISTINCT r.game, r.mode",
+            " AND r.game IS NOT NULL AND r.mode IS NOT NULL ORDER BY r.game, r.mode",
         )
+        .build_query_as()
         .fetch_all(self.pool)
         .await?;
-        let requesters = sqlx::query_scalar(
-            "SELECT requested_by FROM replay_recordings GROUP BY requested_by ORDER BY COUNT(*) DESC",
+        let requesters = among(
+            "SELECT r.requested_by",
+            " GROUP BY r.requested_by ORDER BY COUNT(*) DESC",
         )
+        .build_query_scalar()
         .fetch_all(self.pool)
         .await?;
         Ok(ReplayFacets {
@@ -440,6 +476,39 @@ mod tests {
             .iter()
             .map(|replay| replay.recording.replay_id)
             .collect()
+    }
+
+    /// A tag review whose evidence is one replay.
+    async fn cite(pool: &PgPool, replay: Uuid, submitter: i64, published: bool) -> i64 {
+        let review: i64 = sqlx::query_scalar(
+            "INSERT INTO review (player_uuid, submitter_id, status) VALUES ($1, $2, 'open')
+             RETURNING id",
+        )
+        .bind(Uuid::new_v4().simple().to_string())
+        .bind(submitter)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO review_revision (review_id, revision, reason, tag_type, published_at)
+             VALUES ($1, 1, 'test', 'closet', CASE WHEN $2 THEN NOW() END)",
+        )
+        .bind(review)
+        .bind(published)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO review_evidence (review_id, revision, kind, replay_id, added_by, position)
+             VALUES ($1, 1, 'replay', $2, $3, 0)",
+        )
+        .bind(review)
+        .bind(replay.to_string())
+        .bind(submitter)
+        .execute(pool)
+        .await
+        .unwrap();
+        review
     }
 
     async fn forget(pool: &PgPool, requester: i64) {
@@ -688,9 +757,64 @@ mod tests {
             NONE
         );
 
-        let facets = ReplayLibrary::new(&pool).facets().await.unwrap();
+        let facets = ReplayLibrary::new(&pool).facets(None).await.unwrap();
         assert!(facets.maps.contains(&"Aqueduct".to_owned()));
         assert!(facets.requesters.contains(&requester));
+        forget(&pool, requester).await;
+    }
+
+    #[tokio::test]
+    async fn a_submitter_finds_what_they_requested_or_cited_in_a_published_review() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let _queue = QUEUE.lock().await;
+        let game = |map: &str, day| ReplaySummary {
+            map: Some(map.into()),
+            played_at: at_noon(day),
+            ..ReplaySummary::default()
+        };
+        let (requester, replays) = recorded(
+            &pool,
+            &[
+                game("Cited", 9),
+                game("Draft", 8),
+                game("Private", 7),
+                game("Uncited", 6),
+            ],
+        )
+        .await;
+        for replay in [replays[0], replays[1], replays[3]] {
+            ReplayRecordingRepository::new(&pool)
+                .set_public(replay, true)
+                .await
+                .unwrap();
+        }
+        let submitter = requester + 1;
+        let mut reviews = Vec::new();
+        for (replay, published) in [(replays[0], true), (replays[1], false), (replays[2], true)] {
+            reviews.push(cite(&pool, replay, submitter, published).await);
+        }
+        let by = |submitter| ReplayFilter {
+            submitted_by: Some(submitter),
+            ..ReplayFilter::default()
+        };
+
+        assert_eq!(found(&pool, requester, by(requester)).await, replays);
+        assert_eq!(found(&pool, requester, by(submitter)).await, replays[..1]);
+        assert_eq!(found(&pool, requester, by(requester + 2)).await, NONE);
+        let facets = ReplayLibrary::new(&pool)
+            .facets(Some(submitter))
+            .await
+            .unwrap();
+        assert_eq!(facets.maps, ["Cited"]);
+        assert_eq!(facets.requesters, [requester]);
+
+        sqlx::query("DELETE FROM review WHERE id = ANY($1)")
+            .bind(&reviews)
+            .execute(&pool)
+            .await
+            .unwrap();
         forget(&pool, requester).await;
     }
 

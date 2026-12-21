@@ -32,7 +32,8 @@ type ReplayMoment = { at_ms: number; by: string | null } & (
 
 export interface Replay {
   replay_id: string;
-  requested_by: string;
+  /** Only given to staff. */
+  requested_by: string | null;
   reviewed: boolean;
   public: boolean;
   watch_url: string;
@@ -73,8 +74,15 @@ function inTeamColor(content: string, team: string | null) {
   return name;
 }
 
+/** How a list shows its replays; only staff get links to players and the access button. */
+export interface Shown {
+  labels: Labels;
+  terms: string[];
+  staff: boolean;
+}
+
 /** replayEntry is one replay's row, which opens to the match's teams and events. */
-export function replayEntry(replay: Replay, labels: Labels, terms: string[]) {
+export function replayEntry(replay: Replay, shown: Shown) {
   const toggle = el("button", { type: "button", className: "replay-toggle" });
   const access = text("");
   const entry = el("div", { className: "replay" });
@@ -82,7 +90,7 @@ export function replayEntry(replay: Replay, labels: Labels, terms: string[]) {
     "div",
     { className: "table-row replay-row" },
     toggle,
-    playerNames(replay.players, terms),
+    playerNames(replay.players, shown.terms),
     text(
       replay.duration_ms === null ? MISSING : clock(replay.duration_ms),
       "num",
@@ -113,7 +121,7 @@ export function replayEntry(replay: Replay, labels: Labels, terms: string[]) {
 
   let detail: HTMLElement | undefined;
   const setOpen = (open: boolean) => {
-    if (open) detail ??= replayDetail(replay, labels, showAccess);
+    if (open) detail ??= replayDetail(replay, shown, showAccess);
     if (open) entry.append(detail!);
     else detail?.remove();
     toggle.setAttribute("aria-expanded", String(open));
@@ -176,11 +184,7 @@ function playerNames(players: ReplayPlayer[], terms: string[]) {
   );
 }
 
-function replayDetail(
-  replay: Replay,
-  labels: Labels,
-  accessChanged: () => void,
-) {
+function replayDetail(replay: Replay, shown: Shown, accessChanged: () => void) {
   const sections = [
     ...(replay.state_detail
       ? [text(replay.state_detail, replay.state === "failed" ? "bad" : "dim")]
@@ -190,7 +194,11 @@ function replayDetail(
           el(
             "div",
             { className: "replay-match" },
-            el("div", { className: "replay-teams" }, ...teams(replay.players)),
+            el(
+              "div",
+              { className: "replay-teams" },
+              ...teams(replay.players, shown.staff),
+            ),
             timeline(replay),
           ),
         ]
@@ -200,11 +208,11 @@ function replayDetail(
     "div",
     { className: "row-detail" },
     ...sections,
-    footer(replay, labels, accessChanged),
+    footer(replay, shown, accessChanged),
   );
 }
 
-function teams(players: ReplayPlayer[]) {
+function teams(players: ReplayPlayer[], staff: boolean) {
   const byTeam = Map.groupBy(players, ({ team }) => team);
   return [...byTeam]
     .sort(([a], [b]) => teamOrder(a) - teamOrder(b))
@@ -222,12 +230,12 @@ function teams(players: ReplayPlayer[]) {
             Object.assign(text(short, "num dim"), { title: long }),
           ),
         ),
-        ...members.map(playerRow),
+        ...members.map((player) => playerRow(player, staff)),
       );
     });
 }
 
-function playerRow(player: ReplayPlayer) {
+function playerRow(player: ReplayPlayer, staff: boolean) {
   const name = player.username ?? UNKNOWN_NAME;
   const face = player.unidentified
     ? text("?", "face")
@@ -242,10 +250,12 @@ function playerRow(player: ReplayPlayer) {
   face.ariaHidden = "true";
   const who = player.unidentified
     ? el("span", {}, name, text(" [NICK]", "dim"))
-    : refLink(
-        { kind: "player", uuid: player.uuid },
-        { discord: {}, minecraft: { [player.uuid]: name } },
-      );
+    : staff
+      ? refLink(
+          { kind: "player", uuid: player.uuid },
+          { discord: {}, minecraft: { [player.uuid]: name } },
+        )
+      : text(name);
   return el(
     "div",
     { className: "replay-player" },
@@ -310,18 +320,29 @@ function momentUrl({ watch_url }: Replay, at: number) {
   return url.href;
 }
 
-function footer(replay: Replay, labels: Labels, accessChanged: () => void) {
-  const requester =
-    replay.requested_by === URCHIN
-      ? "Urchin"
-      : refLink(
-          { kind: "account", discord_id: replay.requested_by, member_id: null },
-          labels,
-        );
+function requester(id: string, labels: Labels) {
+  if (id === URCHIN) return "Urchin";
+  return refLink({ kind: "account", discord_id: id, member_id: null }, labels);
+}
+
+function footer(
+  replay: Replay,
+  { labels, staff }: Shown,
+  accessChanged: () => void,
+) {
   const facts = el(
     "div",
     { className: "meta" },
-    el("span", {}, "Requested by ", requester),
+    ...(replay.requested_by === null
+      ? []
+      : [
+          el(
+            "span",
+            {},
+            "Requested by ",
+            requester(replay.requested_by, labels),
+          ),
+        ]),
     ...(replay.reviewed ? [text("Cited in a tag review")] : []),
     ...(replay.size_bytes === null
       ? []
@@ -362,8 +383,9 @@ function footer(replay: Replay, labels: Labels, accessChanged: () => void) {
       problem,
       copyButton("Copy ID", () => replay.replay_id),
       ...(replay.state === "ready"
-        ? [copyButton("Copy Link", () => replay.watch_url), access]
+        ? [copyButton("Copy Link", () => replay.watch_url)]
         : []),
+      ...(replay.state === "ready" && staff ? [access] : []),
     ),
   );
 }

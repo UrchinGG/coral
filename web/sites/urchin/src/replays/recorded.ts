@@ -22,10 +22,12 @@ interface RecordedReplay {
 
 const TYPING_DELAY_MS = 250;
 
-/** bindRecorded lists the recordings on Urchin for staff, who may open every one of them. */
+/** bindRecorded lists every recording on Urchin for staff, and for others the ones they submitted. */
 export const bindRecorded = async () => {
   const viewer = await account();
-  if (!viewer?.rank) return;
+  if (!viewer) return;
+  const section = $("#recorded");
+  if (!viewer.rank) $("#recorded-title").textContent = "Your Replays";
   const search = $<HTMLInputElement>("#recorded-search");
   const status = $("#recorded-status");
   let latest = 0;
@@ -45,6 +47,7 @@ export const bindRecorded = async () => {
         ...replays.map((replay) => h("li", {}, entry(replay, terms))),
       );
       status.textContent = replays.length ? "" : "No replay matches.";
+      if (viewer.rank || replays.length) section.hidden = false;
     } catch (error) {
       console.warn(error);
       if (current === latest)
@@ -57,7 +60,7 @@ export const bindRecorded = async () => {
     clearTimeout(typing);
     typing = setTimeout(show, TYPING_DELAY_MS);
   });
-  $("#recorded").hidden = false;
+  section.hidden = !viewer.rank;
   await show();
 };
 

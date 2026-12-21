@@ -62,5 +62,5 @@ others are private to staff, their requester and holders of the keyed link in `w
 
 After each recording the service reads the file back and stores a summary of the game: its map, mode, time,
 players and their kills, and the beds and final kills. Staff search those at `urchin.gg/dashboard/urchin/replays`
-and in the viewer's Library. On start it also summarizes recordings that have none. To summarize everything
+and in the viewer's Library; anyone else signed in finds the replays they submitted there. On start it also summarizes recordings that have none. To summarize everything
 again after changing what is read, add a migration that sets `summarized_at` to `NULL`.

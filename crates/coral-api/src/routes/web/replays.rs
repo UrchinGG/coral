@@ -84,17 +84,16 @@ impl From<LibraryReplay> for ListedReplay {
     }
 }
 
-/// The recordings last played that match a search, for staff to open in the viewer.
+/// The recordings last played that match a search: every one for staff, for others those they submitted.
 pub async fn list(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Vec<ListedReplay>>, ApiError> {
     let user = signed_in(&state, &headers).await?;
-    if !is_staff(&state, user.discord_id).await? {
-        return Err(ApiError::Forbidden("Only staff can list replays".into()));
-    }
+    let staff = is_staff(&state, user.discord_id).await?;
     let filter = ReplayFilter {
+        submitted_by: (!staff).then_some(user.discord_id),
         state: Some(READY.to_owned()),
         ..ReplayFilter::searching(&query.q)
     };

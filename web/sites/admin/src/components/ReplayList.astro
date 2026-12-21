@@ -217,6 +217,7 @@
     type Replay,
     type TagLabel,
   } from "@/lib/replays";
+  import { can, session } from "@/lib/session";
   import { moment } from "@/lib/time";
 
   interface Page {
@@ -249,7 +250,9 @@
     value: state,
     label: titleCase(state),
   }));
-  const READY = STATES[0];
+  const staff = can(await session(), "staff");
+  /** Staff start from what can be watched; others see everything they submitted. */
+  const FIRST_STATE = staff ? STATES[0] : undefined;
 
   const root = document.getElementById("replay-list")!;
   const part = <T extends HTMLElement>(name: string) =>
@@ -271,6 +274,17 @@
     const value = at.toISOString();
     return { value, label: moment(value) };
   }
+
+  const requestedBy = (facets: Facets): Filter => ({
+    key: "by",
+    label: "Requested By",
+    values: () =>
+      facets.requesters.map((id) => ({
+        value: id,
+        label: id === URCHIN ? "Urchin" : (facets.labels.discord[id] ?? id),
+      })),
+    params: (requested_by) => ({ requested_by }),
+  });
 
   const filtersOf = (facets: Facets): Filter[] => [
     {
@@ -332,16 +346,7 @@
       parse: parseMinutes,
       params: (max_minutes) => ({ max_minutes }),
     },
-    {
-      key: "by",
-      label: "Requested By",
-      values: () =>
-        facets.requesters.map((id) => ({
-          value: id,
-          label: id === URCHIN ? "Urchin" : (facets.labels.discord[id] ?? id),
-        })),
-      params: (requested_by) => ({ requested_by }),
-    },
+    ...(staff ? [requestedBy(facets)] : []),
     {
       key: "source",
       label: "Source",
@@ -399,14 +404,16 @@
       const page = await load<Page>(`/recorder/replays?${query}`);
       if (mine !== generation) return;
       const entries = page.items.map((replay) =>
-        replayEntry(replay, page.labels, terms),
+        replayEntry(replay, { labels: page.labels, terms, staff }),
       );
       if (reset) part("rows").replaceChildren(...entries);
       else part("rows").append(...entries);
       cursor = page.next_cursor;
       part("status").textContent = part("rows").children.length
         ? ""
-        : "No replay matches these filters.";
+        : query.size || staff
+          ? "No replay matches these filters."
+          : "You haven't submitted any replays yet.";
     } catch (error) {
       if (mine !== generation) return;
       part("status").textContent = (error as Error).message;
@@ -419,9 +426,9 @@
     if (state.q) query.set("q", state.q);
     if (state.range && state.range !== ALL) query.set("range", state.range);
     for (const [key, pick] of Object.entries(state.picks))
-      if (key !== "state" || pick.value !== READY.value)
+      if (key !== "state" || pick.value !== FIRST_STATE?.value)
         query.set(key, pick.value);
-    if (!state.picks.state) query.set("state", ALL);
+    if (FIRST_STATE && !state.picks.state) query.set("state", ALL);
     history.replaceState(
       null,
       "",
@@ -434,7 +441,7 @@
     state.q = query.get("q") ?? "";
     const range = query.get("range");
     if (TIME_RANGES.some(([key]) => key === range)) state.range = range;
-    if (!query.has("state")) state.picks.state = READY;
+    if (FIRST_STATE && !query.has("state")) state.picks.state = FIRST_STATE;
     for (const { key, values, parse } of filters) {
       const value = query.get(key);
       if (!value) continue;

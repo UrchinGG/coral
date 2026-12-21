@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use axum::routing::get;
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use chrono::{DateTime, Utc};
 use database::{
     BlacklistRepository, GameMode, LibraryReplay, ReplayFilter, ReplayLibrary, ReplayMoment,
@@ -12,8 +12,10 @@ use database::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::auth::AdminActor;
 use crate::error::{AdminError, Context};
 use crate::names::LabelRequest;
+use crate::permissions::Permission;
 use crate::players::TagLabel;
 use crate::query::Cursor;
 use crate::refs::Labels;
@@ -56,8 +58,9 @@ struct ReplayList {
 #[derive(Serialize)]
 struct ReplayView {
     replay_id: Uuid,
-    #[serde(serialize_with = "serde_id::discord_id")]
-    requested_by: i64,
+    /// Only staff see who requested a replay.
+    #[serde(serialize_with = "serde_id::discord_id_opt")]
+    requested_by: Option<i64>,
     reviewed: bool,
     public: bool,
     watch_url: String,
@@ -98,8 +101,10 @@ pub fn router() -> Router<AppState> {
         .route("/facets", get(facets))
 }
 
+/// Every recording for staff; for anyone else, the ones they submitted.
 async fn list_replays(
     State(state): State<AppState>,
+    Extension(actor): Extension<AdminActor>,
     params: Result<Query<ReplayParams>, QueryRejection>,
 ) -> Result<Json<ReplayList>, AdminError> {
     let Query(params) = params?;
@@ -108,12 +113,14 @@ async fn list_replays(
         replay_id: cursor.request_id,
     });
     let page = ReplayLibrary::new(state.db.pool())
-        .page(params.into_filter()?, after, PAGE)
+        .page(params.into_filter(&actor)?, after, PAGE)
         .await
         .context("list the recorded replays")?;
+    let staff = actor.can(Permission::Staff);
     let requesters = page
         .replays
         .iter()
+        .filter(|_| staff)
         .map(|replay| replay.recording.requested_by);
     let (tags, labels) = tokio::try_join!(
         active_tags(&state, &page.replays),
@@ -126,18 +133,24 @@ async fn list_replays(
         items: page
             .replays
             .into_iter()
-            .map(|replay| ReplayView::new(replay, &tags))
+            .map(|replay| ReplayView::new(replay, &tags, staff))
             .collect(),
         labels,
     }))
 }
 
 /// What the replays can be filtered by.
-async fn facets(State(state): State<AppState>) -> Result<Json<Facets>, AdminError> {
-    let facets = ReplayLibrary::new(state.db.pool())
-        .facets()
+async fn facets(
+    State(state): State<AppState>,
+    Extension(actor): Extension<AdminActor>,
+) -> Result<Json<Facets>, AdminError> {
+    let mut facets = ReplayLibrary::new(state.db.pool())
+        .facets(only_submitted_by(&actor))
         .await
         .context("list what replays can be filtered by")?;
+    if !actor.can(Permission::Staff) {
+        facets.requesters.clear();
+    }
     Ok(Json(Facets {
         maps: facets.maps,
         modes: facets.modes,
@@ -148,6 +161,10 @@ async fn facets(State(state): State<AppState>) -> Result<Json<Facets>, AdminErro
             .collect(),
         labels: requester_names(&state, facets.requesters).await?,
     }))
+}
+
+fn only_submitted_by(actor: &AdminActor) -> Option<i64> {
+    (!actor.can(Permission::Staff)).then_some(actor.discord_id)
 }
 
 async fn active_tags(
@@ -189,7 +206,7 @@ async fn requester_names(state: &AppState, requesters: Vec<i64>) -> Result<Label
 }
 
 impl ReplayParams {
-    fn into_filter(self) -> Result<ReplayFilter, AdminError> {
+    fn into_filter(self, actor: &AdminActor) -> Result<ReplayFilter, AdminError> {
         if let Some(state) = self
             .state
             .as_deref()
@@ -199,8 +216,10 @@ impl ReplayParams {
                 "{state:?} is not a recording state"
             )));
         }
+        let submitted_by = only_submitted_by(actor);
         let requested_by = self
             .requested_by
+            .filter(|_| submitted_by.is_none())
             .map(|raw| {
                 raw.parse::<i64>()
                     .map_err(|_| AdminError::BadRequest(format!("{raw:?} is not a Discord id")))
@@ -220,6 +239,7 @@ impl ReplayParams {
                 _ => TaggedWith::Tag(tag),
             }),
             requested_by,
+            submitted_by,
             reviewed: self.reviewed,
             public: self.public,
             state: self.state,
@@ -229,11 +249,11 @@ impl ReplayParams {
 }
 
 impl ReplayView {
-    fn new(replay: LibraryReplay, tags: &ActiveTags) -> Self {
+    fn new(replay: LibraryReplay, tags: &ActiveTags, staff: bool) -> Self {
         let recording = replay.recording;
         ReplayView {
             replay_id: recording.replay_id,
-            requested_by: recording.requested_by,
+            requested_by: staff.then_some(recording.requested_by),
             reviewed: replay.reviewed,
             public: recording.public,
             watch_url: recording.watch_url(),
@@ -263,7 +283,18 @@ impl ReplayView {
 
 #[cfg(test)]
 mod tests {
+    use database::AccessRank;
+
     use super::*;
+
+    const MEMBER: i64 = 7;
+
+    fn actor(rank: AccessRank) -> AdminActor {
+        AdminActor {
+            discord_id: MEMBER,
+            rank,
+        }
+    }
 
     #[test]
     fn parameters_become_a_filter() {
@@ -276,13 +307,26 @@ mod tests {
             state: Some("ready".into()),
             ..ReplayParams::default()
         }
-        .into_filter()
+        .into_filter(&actor(AccessRank::Helper))
         .unwrap();
         assert_eq!(filter.terms, ["sadfish", "speedway"]);
         assert_eq!(filter.min_duration_ms, Some(300_000));
         assert_eq!(filter.max_duration_ms, Some(i32::MAX));
         assert_eq!(filter.tagged, Some(TaggedWith::AnyTag));
         assert_eq!(filter.requested_by, Some(354_598_337_325_826_048));
+        assert_eq!(filter.submitted_by, None);
+    }
+
+    #[test]
+    fn a_member_only_ever_finds_what_they_submitted() {
+        let filter = ReplayParams {
+            requested_by: Some("354598337325826048".into()),
+            ..ReplayParams::default()
+        }
+        .into_filter(&actor(AccessRank::Default))
+        .unwrap();
+        assert_eq!(filter.submitted_by, Some(MEMBER));
+        assert_eq!(filter.requested_by, None);
     }
 
     #[test]
@@ -291,11 +335,11 @@ mod tests {
             state: Some("lost".into()),
             ..ReplayParams::default()
         };
-        assert!(state.into_filter().is_err());
+        assert!(state.into_filter(&actor(AccessRank::Helper)).is_err());
         let requester = ReplayParams {
             requested_by: Some("aiden".into()),
             ..ReplayParams::default()
         };
-        assert!(requester.into_filter().is_err());
+        assert!(requester.into_filter(&actor(AccessRank::Helper)).is_err());
     }
 }

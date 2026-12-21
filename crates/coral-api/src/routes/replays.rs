@@ -568,7 +568,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_staff_can_list_the_recorded_replays() {
+    async fn staff_list_every_recorded_replay_and_others_their_own() {
         let Some(api) = api().await else {
             return;
         };
@@ -586,8 +586,9 @@ mod tests {
             }],
             ..ReplaySummary::default()
         };
+        let requester = api.person(AccessRank::Default).await;
         for replay in [ready, waiting] {
-            recordings.enqueue(replay, TAGGER, false).await.unwrap();
+            recordings.enqueue(replay, requester, false).await.unwrap();
             ReplayLibrary::new(pool)
                 .store_summary(replay, &summary)
                 .await
@@ -598,16 +599,21 @@ mod tests {
 
         assert_eq!(api.signed_in_get(&uri, None).await.0, 401);
         let member = api.person(AccessRank::Default).await;
-        assert_eq!(api.signed_in_get(&uri, Some(member)).await.0, 403);
-        let helper = api.person(AccessRank::Helper).await;
-        let (status, listed) = api.signed_in_get(&uri, Some(helper)).await;
-        assert_eq!(status, 200);
-        assert_eq!(listed.as_array().unwrap().len(), 1);
-        assert_eq!(listed[0]["replay_id"], ready.to_string());
         assert_eq!(
-            listed[0]["players"],
-            json!([{ "username": "SadFish", "team": "Red" }])
+            api.signed_in_get(&uri, Some(member)).await,
+            (200, json!([]))
         );
+        let helper = api.person(AccessRank::Helper).await;
+        for viewer in [helper, requester] {
+            let (status, listed) = api.signed_in_get(&uri, Some(viewer)).await;
+            assert_eq!(status, 200);
+            assert_eq!(listed.as_array().unwrap().len(), 1);
+            assert_eq!(listed[0]["replay_id"], ready.to_string());
+            assert_eq!(
+                listed[0]["players"],
+                json!([{ "username": "SadFish", "team": "Red" }])
+            );
+        }
 
         sqlx::query("DELETE FROM replay_recordings WHERE replay_id = ANY($1)")
             .bind([ready, waiting])
