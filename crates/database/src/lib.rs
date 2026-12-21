@@ -21,6 +21,7 @@ mod periods;
 mod plugin_registry;
 mod pool;
 mod recorder;
+mod replay_library;
 mod replay_recordings;
 mod review_guide;
 mod review_rules;
@@ -69,6 +70,10 @@ pub use plugin_registry::{
 };
 pub use pool::{Database, PoolSettings};
 pub use recorder::{RecorderAccount, RecorderProxy, RecorderRepository, RecorderState};
+pub use replay_library::{
+    GameMode, LibraryReplay, MomentKind, ReplayFacets, ReplayFilter, ReplayLibrary, ReplayMoment,
+    ReplayPage, ReplayPlayer, ReplayPosition, ReplaySummary, TaggedWith,
+};
 pub use replay_recordings::{ReplayRecording, ReplayRecordingRepository, suspect_watch_url};
 pub use review_guide::{ReviewGuideConfig, ReviewGuideRepository};
 pub use review_rules::{ReviewRules, ReviewRulesRepository};

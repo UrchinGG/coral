@@ -28,26 +28,12 @@ const CORAL_SERVICES: i64 = 0;
 pub struct ReplayRequest {
     /// A Hypixel replay ID, or the `/replay <id>` command it came in.
     pub replay: String,
-    /// Lets anyone watch the recording on urchin.gg. Only applies to a replay not submitted before.
-    #[serde(default)]
-    pub public: bool,
-}
-
-#[derive(Deserialize, ToSchema)]
-pub struct ReplayAccessRequest {
-    /// Whether anyone may watch the recording on urchin.gg without the key in its link.
-    pub public: Option<bool>,
-    /// Replaces the key in a private recording's `watch_url`, so links handed out before stop working.
-    #[serde(default)]
-    pub reset_watch_link: bool,
 }
 
 #[derive(Serialize, ToSchema)]
 pub struct ReplayRecordingResponse {
     pub replay_id: String,
-    /// Whether anyone may watch the recording on urchin.gg.
-    pub public: bool,
-    /// Opens the recording in the Urchin viewer. A private recording's link carries a key: anyone holding the link can watch.
+    /// Opens the recording in the Urchin viewer. Anyone with the link can watch.
     pub watch_url: String,
     /// `queued`, `recording`, `ready` or `failed`.
     pub state: String,
@@ -89,17 +75,10 @@ impl<S: Send + Sync> FromRequestParts<S> for ReplayCaller {
     }
 }
 
-impl ReplayCaller {
-    fn manages(&self, recording: &ReplayRecording) -> bool {
-        self.requested_by == CORAL_SERVICES || self.requested_by == recording.requested_by
-    }
-}
-
 impl From<ReplayRecording> for ReplayRecordingResponse {
     fn from(recording: ReplayRecording) -> Self {
         ReplayRecordingResponse {
             replay_id: recording.replay_id.to_string(),
-            public: recording.public,
             watch_url: recording.watch_url(),
             state: recording.state,
             detail: recording.state_detail,
@@ -114,10 +93,7 @@ impl From<ReplayRecording> for ReplayRecordingResponse {
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/replays", post(submit_replay))
-        .route(
-            "/replays/{replay_id}",
-            get(replay_status).patch(set_replay_access),
-        )
+        .route("/replays/{replay_id}", get(replay_status))
         .route("/replays/{replay_id}/download", get(download_replay))
 }
 
@@ -143,9 +119,7 @@ pub async fn submit_replay(
         .and_then(|replay| Uuid::parse_str(&replay.id).ok())
         .ok_or_else(|| ApiError::BadRequest("replay must be a Hypixel replay ID".into()))?;
     let recordings = ReplayRecordingRepository::new(state.db.pool());
-    recordings
-        .enqueue(replay_id, caller.requested_by, request.public)
-        .await?;
+    recordings.enqueue(replay_id, caller.requested_by).await?;
     Ok(Json(recording(&state, replay_id).await?.into()))
 }
 
@@ -167,41 +141,6 @@ pub async fn replay_status(
     _caller: ReplayCaller,
     Path(replay_id): Path<Uuid>,
 ) -> Result<Json<ReplayRecordingResponse>, ApiError> {
-    Ok(Json(recording(&state, replay_id).await?.into()))
-}
-
-#[utoipa::path(
-    patch,
-    path = "/v3/replays/{replay_id}",
-    description = "Changes who may watch a recording you submitted on urchin.gg: make it public or private, or replace the key in its private `watch_url`. A replay cited in a published tag review is always made public. Requires the `Replays` permission.",
-    params(("replay_id" = String, Path, description = "Hypixel replay ID")),
-    request_body = ReplayAccessRequest,
-    responses(
-        (status = 200, description = "The replay's recording", body = ReplayRecordingResponse),
-        (status = 403, description = "Missing the Replays permission, or submitted by someone else", body = ErrorResponse),
-        (status = 404, description = "Never submitted", body = ErrorResponse),
-    ),
-    tag = "Replays",
-    security(("api_key" = []))
-)]
-pub async fn set_replay_access(
-    State(state): State<AppState>,
-    caller: ReplayCaller,
-    Path(replay_id): Path<Uuid>,
-    Json(request): Json<ReplayAccessRequest>,
-) -> Result<Json<ReplayRecordingResponse>, ApiError> {
-    if !caller.manages(&recording(&state, replay_id).await?) {
-        return Err(ApiError::Forbidden(
-            "only the key that submitted a replay may change its access".into(),
-        ));
-    }
-    let recordings = ReplayRecordingRepository::new(state.db.pool());
-    if let Some(public) = request.public {
-        recordings.set_public(replay_id, public).await?;
-    }
-    if request.reset_watch_link {
-        recordings.reset_share_key(replay_id).await?;
-    }
     Ok(Json(recording(&state, replay_id).await?.into()))
 }
 
@@ -276,7 +215,11 @@ mod tests {
     use axum::http::{Method, Request};
     use clients::MojangClient;
     use coral_redis::RedisPool;
-    use database::{BlacklistRepository, Database, MemberRepository};
+    use coral_redis::web_session::{self, WebUser};
+    use database::{
+        AccessRank, BlacklistRepository, Database, MemberRepository, ReplayLibrary, ReplayPlayer,
+        ReplaySummary,
+    };
     use serde_json::{Value, json};
     use tower::ServiceExt;
 
@@ -355,6 +298,42 @@ mod tests {
             api_key
         }
 
+        async fn person(&self, rank: AccessRank) -> i64 {
+            let discord_id = 880_000_000_000_000_000 + i64::from(Uuid::new_v4().as_fields().1);
+            let member = MemberRepository::new(self.state.db.pool())
+                .create(discord_id)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE members SET access_level = $2 WHERE id = $1")
+                .bind(member.id)
+                .bind(rank.to_level())
+                .execute(self.state.db.pool())
+                .await
+                .unwrap();
+            discord_id
+        }
+
+        async fn signed_in_get(&self, uri: &str, discord_id: Option<i64>) -> (u16, Value) {
+            let mut request = Request::builder().uri(uri);
+            if let Some(discord_id) = discord_id {
+                let user = WebUser {
+                    discord_id,
+                    name: "Staff".into(),
+                    username: "staff".into(),
+                    avatar: String::new(),
+                };
+                let token = web_session::start(&self.state.redis, &user).await.unwrap();
+                request = request.header("Cookie", format!("{}={token}", web_session::COOKIE));
+            }
+            let request = request.body(Body::empty()).unwrap();
+            let response = self.router.clone().oneshot(request).await.unwrap();
+            let status = response.status().as_u16();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap())
+        }
+
         async fn site_tags(&self, replay_id: Uuid) -> (u16, Value) {
             let request = Request::builder()
                 .uri(format!("/me/replays/{replay_id}/tags"))
@@ -372,14 +351,6 @@ mod tests {
     fn state_of(body: &[u8]) -> String {
         let recording: Value = serde_json::from_slice(body).unwrap();
         recording["state"].as_str().unwrap_or_default().to_owned()
-    }
-
-    fn watch_url_of(body: &[u8]) -> String {
-        let recording: Value = serde_json::from_slice(body).unwrap();
-        recording["watch_url"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned()
     }
 
     #[tokio::test]
@@ -421,32 +392,11 @@ mod tests {
             404
         );
 
-        let other = api.developer(permissions::REPLAYS).await;
-        let open = json!({ "public": true, "reset_watch_link": true });
-        assert_eq!(
-            api.call(Method::PATCH, &status_uri, &other, open.clone())
-                .await
-                .0,
-            403
-        );
-        let private_link = watch_url_of(
-            &api.call(Method::GET, &status_uri, &key, Value::Null)
-                .await
-                .1,
-        );
-        assert!(private_link.contains("&key="));
         let site_uri = format!("/me/replays/{replay_id}");
-        let key_query = private_link.split_once('&').unwrap().1;
-        let api = &api;
-        let site =
-            |uri: String| async move { api.call(Method::GET, &uri, "", Value::Null).await.0 };
-        assert_eq!(site(site_uri.clone()).await, 401);
-        assert_eq!(site(format!("{site_uri}?key=wrong")).await, 401);
-        assert_eq!(site(format!("{site_uri}?{key_query}")).await, 200);
-        let (status, body) = api.call(Method::PATCH, &status_uri, &key, open).await;
-        assert_eq!(status, 200);
-        assert!(!watch_url_of(&body).contains("key="));
-        assert_eq!(site(site_uri.clone()).await, 200);
+        for signed_out in [site_uri.clone(), format!("{site_uri}?key=from-an-old-link")] {
+            let watched = api.call(Method::GET, &signed_out, "", Value::Null);
+            assert_eq!(watched.await.0, 200);
+        }
 
         std::fs::write(directory.join(format!("{replay_id}.mcpr")), ARCHIVE).unwrap();
         ReplayRecordingRepository::new(api.state.db.pool())
@@ -471,17 +421,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_watchable_recording_shows_its_players_tags() {
+    async fn a_recording_shows_its_players_tags() {
         let Some(api) = api().await else {
             return;
         };
         let recordings = ReplayRecordingRepository::new(api.state.db.pool());
-        let (public, private) = (Uuid::new_v4(), Uuid::new_v4());
+        let replay = Uuid::new_v4();
         let (named, hidden, untagged) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
         let players = [named, hidden, untagged].map(|player| player.simple().to_string());
-        recordings.enqueue(public, TAGGER, true).await.unwrap();
-        recordings.enqueue(private, TAGGER, false).await.unwrap();
-        recordings.set_players(public, &players).await.unwrap();
+        recordings.enqueue(replay, TAGGER).await.unwrap();
+        let summary = ReplaySummary {
+            players: players
+                .iter()
+                .map(|uuid| ReplayPlayer {
+                    uuid: uuid.clone(),
+                    ..ReplayPlayer::default()
+                })
+                .collect(),
+            ..ReplaySummary::default()
+        };
+        ReplayLibrary::new(api.state.db.pool())
+            .store_summary(replay, &summary)
+            .await
+            .unwrap();
         let blacklist = BlacklistRepository::new(api.state.db.pool());
         for (player, hide_author) in [(&players[0], false), (&players[1], true)] {
             blacklist
@@ -499,8 +461,7 @@ mod tests {
                 .unwrap();
         }
 
-        assert_eq!(api.site_tags(private).await.0, 401);
-        let (status, tags) = api.site_tags(public).await;
+        let (status, tags) = api.site_tags(replay).await;
         assert_eq!(status, 200);
         assert_eq!(tags.as_object().unwrap().len(), 2);
         assert_eq!(tags[&players[0]][0]["tag_type"], "sniper");
@@ -510,6 +471,61 @@ mod tests {
         sqlx::query("DELETE FROM player_events WHERE uuid = ANY($1)")
             .bind(&players[..2])
             .execute(api.state.db.pool())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn staff_list_every_recorded_replay_and_others_their_own() {
+        let Some(api) = api().await else {
+            return;
+        };
+        let pool = api.state.db.pool();
+        let map = format!("Map{}", Uuid::new_v4().simple());
+        let recordings = ReplayRecordingRepository::new(pool);
+        let (ready, waiting) = (Uuid::new_v4(), Uuid::new_v4());
+        let summary = ReplaySummary {
+            map: Some(map.clone()),
+            players: vec![ReplayPlayer {
+                uuid: Uuid::new_v4().simple().to_string(),
+                username: Some("SadFish".into()),
+                team: Some("Red".into()),
+                ..ReplayPlayer::default()
+            }],
+            ..ReplaySummary::default()
+        };
+        let requester = api.person(AccessRank::Default).await;
+        for replay in [ready, waiting] {
+            recordings.enqueue(replay, requester).await.unwrap();
+            ReplayLibrary::new(pool)
+                .store_summary(replay, &summary)
+                .await
+                .unwrap();
+        }
+        recordings.mark_ready(ready, 60_000, 1).await.unwrap();
+        let uri = format!("/me/replays?q={map}");
+
+        assert_eq!(api.signed_in_get(&uri, None).await.0, 401);
+        let member = api.person(AccessRank::Default).await;
+        assert_eq!(
+            api.signed_in_get(&uri, Some(member)).await,
+            (200, json!([]))
+        );
+        let helper = api.person(AccessRank::Helper).await;
+        for viewer in [helper, requester] {
+            let (status, listed) = api.signed_in_get(&uri, Some(viewer)).await;
+            assert_eq!(status, 200);
+            assert_eq!(listed.as_array().unwrap().len(), 1);
+            assert_eq!(listed[0]["replay_id"], ready.to_string());
+            assert_eq!(
+                listed[0]["players"],
+                json!([{ "username": "SadFish", "team": "Red" }])
+            );
+        }
+
+        sqlx::query("DELETE FROM replay_recordings WHERE replay_id = ANY($1)")
+            .bind([ready, waiting])
+            .execute(pool)
             .await
             .unwrap();
     }

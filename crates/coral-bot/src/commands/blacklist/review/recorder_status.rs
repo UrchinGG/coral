@@ -272,8 +272,6 @@ mod tests {
         ReplayRecording {
             replay_id,
             requested_by: 0,
-            public: true,
-            share_key: String::new(),
             state: state.to_owned(),
             state_detail: String::new(),
             account_id: None,

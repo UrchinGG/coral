@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 mod serve;
 mod splitting;
+mod summary;
 mod vault;
 
 const USAGE: &str = "usage:

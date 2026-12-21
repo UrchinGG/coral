@@ -6,6 +6,7 @@ COPY Cargo.toml ./
 COPY crates ./crates
 COPY migrations ./migrations
 COPY replay ./replay
+COPY web/sites/urchin/public/replay-assets/nick-skins.json ./web/sites/urchin/public/replay-assets/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/app/replay/target \

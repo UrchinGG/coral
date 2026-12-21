@@ -1,4 +1,3 @@
-import { signInUrl } from "@shared/account";
 import { download } from "./engine";
 import type { SourceLink } from "./link";
 
@@ -12,7 +11,7 @@ export interface Recording {
 type Waiting = (message: string, recording: Recording) => void;
 
 const POLL_MS = { queued: 5000, recording: 3000 };
-const SIGNED_OUT = 401;
+const NEVER_ASKED = 404;
 const WAITING: Record<string, string> = {
   queued: "Waiting for a free bot…",
   recording: "This replay is currently being recorded…",
@@ -20,23 +19,20 @@ const WAITING: Record<string, string> = {
 
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const refusal = (status: number) => {
-  if (status === SIGNED_OUT) location.replace(signInUrl());
-  return new Error(
-    status === 404
+const refusal = (status: number) =>
+  new Error(
+    status === NEVER_ASKED
       ? "Nobody has asked for this replay to be recorded."
-      : "This replay is private. Ask for its link.",
+      : `The replay could not be loaded (${status}).`,
   );
-};
 
-export const recordingSource = (id: string, key: string | null) => {
-  const access = key ? `?key=${encodeURIComponent(key)}` : "";
+export const recordingSource = (id: string) => {
   const address = `/me/replays/${encodeURIComponent(id)}`;
-  const link: SourceLink = key ? { id, key } : { id };
+  const link: SourceLink = { id };
 
   const ready = async (waiting: Waiting) => {
     for (;;) {
-      const response = await fetch(address + access);
+      const response = await fetch(address);
       if (!response.ok) throw refusal(response.status);
       const recording: Recording = await response.json();
       if (recording.state === "ready") return;
@@ -47,9 +43,7 @@ export const recordingSource = (id: string, key: string | null) => {
   };
 
   return (waiting: Waiting) => {
-    const fetched = ready(waiting).then(() =>
-      download(`${address}/download${access}`),
-    );
+    const fetched = ready(waiting).then(() => download(`${address}/download`));
     return {
       name: `${id}.mcpr`,
       link,

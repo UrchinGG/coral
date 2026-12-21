@@ -7,7 +7,6 @@ const params = new URLSearchParams(location.search);
 
 export const requested = {
   id: params.get("id"),
-  key: params.get("key"),
   time: params.has("time") ? Number(params.get("time")) || 0 : undefined,
   camera: CAMERAS.find(({ id }) => id === params.get("camera"))?.id,
   player: params.has("player") ? Number(params.get("player")) : undefined,

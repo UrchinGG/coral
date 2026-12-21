@@ -51,7 +51,7 @@ const cameras = matchMedia("(any-pointer: fine)").matches
   ? CAMERAS
   : CAMERAS.filter(({ id }) => id !== "fly");
 const requestedRecording = requested.id
-  ? recordingSource(requested.id, requested.key)
+  ? recordingSource(requested.id)
   : undefined;
 
 const run = async (viewer: Viewer) => {
