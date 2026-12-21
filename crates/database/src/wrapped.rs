@@ -5,6 +5,7 @@ use uuid::Uuid;
 use crate::ReviewRules;
 use crate::blacklist::{COUNTS_AS_NEW_TAG, tag_ends_sql};
 use crate::leaderboards::{AUTH, CALLER_LIMIT, DEVELOPER_KEY, PERSONAL_KEY};
+use crate::legacy_snapshots::convert_pending;
 
 pub const CHEATER_TAG_TYPES: [&str; 4] = [
     "sniper",
@@ -291,7 +292,7 @@ impl<'a> WrappedRepository<'a> {
     ) -> Result<Vec<(String, i64)>, sqlx::Error> {
         sqlx::query_as(
             "SELECT s.uuid, COUNT(*) FROM unnest($1::text[]) AS t(uuid)
-             JOIN player_history s ON s.uuid = t.uuid
+             JOIN player_history_with_legacy s ON s.uuid = t.uuid
              WHERE s.timestamp >= $2 AND s.timestamp < $3
                AND s.source IS DISTINCT FROM 'migration'
              GROUP BY s.uuid
@@ -339,6 +340,7 @@ impl<'a> WrappedRepository<'a> {
         &self,
         uuids: &[String],
     ) -> Result<Vec<(String, i64)>, sqlx::Error> {
+        convert_pending(self.pool, uuids).await?;
         sqlx::query_as(
             "SELECT uuid, (data->'stats'->'Bedwars'->>'Experience')::numeric::bigint
              FROM player_current

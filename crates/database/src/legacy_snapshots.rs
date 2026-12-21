@@ -1,5 +1,6 @@
 //! Moves the old forward-delta `player_snapshots` into `player_current` and the
-//! undo-delta `player_history`. Delete this with the old table once it is empty.
+//! undo-delta `player_history`. Delete this and the `player_history_with_legacy`
+//! view with the old table once it is empty.
 
 use crate::cache::{
     calculate_undo, deep_merge_mut, pack_undo, read_current, split_quests, unpack_undo,
@@ -61,16 +62,40 @@ pub async fn convert_legacy_snapshots(pool: &PgPool) -> Result<usize, sqlx::Erro
         };
         after = last.clone();
         for uuid in &uuids {
-            let mut tx = pool.begin().await?;
-            match convert_player(&mut tx, uuid).await {
-                Ok(()) => {
-                    tx.commit().await?;
-                    converted += 1;
-                }
-                Err(e) => tracing::warn!("could not convert the snapshots of {uuid}: {e}"),
+            if convert_one(pool, uuid).await? {
+                converted += 1;
             }
         }
         tracing::info!("converted {converted} players");
+    }
+}
+
+/// Moves those of `uuids` the background run has not reached yet, so a read
+/// of them never misses their old history or rows an old replica wrote since.
+pub(crate) async fn convert_pending(pool: &PgPool, uuids: &[String]) -> Result<(), sqlx::Error> {
+    let pending: Vec<String> =
+        sqlx::query_scalar("SELECT DISTINCT uuid FROM player_snapshots WHERE uuid = ANY($1)")
+            .bind(uuids)
+            .fetch_all(pool)
+            .await?;
+    for uuid in &pending {
+        convert_one(pool, uuid).await?;
+    }
+    Ok(())
+}
+
+/// Whether the player moved. One that fails is logged and left for the next run.
+async fn convert_one(pool: &PgPool, uuid: &str) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    match convert_player(&mut tx, uuid).await {
+        Ok(()) => {
+            tx.commit().await?;
+            Ok(true)
+        }
+        Err(e) => {
+            tracing::warn!("could not convert the snapshots of {uuid}: {e}");
+            Ok(false)
+        }
     }
 }
 
@@ -239,7 +264,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::CacheRepository;
+    use crate::{CacheRepository, SnapshotResult};
 
     async fn test_pool() -> Option<PgPool> {
         dotenvy::dotenv().ok();
@@ -520,6 +545,39 @@ mod tests {
             ]
         );
         assert_eq!(latest, Some(last));
+    }
+
+    #[tokio::test]
+    async fn a_player_not_yet_moved_reads_as_if_moved() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let uuid = fresh_uuid();
+        let name = format!("u{}", &uuid[uuid.len() - 12..]);
+        let stats = json!({"stats": {"wins": 1}});
+        write_legacy(
+            &pool,
+            &uuid,
+            vec![(day(1), "api", &name, true, stats.clone())],
+        )
+        .await;
+        let cache = CacheRepository::new(&pool);
+
+        let resolved = cache.resolve_uuid(&name).await.unwrap();
+        let username = cache.get_username(&uuid).await.unwrap();
+        let latest = cache.get_latest_snapshot(&uuid).await.unwrap();
+        let fetched = cache
+            .store_snapshot(&uuid, &json!({"stats": {"wins": 2}}), Some("api"), None)
+            .await
+            .unwrap();
+        let left = legacy_left(&pool, &uuid).await;
+        forget(&pool, &uuid).await;
+
+        assert_eq!(resolved.as_deref(), Some(uuid.as_str()));
+        assert_eq!(username.as_deref(), Some(name.as_str()));
+        assert_eq!(latest, Some(stats));
+        assert!(matches!(fetched, SnapshotResult::Stored { first: false }));
+        assert_eq!(left, 0);
     }
 
     #[tokio::test]

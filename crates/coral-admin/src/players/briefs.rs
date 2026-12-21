@@ -96,7 +96,7 @@ async fn player_briefs(db: &Database, players: &[Uuid]) -> Result<Vec<PlayerBrie
     let rows: Vec<BriefRow> = sqlx::query_as(
         "SELECT p.uuid::uuid AS player, tag.tag_type, owner.discord_id AS owner_discord,
                 owner.member_id AS owner_member,
-                (SELECT max(timestamp) FROM player_history s WHERE s.uuid = p.uuid) AS last_seen
+                (SELECT max(timestamp) FROM player_history_with_legacy s WHERE s.uuid = p.uuid) AS last_seen
          FROM unnest($1::text[]) AS p(uuid)
          LEFT JOIN LATERAL (
              SELECT tag_type FROM (

@@ -381,7 +381,7 @@ async fn latest_snapshot_names(
         "SELECT v.uuid, s.username
          FROM unnest($1::text[]) AS v(uuid)
          CROSS JOIN LATERAL (
-           SELECT username FROM player_history
+           SELECT username FROM player_history_with_legacy
            WHERE uuid = v.uuid AND username IS NOT NULL
            ORDER BY timestamp DESC
            LIMIT 1

@@ -1,3 +1,4 @@
+use crate::legacy_snapshots::convert_pending;
 use chrono::{DateTime, Utc};
 use futures_util::{StreamExt, TryStreamExt};
 use serde_json::{Map, Value};
@@ -54,7 +55,7 @@ impl<'a> CacheRepository<'a> {
         uuids: &[String],
     ) -> Result<std::collections::HashMap<String, String>, sqlx::Error> {
         let rows: Vec<(String, Option<String>)> = sqlx::query_as(
-            "SELECT DISTINCT ON (uuid) uuid, username FROM player_history
+            "SELECT DISTINCT ON (uuid) uuid, username FROM player_history_with_legacy
              WHERE uuid = ANY($1) AND username IS NOT NULL ORDER BY uuid, timestamp DESC",
         )
         .bind(uuids)
@@ -83,6 +84,7 @@ impl<'a> CacheRepository<'a> {
         source: Option<&str>,
         username: Option<&str>,
     ) -> Result<SnapshotResult, sqlx::Error> {
+        convert_pending(self.pool, &[uuid.to_owned()]).await?;
         let mut tx = self.pool.begin().await?;
         // The upsert row-locks the player until commit, so concurrent writes for
         // one player apply in order and their clock_timestamp()s stay ascending.
@@ -127,6 +129,7 @@ impl<'a> CacheRepository<'a> {
     }
 
     pub async fn get_latest_snapshot(&self, uuid: &str) -> Result<Option<Value>, sqlx::Error> {
+        convert_pending(self.pool, &[uuid.to_owned()]).await?;
         read_current(self.pool, uuid).await
     }
 
@@ -161,7 +164,7 @@ impl<'a> CacheRepository<'a> {
         after: Option<DateTime<Utc>>,
     ) -> Result<Vec<DateTime<Utc>>, sqlx::Error> {
         sqlx::query_as::<_, (DateTime<Utc>,)>(
-            "SELECT timestamp FROM player_history
+            "SELECT timestamp FROM player_history_with_legacy
              WHERE uuid = $1
                AND ($2::timestamptz IS NULL OR timestamp < $2)
                AND ($3::timestamptz IS NULL OR timestamp > $3)
@@ -191,7 +194,7 @@ impl<'a> CacheRepository<'a> {
     ) -> Result<Option<(DateTime<Utc>, Option<DateTime<Utc>>)>, sqlx::Error> {
         sqlx::query_as(
             "SELECT p.checked_at,
-                    (SELECT s.timestamp FROM player_history s
+                    (SELECT s.timestamp FROM player_history_with_legacy s
                       WHERE s.uuid = p.uuid ORDER BY s.timestamp DESC LIMIT 1)
              FROM players p WHERE p.uuid = $1 AND p.checked_at IS NOT NULL",
         )
@@ -205,7 +208,7 @@ impl<'a> CacheRepository<'a> {
         uuid: &str,
     ) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
         sqlx::query_as::<_, (DateTime<Utc>,)>(
-            "SELECT timestamp FROM player_history WHERE uuid = $1 AND source != 'migration'
+            "SELECT timestamp FROM player_history_with_legacy WHERE uuid = $1 AND source != 'migration'
              ORDER BY timestamp DESC LIMIT 1",
         )
         .bind(uuid)
@@ -216,7 +219,7 @@ impl<'a> CacheRepository<'a> {
 
     pub async fn resolve_uuid(&self, username: &str) -> Result<Option<String>, sqlx::Error> {
         sqlx::query_as::<_, (String,)>(
-            "SELECT uuid FROM player_history WHERE LOWER(username) = $1
+            "SELECT uuid FROM player_history_with_legacy WHERE LOWER(username) = $1
              ORDER BY timestamp DESC LIMIT 1",
         )
         .bind(username.to_lowercase())
@@ -229,6 +232,14 @@ impl<'a> CacheRepository<'a> {
         &self,
         discord_username: &str,
     ) -> Result<Vec<(String, String)>, sqlx::Error> {
+        let legacy: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT uuid FROM player_snapshots
+             WHERE is_baseline AND LOWER(data->'socialMedia'->'links'->>'DISCORD') = LOWER($1)",
+        )
+        .bind(discord_username)
+        .fetch_all(self.pool)
+        .await?;
+        convert_pending(self.pool, &legacy).await?;
         sqlx::query_as(
             "SELECT c.uuid, c.data->>'displayname' FROM player_current c
              WHERE LOWER(c.data->'socialMedia'->'links'->>'DISCORD') = LOWER($1)
@@ -241,7 +252,7 @@ impl<'a> CacheRepository<'a> {
 
     pub async fn get_username(&self, uuid: &str) -> Result<Option<String>, sqlx::Error> {
         sqlx::query_as::<_, (Option<String>,)>(
-            "SELECT username FROM player_history
+            "SELECT username FROM player_history_with_legacy
              WHERE uuid = $1 AND username IS NOT NULL
              ORDER BY timestamp DESC LIMIT 1",
         )

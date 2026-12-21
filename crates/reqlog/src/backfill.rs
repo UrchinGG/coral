@@ -329,7 +329,7 @@ async fn snapshot_holders(
 ) -> Result<HashMap<String, Uuid>, sqlx::Error> {
     let holders: Vec<SnapshotName> = sqlx::query_as(
         "SELECT DISTINCT ON (lower(username)) lower(username) AS name, uuid
-         FROM player_history
+         FROM player_history_with_legacy
          WHERE lower(username) = ANY($1)
          ORDER BY lower(username), timestamp DESC",
     )

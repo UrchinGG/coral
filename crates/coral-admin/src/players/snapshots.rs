@@ -188,7 +188,7 @@ async fn snapshot_rows(
     let (from, until) = month.map(SnapshotMonth::bounds).unzip();
     sqlx::query_as(
         "SELECT id, timestamp AS ts, source, false AS baseline, username
-         FROM player_history
+         FROM player_history_with_legacy
          WHERE uuid = $1
            AND ($2::timestamptz IS NULL OR timestamp >= $2)
            AND ($3::timestamptz IS NULL OR timestamp < $3)
