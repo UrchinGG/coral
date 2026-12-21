@@ -458,6 +458,7 @@ impl Service {
     ) -> Option<Option<RecordingFailure>> {
         let Assignment {
             replay_id,
+            claimed_at,
             stretch,
             segment,
             control,
@@ -487,7 +488,8 @@ impl Service {
         let failure = recording
             .as_ref()
             .map(|recording| recording.failure.clone());
-        self.splitting.finish(replay_id, stretch, recording);
+        self.splitting
+            .finish(replay_id, claimed_at, stretch, recording);
         self.splitting.hand_over();
         failure
     }
@@ -497,7 +499,7 @@ impl Service {
         if let Err(error) = self.finish_shared(&claimed, &rank).await {
             eprintln!("could not finish replay {replay_id}: {error}");
         }
-        self.splitting.close(replay_id);
+        self.splitting.close(&claimed);
     }
 
     async fn finish_shared(&self, claimed: &ReplayRecording, rank: &str) -> Outcome<()> {
@@ -506,16 +508,13 @@ impl Service {
             let changed = self.splitting.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            match self.splitting.progress(replay_id) {
+            match self.splitting.progress(claimed) {
                 Progress::Recording => drop(timeout(UNCLAIMED_FOR, changed).await),
                 Progress::Complete => break None,
                 Progress::Failed(failure) => break Some(failure),
             }
         };
-        let pieces = self
-            .splitting
-            .close(replay_id)
-            .filter(|_| failure.is_none());
+        let pieces = self.splitting.close(claimed).filter(|_| failure.is_none());
         let Some(pieces) = pieces else {
             let failure = failure.unwrap_or_else(|| {
                 RecordingFailure::new(FailureCode::RecordingTimeout, INCOMPLETE)
@@ -555,16 +554,24 @@ impl Service {
         recording: Recording,
     ) -> Outcome<()> {
         let queue = self.queue();
-        let replay_id = claimed.replay_id;
+        let (replay_id, claimed_at) = (claimed.replay_id, claimed.started_at);
         let Some(failure) = recording.failure else {
             let duration_ms = recording
                 .coverage
                 .map_or(0, |coverage| coverage.duration_ms);
+            // The file is shared by every claim of this replay, so an earlier claim must not
+            // overwrite what a later one already finished.
+            let current = queue.get(replay_id).await?;
+            if current.is_none_or(|row| row.started_at != claimed_at) {
+                return Ok(());
+            }
             let size_bytes = self.store(replay_id, recording).await?;
-            queue
-                .mark_ready(replay_id, duration_ms as i32, size_bytes as i64)
+            let marked = queue
+                .mark_ready(replay_id, claimed_at, duration_ms as i32, size_bytes as i64)
                 .await?;
-            self.store_players(replay_id).await;
+            if marked {
+                self.store_players(replay_id).await;
+            }
             return Ok(());
         };
         let top_rank = rank == HypixelRank::MvpPlusPlus.as_str();
@@ -572,15 +579,19 @@ impl Service {
         match (failure.kind(), retry) {
             (FailureKind::Rank, _) if !top_rank => {
                 queue
-                    .requeue(replay_id, &failure.message, 0.0, Some(rank))
+                    .requeue(replay_id, claimed_at, &failure.message, 0.0, Some(rank))
                     .await?
             }
             (FailureKind::Account | FailureKind::Transient, Some(delay)) => {
                 queue
-                    .requeue(replay_id, &failure.message, *delay, None)
+                    .requeue(replay_id, claimed_at, &failure.message, *delay, None)
                     .await?
             }
-            _ => queue.mark_failed(replay_id, &failure.message).await?,
+            _ => {
+                queue
+                    .mark_failed(replay_id, claimed_at, &failure.message)
+                    .await?
+            }
         }
         Ok(())
     }

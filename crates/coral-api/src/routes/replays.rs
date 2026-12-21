@@ -450,7 +450,7 @@ mod tests {
 
         std::fs::write(directory.join(format!("{replay_id}.mcpr")), ARCHIVE).unwrap();
         ReplayRecordingRepository::new(api.state.db.pool())
-            .mark_ready(replay_id, 714_000, ARCHIVE.len() as i64)
+            .mark_ready(replay_id, None, 714_000, ARCHIVE.len() as i64)
             .await
             .unwrap();
         let (status, body) = api
