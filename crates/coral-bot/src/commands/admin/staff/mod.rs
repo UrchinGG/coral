@@ -5,6 +5,7 @@ use database::MemberRepository;
 
 use crate::framework::{AccessRank, AccessRankExt, Data};
 
+pub mod evidence_backfill;
 pub mod mc_clients;
 pub mod tag_history;
 pub mod tag_sources;
@@ -15,6 +16,7 @@ pub const COMMAND_NAME: &str = "staff";
 pub fn register() -> CreateCommand<'static> {
     CreateCommand::new(COMMAND_NAME)
         .description("Staff tools")
+        .add_option(evidence_backfill::register())
         .add_option(mc_clients::register())
         .add_option(tag_history::register())
         .add_option(tag_sources::register())
@@ -26,6 +28,7 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, data: &Data) -> Re
         return Ok(());
     };
     match name {
+        evidence_backfill::SUBCOMMAND_NAME => evidence_backfill::run(ctx, command, data).await,
         mc_clients::SUBCOMMAND_NAME => mc_clients::run(ctx, command, data, options).await,
         tag_history::SUBCOMMAND_NAME => tag_history::run(ctx, command, data, options).await,
         tag_sources::SUBCOMMAND_NAME => tag_sources::run(ctx, command, data, options).await,

@@ -1621,6 +1621,15 @@ impl<'a> ReviewRepository<'a> {
         .await
     }
 
+    /// Ids of accepted reviews, most recently resolved first.
+    pub async fn accepted_ids(&self) -> Result<Vec<i64>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT id FROM review WHERE status = 'accepted' ORDER BY resolved_at DESC, id DESC",
+        )
+        .fetch_all(self.pool)
+        .await
+    }
+
     async fn status_error(&self, review_id: i64) -> ReviewError {
         match self.get(review_id).await {
             Ok(Some(review)) => ReviewError::WrongStatus(review.status),
