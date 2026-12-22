@@ -47,8 +47,8 @@ impl Outcome {
     }
 }
 
-pub const NEEDS_VALID_REPLAY: &str = "This review can't be accepted: Hypixel has no replay under \
-     the cited ID. Edit the review to add a valid replay.";
+pub const NEEDS_VALID_REPLAY: &str = "This review can't be accepted: its replay doesn't exist or \
+     expired before it was recorded. Edit the review to add a valid replay or a clip.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Resolution {

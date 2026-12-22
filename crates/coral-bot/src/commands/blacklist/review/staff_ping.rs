@@ -491,18 +491,18 @@ async fn live_evidence(data: &Data, review: &Review) -> Result<Vec<Evidence>> {
     Ok(repo.evidence(review.id, revision.revision).await?)
 }
 
-/// Whether every piece of evidence is a replay that does not exist.
+/// Whether every piece of evidence is a replay that no longer or never existed.
 pub async fn only_invalid_replays(data: &Data, evidence: &[Evidence]) -> Result<bool> {
     let cites_replay = evidence.iter().any(|e| e.kind == EvidenceKind::Replay);
     Ok(cites_replay && !has_evidence(data, evidence).await?)
 }
 
-/// The cited replays, leaving out any the recorder found not to exist.
+/// The cited replays that are recorded or can still be.
 async fn valid_replays(data: &Data, evidence: &[Evidence]) -> Result<Vec<PostReplay>> {
     let mut replays = cited_replays(evidence);
     let ids: Vec<Uuid> = replays.iter().map(|replay| replay.replay_id).collect();
     let missing = ReplayRecordingRepository::new(data.db.pool())
-        .not_found_among(&ids)
+        .invalid_among(&ids)
         .await?;
     replays.retain(|replay| !missing.contains(&replay.replay_id));
     Ok(replays)

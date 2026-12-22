@@ -197,7 +197,7 @@ pub async fn add_replays(
     Ok(conversion)
 }
 
-/// Whether the post holds a replay other than ones the recorder found not to exist.
+/// Whether the post holds a replay that is recorded or can still be.
 async fn has_valid_replay(data: &Data, thread_id: i64) -> Result<bool, OpError> {
     let ids: Vec<Uuid> = EvidencePostRepository::new(data.db.pool())
         .replays(thread_id)
@@ -206,7 +206,7 @@ async fn has_valid_replay(data: &Data, thread_id: i64) -> Result<bool, OpError> 
         .map(|replay| replay.replay_id)
         .collect();
     let missing = ReplayRecordingRepository::new(data.db.pool())
-        .not_found_among(&ids)
+        .invalid_among(&ids)
         .await?;
     Ok(ids.iter().any(|id| !missing.contains(id)))
 }
