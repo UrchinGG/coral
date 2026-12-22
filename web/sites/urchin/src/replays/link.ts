@@ -12,6 +12,7 @@ export const requested = {
   player: params.has("player") ? Number(params.get("player")) : undefined,
   chat: params.get("chat") === "1",
   autoplay: params.get("autoplay") === "1",
+  webGl: params.get("renderer") === "webgl",
   marks: (params.get("t") ?? "")
     .split(",")
     .filter(Boolean)

@@ -1,6 +1,7 @@
 import init, { Viewer } from "../viewer/pkg/replay_viewer.js";
 import { viewerWasm } from "../viewer/wasm";
 import { ASSETS, assetUrl } from "./assets";
+import { requested } from "./link";
 
 type Progress = (fraction: number | null) => void;
 type WebGpu = { requestAdapter(): Promise<unknown> };
@@ -41,6 +42,7 @@ const timer = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 const supportsWebGpu = async () => {
+  if (requested.webGl) return false;
   const gpu = (navigator as Navigator & { gpu?: WebGpu }).gpu;
   if (!gpu) return false;
   const adapter = gpu.requestAdapter().catch(() => null);

@@ -4,6 +4,7 @@ import { bindCanvas } from "./canvas";
 import { $, afterPaint, clock, h } from "./dom";
 import { fileSource, startViewer } from "./engine";
 import { EVENT_LABELS, feedText, involved, type GameEvent } from "./events";
+import { reopenWithWebGl, takeWebGpuFailure, watchWebGpu } from "./gpu";
 import { bindHud } from "./hud";
 import { bindKeys } from "./keys";
 import { bindLibrary } from "./library";
@@ -54,11 +55,15 @@ const requestedRecording = requested.id
   ? recordingSource(requested.id)
   : undefined;
 
+const requestedHref = location.href;
+let reopenHref = () => requestedHref;
+
 const run = async (viewer: Viewer) => {
   const stage = $("#stage");
   const help = $<HTMLDialogElement>("#help");
   const copy = $("#copy-moment");
   let session: Session | undefined;
+  let source: SourceLink | undefined;
   let opening = 0;
   let ticked = 0;
 
@@ -217,6 +222,7 @@ const run = async (viewer: Viewer) => {
       copy.hidden = !link;
       copy.onclick = link ? () => copyMoment(link) : null;
       keepSource(link);
+      source = link;
       stage.toggleAttribute("data-empty", false);
       library.setOpen(false);
       loading.progress(DECODED);
@@ -285,11 +291,17 @@ const run = async (viewer: Viewer) => {
   };
   requestAnimationFrame(frame);
 
+  const momentHref = () =>
+    source
+      ? momentLink(source, now(), viewer.camera, watched())
+      : location.href;
+
   const { time, camera, player, chat, autoplay } = requested;
   const match = requestedRecording ? await open(requestedRecording) : undefined;
   if (!match) {
     loading.done();
     library.setOpen(true);
+    reopenHref = momentHref;
     return open;
   }
   const suspect = match.players.find(({ suspect }) => suspect);
@@ -310,8 +322,13 @@ const run = async (viewer: Viewer) => {
   }
   if (chat) openChat();
   if (autoplay) viewer.toggle();
+  reopenHref = momentHref;
   return open;
 };
+
+watchWebGpu((reason) => reopenWithWebGl(reopenHref(), reason));
+const failure = takeWebGpuFailure();
+if (failure) toast(`WebGPU failed, so this is using WebGL: ${failure}`, 12000);
 
 const started = startViewer($<HTMLCanvasElement>("#view")).then(run);
 const library = bindLibrary((input) => started.then((open) => open(input)));
