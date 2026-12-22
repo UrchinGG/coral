@@ -1,16 +1,16 @@
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use blacklist::lookup as lookup_tag;
 use serenity::all::*;
 
 use database::{
     BlacklistRepository, ConfirmState, Evidence, EvidenceKind, EvidencePostRepository, PostReplay,
-    ReplayRecordingRepository, Review, ReviewGuideRepository, ReviewRepository,
+    PostStatus, ReplayRecordingRepository, Review, ReviewGuideRepository, ReviewRepository,
 };
 use uuid::Uuid;
 
-use super::super::evidence_post::confirm::{Reply, Target, confirm_flow};
+use super::super::evidence_post::confirm::{Reply, Target, confirm_flow, create_post};
 use super::super::evidence_post::convert::{Conversion, Credit};
-use super::super::evidence_post::{self, menu::add_sources, ops, render};
+use super::super::evidence_post::{self, media, menu::add_sources, ops, render};
 use super::REVIEW_TAGS;
 use super::publish::{rerender_post, set_forum_tags};
 use crate::commands::blacklist::tag::get_rank;
@@ -20,14 +20,25 @@ use crate::utils::discord_media::message_media;
 use crate::utils::resolve_username_or_fetch;
 
 const PROMPT: &str = "Accepted with evidence. Confirm or dismiss it on the post above.";
+const POST_FAILED: &str = "The evidence post could not be filled in.";
 const ALREADY_HANDLED: &str = "This tag was already confirmed or dismissed";
 const CONFIRMED_TAG: &str = "confirmed_cheater";
 
 enum PlayerState {
     Confirmed,
     Untagged,
-    HasPost,
     Ready,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyMedia {
+    Append,
+    IfEmpty,
+}
+
+struct Published {
+    thread_id: i64,
+    problems: Vec<String>,
 }
 
 pub async fn ping_if_evidence(ctx: &Context, data: &Data, review: &Review) -> bool {
@@ -64,12 +75,7 @@ pub async fn handle_click(
         return reply_error(ctx, component, ALREADY_HANDLED).await;
     }
     let uuid = evidence_post::normalize(&review.player_uuid);
-    let target = Target {
-        username: resolve_username_or_fetch(&uuid, data)
-            .await
-            .unwrap_or_else(|| uuid.clone()),
-        uuid,
-    };
+    let target = target(data, uuid).await;
     let state = player_state(data, &target.uuid).await?;
     let view = match confirm_flow(ctx, data, &target, None).await? {
         Reply::Error(message) => {
@@ -80,7 +86,7 @@ pub async fn handle_click(
     let face = Some(evidence_post::face_attachment(data, &target.uuid).await);
     match state {
         PlayerState::Untagged => reply(ctx, component, view, face).await,
-        PlayerState::Confirmed | PlayerState::HasPost => {
+        PlayerState::Confirmed => {
             reply(ctx, component, view, face).await?;
             settle(ctx, data, &review, ConfirmState::Closed(staff as i64)).await
         }
@@ -96,55 +102,39 @@ async fn finish(
     target: &Target,
     staff: u64,
 ) -> Result<()> {
-    let Some(post) = EvidencePostRepository::new(data.db.pool())
-        .canonical(&target.uuid)
-        .await?
-    else {
-        return reply_error(ctx, component, "The evidence post could not be found").await;
-    };
-    let evidence = live_evidence(data, review).await?;
-    let mut lines = Vec::new();
-    if evidence.iter().any(|e| e.kind == EvidenceKind::Media) {
-        let summary = match media_sources(ctx, review, &evidence).await {
-            Ok(sources) => {
-                add_sources(
-                    ctx,
-                    data,
-                    post.thread_id,
-                    &sources,
-                    staff,
-                    Credit::OriginalTagger,
-                )
-                .await
-            }
-            Err(message) => message,
-        };
-        lines.push(summary.lines().collect::<Vec<_>>().join(" "));
+    let published = publish(ctx, data, review, target, staff, CopyMedia::IfEmpty).await?;
+    let mut lines = published.problems;
+    let added = ops::confirm(
+        ctx,
+        data,
+        published.thread_id,
+        staff,
+        Credit::OriginalTagger,
+    );
+    match added.await {
+        Ok(Conversion::Failed(cause)) => {
+            lines.push(format!("The tag could not be confirmed. {cause}"))
+        }
+        Ok(_) => {}
+        Err(e) => lines.push(e.to_string()),
     }
-    let replays = recorded_replays(data, &evidence).await?;
-    if !replays.is_empty() {
-        let added = ops::add_replays(
-            ctx,
-            data,
-            post.thread_id,
-            &replays,
-            staff,
-            Credit::OriginalTagger,
-        );
-        lines.push(match added.await {
-            Ok(Conversion::Failed(cause)) => format!("The tag could not be confirmed. {cause}"),
-            Ok(_) => format!("Added {} recorded replay(s).", replays.len()),
-            Err(e) => e.to_string(),
-        });
-    }
-    if !is_confirmed(data, &target.uuid).await? {
+    let confirmed = is_confirmed(data, &target.uuid).await?;
+    if !confirmed {
         lines.push("The tag is not confirmed yet. Finish with Add Media on the post.".to_string());
     }
     let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
     let view = render::notice(
-        &format!("{} Evidence Post Created", confirmed_emote()),
+        &format!(
+            "{} {}",
+            confirmed_emote(),
+            if confirmed {
+                "Tag Confirmed"
+            } else {
+                "Evidence Post"
+            }
+        ),
         &target.username,
-        Some(&evidence_post::thread_link(data, post.thread_id)),
+        Some(&evidence_post::thread_link(data, published.thread_id)),
         &lines,
     );
     let face = Some(evidence_post::face_attachment(data, &target.uuid).await);
@@ -174,7 +164,21 @@ pub async fn handle_dismiss(
     let Some(review) = ReviewRepository::new(data.db.pool()).get(review_id).await? else {
         return Ok(());
     };
-    settle(ctx, data, &review, ConfirmState::Dismissed(staff as i64)).await
+    settle(ctx, data, &review, ConfirmState::Dismissed(staff as i64)).await?;
+    // Accepting the review already made the post; this covers it having failed then.
+    let uuid = evidence_post::normalize(&review.player_uuid);
+    if matches!(player_state(data, &uuid).await?, PlayerState::Ready) {
+        let target = target(data, uuid).await;
+        let published = publish(ctx, data, &review, &target, staff, CopyMedia::IfEmpty).await?;
+        if !published.problems.is_empty() {
+            tracing::warn!(
+                "Evidence post for dismissed review {} is incomplete: {}",
+                review.id,
+                published.problems.join(" ")
+            );
+        }
+    }
+    Ok(())
 }
 
 async fn post_ping(ctx: &Context, data: &Data, review: &Review) -> Result<bool> {
@@ -192,15 +196,25 @@ async fn post_ping(ctx: &Context, data: &Data, review: &Review) -> Result<bool> 
     let has_evidence = evidence.iter().any(|e| e.kind == EvidenceKind::Media)
         || !recorded_replays(data, &evidence).await?.is_empty();
     let uuid = evidence_post::normalize(&review.player_uuid);
-    if !has_evidence
-        || is_confirmed(data, &uuid).await?
-        || EvidencePostRepository::new(data.db.pool())
-            .canonical(&uuid)
-            .await?
-            .is_some()
-    {
+    if !has_evidence || is_confirmed(data, &uuid).await? {
         return Ok(false);
     }
+    let target = target(data, uuid).await;
+    let submitter = review.submitter_id as u64;
+    let post_line = match publish(ctx, data, review, &target, submitter, CopyMedia::Append).await {
+        Ok(published) => {
+            let link = evidence_post::thread_link(data, published.thread_id);
+            let mut line = format!("-# Evidence post: {link}");
+            for problem in published.problems {
+                line.push_str(&format!("\n-# {problem}"));
+            }
+            line
+        }
+        Err(e) => {
+            tracing::warn!("Failed to post the evidence of review {}: {e}", review.id);
+            format!("-# {POST_FAILED}")
+        }
+    };
     repo.open_confirm(review.id).await?;
     let mut lines: Vec<String> = confirm_role(data)
         .await
@@ -208,6 +222,7 @@ async fn post_ping(ctx: &Context, data: &Data, review: &Review) -> Result<bool> 
         .into_iter()
         .collect();
     lines.push(format!("-# {} {PROMPT}", confirmed_emote()));
+    lines.push(post_line);
     let thread = GenericChannelId::new(thread_id as u64);
     let message = CreateMessage::new()
         .flags(MessageFlags::IS_COMPONENTS_V2)
@@ -227,6 +242,86 @@ async fn post_ping(ctx: &Context, data: &Data, review: &Review) -> Result<bool> 
         .send_message(thread, Vec::<CreateAttachment>::new(), &message)
         .await?;
     Ok(true)
+}
+
+/// Puts the review's evidence on the player's evidence post, creating the post if
+/// there is none to use. The tag is left unconfirmed.
+async fn publish(
+    ctx: &Context,
+    data: &Data,
+    review: &Review,
+    target: &Target,
+    actor: u64,
+    copy: CopyMedia,
+) -> Result<Published> {
+    let thread_id = usable_post(ctx, data, target).await?;
+    let evidence = live_evidence(data, review).await?;
+    let repo = EvidencePostRepository::new(data.db.pool());
+    let mut problems = Vec::new();
+
+    let wants_media = evidence.iter().any(|e| e.kind == EvidenceKind::Media)
+        && (copy == CopyMedia::Append
+            || media::gallery_files(
+                &media::current_media(ctx, thread_id)
+                    .await
+                    .map_err(ops::OpError::from)?,
+            )
+            .is_empty());
+    if wants_media {
+        match media_sources(ctx, review, &evidence).await {
+            Ok(sources) => {
+                let summary = add_sources(ctx, data, thread_id, &sources, actor, None).await;
+                if !summary.starts_with("Added ") || summary.contains("Evidence was lost") {
+                    problems.push(summary.lines().collect::<Vec<_>>().join(" "));
+                }
+            }
+            Err(message) => problems.push(message),
+        }
+    }
+
+    let on_post = repo.replays(thread_id).await?;
+    let fresh: Vec<PostReplay> = recorded_replays(data, &evidence)
+        .await?
+        .into_iter()
+        .filter(|replay| !on_post.iter().any(|old| old.replay_id == replay.replay_id))
+        .collect();
+    if !fresh.is_empty()
+        && let Err(e) = ops::add_replays(ctx, data, thread_id, &fresh, actor, None).await
+    {
+        problems.push(e.to_string());
+    }
+    Ok(Published {
+        thread_id,
+        problems,
+    })
+}
+
+async fn usable_post(ctx: &Context, data: &Data, target: &Target) -> Result<i64> {
+    let repo = EvidencePostRepository::new(data.db.pool());
+    match repo.canonical(&target.uuid).await? {
+        Some(post) if post.status == Some(PostStatus::Pending) => return Ok(post.thread_id),
+        // The tag it confirmed is gone, so it is history now.
+        Some(post) if post.status == Some(PostStatus::Confirmed) => {
+            ops::archive(ctx, data, post.thread_id).await?
+        }
+        _ => {}
+    }
+    if let Reply::Error(message) = create_post(ctx, data, target, None).await? {
+        anyhow::bail!(message);
+    }
+    let post = repo.canonical(&target.uuid).await?;
+    Ok(post
+        .context("the new evidence post was not indexed")?
+        .thread_id)
+}
+
+async fn target(data: &Data, uuid: String) -> Target {
+    Target {
+        username: resolve_username_or_fetch(&uuid, data)
+            .await
+            .unwrap_or_else(|| uuid.clone()),
+        uuid,
+    }
 }
 
 async fn settle(ctx: &Context, data: &Data, review: &Review, state: ConfirmState) -> Result<()> {
@@ -338,17 +433,10 @@ async fn player_state(data: &Data, uuid: &str) -> Result<PlayerState> {
             .as_deref()
             .is_some_and(|ty| REVIEW_TAGS.contains(&ty))
     });
-    if !tagged {
-        return Ok(PlayerState::Untagged);
-    }
-    let has_post = EvidencePostRepository::new(data.db.pool())
-        .canonical(uuid)
-        .await?
-        .is_some();
-    Ok(if has_post {
-        PlayerState::HasPost
-    } else {
+    Ok(if tagged {
         PlayerState::Ready
+    } else {
+        PlayerState::Untagged
     })
 }
 

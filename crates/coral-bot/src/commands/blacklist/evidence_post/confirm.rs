@@ -144,7 +144,7 @@ pub async fn confirm_flow(
     }
 }
 
-async fn create_post(
+pub async fn create_post(
     ctx: &Context,
     data: &Data,
     target: &Target,
