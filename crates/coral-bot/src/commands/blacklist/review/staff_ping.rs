@@ -2,6 +2,8 @@ use anyhow::{Context as _, Result};
 use blacklist::lookup as lookup_tag;
 use serenity::all::*;
 
+use uuid::Uuid;
+
 use database::{
     BlacklistRepository, ConfirmState, Evidence, EvidenceKind, EvidencePostRepository, PostReplay,
     PostStatus, ReplayRecordingRepository, Review, ReviewGuideRepository, ReviewRepository,
@@ -227,7 +229,7 @@ async fn backfill_one(
         return Ok(None);
     };
     if !REVIEW_TAGS.contains(&revision.tag_type.as_str())
-        || !has_evidence(&repo.evidence(review_id, revision.revision).await?)
+        || !has_evidence(data, &repo.evidence(review_id, revision.revision).await?).await?
     {
         return Ok(None);
     }
@@ -245,8 +247,9 @@ async fn backfill_one(
         .map(Some)
 }
 
-fn has_evidence(evidence: &[Evidence]) -> bool {
-    evidence.iter().any(|e| e.kind == EvidenceKind::Media) || !cited_replays(evidence).is_empty()
+async fn has_evidence(data: &Data, evidence: &[Evidence]) -> Result<bool> {
+    Ok(evidence.iter().any(|e| e.kind == EvidenceKind::Media)
+        || !valid_replays(data, evidence).await?.is_empty())
 }
 
 async fn post_ping(ctx: &Context, data: &Data, review: &Review) -> Result<bool> {
@@ -261,7 +264,7 @@ async fn post_ping(ctx: &Context, data: &Data, review: &Review) -> Result<bool> 
         return Ok(false);
     }
     let evidence = repo.evidence(review.id, revision.revision).await?;
-    let has_evidence = has_evidence(&evidence);
+    let has_evidence = has_evidence(data, &evidence).await?;
     let uuid = evidence_post::normalize(&review.player_uuid);
     if !has_evidence || is_confirmed(data, &uuid).await? {
         return Ok(false);
@@ -347,7 +350,8 @@ async fn publish(
     }
 
     let on_post = repo.replays(thread_id).await?;
-    let fresh: Vec<PostReplay> = cited_replays(&evidence)
+    let fresh: Vec<PostReplay> = valid_replays(data, &evidence)
+        .await?
         .into_iter()
         .filter(|replay| !on_post.iter().any(|old| old.replay_id == replay.replay_id))
         .collect();
@@ -431,6 +435,23 @@ async fn live_evidence(data: &Data, review: &Review) -> Result<Vec<Evidence>> {
         return Ok(Vec::new());
     };
     Ok(repo.evidence(review.id, revision.revision).await?)
+}
+
+/// Whether every piece of evidence is a replay that does not exist.
+pub async fn only_invalid_replays(data: &Data, evidence: &[Evidence]) -> Result<bool> {
+    let cites_replay = evidence.iter().any(|e| e.kind == EvidenceKind::Replay);
+    Ok(cites_replay && !has_evidence(data, evidence).await?)
+}
+
+/// The cited replays, leaving out any the recorder found not to exist.
+async fn valid_replays(data: &Data, evidence: &[Evidence]) -> Result<Vec<PostReplay>> {
+    let mut replays = cited_replays(evidence);
+    let ids: Vec<Uuid> = replays.iter().map(|replay| replay.replay_id).collect();
+    let missing = ReplayRecordingRepository::new(data.db.pool())
+        .not_found_among(&ids)
+        .await?;
+    replays.retain(|replay| !missing.contains(&replay.replay_id));
+    Ok(replays)
 }
 
 fn cited_replays(evidence: &[Evidence]) -> Vec<PostReplay> {

@@ -17,6 +17,8 @@ const RANKS: [&str; 6] = [
 const VIEWING_MINUTES_BY_RANK: [Option<i64>; 6] =
     [Some(30), Some(1440), Some(2880), Some(4320), None, None];
 const WATCH_PAGE: &str = "https://urchin.gg/replays";
+/// The failure detail of a replay that Hypixel does not have.
+pub const REPLAY_NOT_FOUND_DETAIL: &str = "Replay was not found on Hypixel.";
 const ESTIMATE_DRIFT_SECONDS: i32 = 5;
 const DASHED_UUID: &str = "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$";
 
@@ -320,6 +322,18 @@ impl<'a> ReplayRecordingRepository<'a> {
             .copied()
             .filter(|replay| ready.contains(replay))
             .collect())
+    }
+
+    /// Those of `replays` that the recorder found not to exist.
+    pub async fn not_found_among(&self, replays: &[Uuid]) -> Result<Vec<Uuid>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT replay_id FROM replay_recordings
+             WHERE replay_id = ANY($1) AND state = 'failed' AND state_detail = $2",
+        )
+        .bind(replays)
+        .bind(REPLAY_NOT_FOUND_DETAIL)
+        .fetch_all(self.pool)
+        .await
     }
 
     pub async fn players(&self, replay_id: Uuid) -> Result<Vec<String>, sqlx::Error> {
