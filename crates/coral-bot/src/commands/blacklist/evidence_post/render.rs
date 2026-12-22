@@ -35,7 +35,7 @@ pub async fn tag_view(ctx: &Context, data: &Data, post: &EvidencePost) -> anyhow
     if let Some(pending) = &post.pending {
         let name = super::super::channel::get_username(ctx, pending.by as u64).await;
         return Ok(TagView {
-            tag_type: None,
+            tag_type: Some(pending.tag_type.clone()),
             reason: pending.reason.clone(),
             added_line: Some(format!("> -# **\\- Added by `@{name}`**")),
             reviewed_line: None,

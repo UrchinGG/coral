@@ -517,6 +517,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_replays_hypixel_lacks_count_as_not_found() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let _queue = QUEUE.lock().await;
+        let repo = ReplayRecordingRepository::new(&pool);
+        let (missing, kicked, waiting) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        for replay in [missing, kicked, waiting] {
+            repo.enqueue(replay, 47).await.unwrap();
+        }
+        repo.mark_failed(missing, REPLAY_NOT_FOUND_DETAIL)
+            .await
+            .unwrap();
+        repo.mark_failed(kicked, "Kicked.").await.unwrap();
+        assert_eq!(
+            repo.not_found_among(&[missing, kicked, waiting])
+                .await
+                .unwrap(),
+            [missing]
+        );
+    }
+
+    #[tokio::test]
     async fn only_finished_recordings_count_as_ready() {
         let Some(pool) = test_pool().await else {
             return;

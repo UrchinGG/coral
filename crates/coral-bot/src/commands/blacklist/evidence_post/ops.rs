@@ -3,7 +3,7 @@ use uuid::Uuid;
 
 use database::{
     BlacklistRepository, EvidencePost, EvidencePostRepository, Origin, PostReplay, PostStatus,
-    get_locked, set_status,
+    ReplayRecordingRepository, get_locked, set_status,
 };
 
 use super::convert::{self, Conversion, Credit};
@@ -197,6 +197,20 @@ pub async fn add_replays(
     Ok(conversion)
 }
 
+/// Whether the post holds a replay other than ones the recorder found not to exist.
+async fn has_valid_replay(data: &Data, thread_id: i64) -> Result<bool, OpError> {
+    let ids: Vec<Uuid> = EvidencePostRepository::new(data.db.pool())
+        .replays(thread_id)
+        .await?
+        .iter()
+        .map(|replay| replay.replay_id)
+        .collect();
+    let missing = ReplayRecordingRepository::new(data.db.pool())
+        .not_found_among(&ids)
+        .await?;
+    Ok(ids.iter().any(|id| !missing.contains(id)))
+}
+
 /// Confirms the tag from the evidence already on the post.
 pub async fn confirm(
     ctx: &Context,
@@ -218,7 +232,7 @@ pub async fn confirm(
         return Err(OpError::Archived);
     }
     let has_media = !media::gallery_files(&media::current_media(ctx, thread_id).await?).is_empty();
-    let has_evidence = has_media || !repo.replays(thread_id).await?.is_empty();
+    let has_evidence = has_media || has_valid_replay(data, thread_id).await?;
     let conversion = convert::run(&mut tx, data, &post, has_evidence, actor, credit)
         .await
         .map_err(OpError::Database)?;
@@ -368,8 +382,11 @@ pub async fn sync_unconfirmed(ctx: &Context, data: &Data, uuid: &str) -> Result<
     });
     if tagged {
         refresh_for_player(ctx, data, &uuid).await
-    } else {
+    } else if post.pending.is_none() {
         archive(ctx, data, post.thread_id).await
+    } else {
+        // Started by /confirm: its tag is only added once evidence arrives.
+        Ok(())
     }
 }
 

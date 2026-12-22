@@ -31,7 +31,7 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, data: &Data) -> Re
     command.defer_ephemeral(&ctx.http).await?;
     let totals = staff_ping::backfill(ctx, data, command.user.id.get()).await?;
     let summary = format!(
-        "Created {} evidence posts. {} are missing some evidence and {} reviews failed.",
+        "Filled in {} evidence posts. {} are missing some evidence and {} reviews failed.",
         totals.created, totals.incomplete, totals.failed
     );
     // A long run can outlive the interaction, so the log keeps the totals too.
