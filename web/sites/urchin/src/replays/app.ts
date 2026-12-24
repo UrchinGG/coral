@@ -1,6 +1,7 @@
 import type { Camera, Viewer } from "../viewer/pkg/replay_viewer.js";
 import { CAMERAS } from "./cameras";
 import { bindCanvas } from "./canvas";
+import { bindClip } from "./clip";
 import { $, afterPaint, clock, h } from "./dom";
 import { fileSource, startViewer } from "./engine";
 import { EVENT_LABELS, feedText, involved, type GameEvent } from "./events";
@@ -135,6 +136,7 @@ const run = async (viewer: Viewer) => {
       const state = player && stateOf(match, player, presence, time);
       const finalDeath =
         player &&
+        !clip.isOpen() &&
         state === "out" &&
         last.player === player &&
         last.state !== "out";
@@ -181,6 +183,7 @@ const run = async (viewer: Viewer) => {
 
   const open = async (input: File | NonNullable<typeof requestedRecording>) => {
     const current = ++opening;
+    clip.cancel();
     const restoreTitle = showLoadingTitle();
     hideError();
     loading.progress(null);
@@ -219,6 +222,7 @@ const run = async (viewer: Viewer) => {
       };
       showSkins(viewer, match.info.skins);
       showSummary(match, name, bytes);
+      clip.show(match);
       copy.hidden = !link;
       copy.onclick = link ? () => copyMoment(link) : null;
       keepSource(link);
@@ -246,11 +250,18 @@ const run = async (viewer: Viewer) => {
     on: () => viewer.autoCamera,
     toggle: () => (viewer.autoCamera = !viewer.autoCamera),
   });
-  bindCanvas(viewer, follow, hud.isOpen, (index, { clientX, clientY }) => {
-    const tags = session?.match.players[index ?? -1]?.tags ?? [];
-    if (tags.length) showTagTip(tags, clientX, clientY);
-    else hideTagTip();
-  });
+  const canvas = bindCanvas(
+    viewer,
+    follow,
+    hud.isOpen,
+    (index, { clientX, clientY }) => {
+      const tags = session?.match.players[index ?? -1]?.tags ?? [];
+      if (tags.length) showTagTip(tags, clientX, clientY);
+      else hideTagTip();
+    },
+  );
+  const clip = bindClip(viewer, canvas, () => library.setOpen(false));
+  $("#library-toggle").addEventListener("click", clip.close);
   bindTooltips();
   if (viewer.adapter.software) showGpuNotice();
   $("#help-toggle").addEventListener("click", () => help.showModal());
@@ -269,14 +280,23 @@ const run = async (viewer: Viewer) => {
     Comma: () => stepPlayer(-1),
     Period: () => stepPlayer(1),
     KeyT: openChat,
+    KeyI: () => clip.mark("start"),
+    KeyO: () => clip.mark("end"),
     KeyP: () => viewer.toggle(),
     "?": () => help.showModal(),
-    Escape: () => (hud.isOpen() ? hud.close() : library.setOpen(false)),
+    Escape: () => {
+      if (hud.isOpen()) return hud.close();
+      library.setOpen(false);
+      clip.close();
+    },
   });
 
   const frame = (time: number) => {
+    requestAnimationFrame(frame);
+    if (clip.isRendering()) return;
     viewer.frame(time);
     playback.update();
+    clip.update();
     if (session) {
       for (const update of session.everyFrame) update(viewer.time);
       if (time - ticked > TICK_MS) {
@@ -287,7 +307,6 @@ const run = async (viewer: Viewer) => {
         }
       }
     }
-    requestAnimationFrame(frame);
   };
   requestAnimationFrame(frame);
 

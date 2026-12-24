@@ -20,6 +20,7 @@ export interface ReplayInfo {
     time: string | null;
     players: ReplayPlayer[];
     chat: ChatLine[];
+    bridges: Bridge[];
     skins: string[];
 }
 
@@ -30,6 +31,13 @@ export interface ReplayPlayer {
     teamColor: string;
     skinHash: string | null;
     skinOwner: string | null;
+}
+
+export interface Bridge {
+    player: number;
+    startMs: number;
+    endMs: number;
+    blocks: number;
 }
 
 export interface ChatLine {
@@ -61,6 +69,10 @@ export class Viewer {
     load(bytes: Uint8Array): ReplayInfo;
     pickPlayer(x: number, y: number, radius: number): number | undefined;
     presence(): Uint8Array;
+    /**
+     * Draws the moment at `time` in full, moving the camera on by `dt` ms, however long that takes.
+     */
+    renderAt(time: number, dt: number): void;
     resize(width: number, height: number, pixel_ratio: number): void;
     seek(ms: number): void;
     setCamera(name: Camera): void;
@@ -76,9 +88,11 @@ export class Viewer {
     readonly camera: Camera;
     readonly durationMs: number;
     readonly flySpeed: number;
+    followDistance: number;
     readonly followed: number | undefined;
     readonly heard: Float32Array;
     readonly listener: Float32Array;
+    nameTags: boolean;
     readonly pendingSections: number;
     readonly playing: boolean;
     readonly soundNames: string[];
@@ -97,6 +111,7 @@ export interface InitOutput {
     readonly viewer_durationMs: (a: number) => number;
     readonly viewer_flySpeed: (a: number) => number;
     readonly viewer_follow: (a: number, b: number) => void;
+    readonly viewer_followDistance: (a: number) => number;
     readonly viewer_followed: (a: number) => number;
     readonly viewer_frame: (a: number, b: number) => void;
     readonly viewer_heard: (a: number) => [number, number];
@@ -104,10 +119,12 @@ export interface InitOutput {
     readonly viewer_listener: (a: number) => [number, number];
     readonly viewer_load: (a: number, b: number, c: number) => [number, number, number];
     readonly viewer_loadAssets: (a: number, b: any) => [number, number];
+    readonly viewer_nameTags: (a: number) => number;
     readonly viewer_pendingSections: (a: number) => number;
     readonly viewer_pickPlayer: (a: number, b: number, c: number, d: number) => number;
     readonly viewer_playing: (a: number) => number;
     readonly viewer_presence: (a: number) => [number, number];
+    readonly viewer_renderAt: (a: number, b: number, c: number) => void;
     readonly viewer_resize: (a: number, b: number, c: number, d: number) => void;
     readonly viewer_seek: (a: number, b: number) => void;
     readonly viewer_setCamera: (a: number, b: number, c: number) => void;
@@ -118,14 +135,16 @@ export interface InitOutput {
     readonly viewer_setSkin: (a: number, b: number, c: number, d: number) => [number, number];
     readonly viewer_setSpeed: (a: number, b: number) => void;
     readonly viewer_set_autoCamera: (a: number, b: number) => void;
+    readonly viewer_set_followDistance: (a: number, b: number) => void;
+    readonly viewer_set_nameTags: (a: number, b: number) => void;
     readonly viewer_soundNames: (a: number) => [number, number];
     readonly viewer_time: (a: number) => number;
     readonly viewer_toggle: (a: number) => void;
-    readonly wasm_bindgen_57b8e4491afe44a6___convert__closures_____invoke___js_sys_f4082a8f81e8f56d___Function_fn_wasm_bindgen_57b8e4491afe44a6___JsValue_____wasm_bindgen_57b8e4491afe44a6___sys__Undefined___js_sys_f4082a8f81e8f56d___Function_fn_wasm_bindgen_57b8e4491afe44a6___JsValue_____wasm_bindgen_57b8e4491afe44a6___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
-    readonly wasm_bindgen_57b8e4491afe44a6___convert__closures_____invoke___wasm_bindgen_57b8e4491afe44a6___sys__JsNullable_wgpu_a768daeec6c5b882___backend__webgpu__webgpu_sys__gen_GpuAdapter__GpuAdapter___core_37ee0ce0c4cd57d5___result__Result_____wasm_bindgen_57b8e4491afe44a6___JsError___true_: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_57b8e4491afe44a6___convert__closures_____invoke___wasm_bindgen_57b8e4491afe44a6___sys__JsNullable_wgpu_a768daeec6c5b882___backend__webgpu__webgpu_sys__gen_GpuAdapter__GpuAdapter___core_37ee0ce0c4cd57d5___result__Result_____wasm_bindgen_57b8e4491afe44a6___JsError___true__33: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_57b8e4491afe44a6___convert__closures_____invoke___wasm_bindgen_57b8e4491afe44a6___sys__JsNullable_wgpu_a768daeec6c5b882___backend__webgpu__webgpu_sys__gen_GpuAdapter__GpuAdapter___core_37ee0ce0c4cd57d5___result__Result_____wasm_bindgen_57b8e4491afe44a6___JsError___true__34: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_57b8e4491afe44a6___convert__closures_____invoke___wasm_bindgen_57b8e4491afe44a6___sys__JsNullable_wgpu_a768daeec6c5b882___backend__webgpu__webgpu_sys__gen_GpuAdapter__GpuAdapter___core_37ee0ce0c4cd57d5___result__Result_____wasm_bindgen_57b8e4491afe44a6___JsError___true__35: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen__convert__closures_____invoke__h0336e21b40292da5: (a: number, b: number, c: any, d: any) => void;
+    readonly wasm_bindgen__convert__closures_____invoke__h874035d0ffbb1438: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen__convert__closures_____invoke__h874035d0ffbb1438_38: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen__convert__closures_____invoke__h874035d0ffbb1438_39: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen__convert__closures_____invoke__h874035d0ffbb1438_40: (a: number, b: number, c: any) => [number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_exn_store: (a: number) => void;
