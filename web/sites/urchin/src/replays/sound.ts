@@ -8,6 +8,11 @@ interface Variant {
   pitch: number;
 }
 
+interface Voice {
+  source: AudioBufferSourceNode;
+  panner: PannerNode;
+}
+
 interface Playing {
   panner: PannerNode;
   at: Float32Array;
@@ -42,7 +47,73 @@ const pick = (variants: Variant[]) => {
   return variants[0];
 };
 
-const place = ({ panner, at: [x, y, z] }: Playing, listener: Float32Array) => {
+let table: Promise<Record<string, Variant[]>> | undefined;
+const buffers = new Map<string, Promise<AudioBuffer | undefined>>();
+
+const variants = async (name: string) => {
+  table ??= fetch(`${ROOT}/sounds.json`)
+    .then((response) => (response.ok ? response.json() : {}))
+    .catch(() => ({}));
+  return (await table)[name] ?? [];
+};
+
+const buffer = (context: BaseAudioContext, file: string) => {
+  if (!buffers.has(file)) {
+    buffers.set(
+      file,
+      fetch(`${ROOT}/${file}.ogg`)
+        .then((response) => response.arrayBuffer())
+        .then((data) => context.decodeAudioData(data))
+        .catch(() => undefined),
+    );
+  }
+  return buffers.get(file)!;
+};
+
+/** Splits the engine's flat list of sounds into names and where and how each one plays. */
+export const heardSounds = (names: string[], heard: Float32Array) =>
+  Array.from({ length: heard.length / STRIDE }, (_, index) => ({
+    name: names[heard[index * STRIDE]],
+    sound: heard.slice(index * STRIDE + 1, (index + 1) * STRIDE),
+  }));
+
+export const voice = async (
+  context: BaseAudioContext,
+  output: AudioNode,
+  name: string,
+  sound: Float32Array,
+): Promise<Voice | undefined> => {
+  const choices = await variants(name);
+  if (!choices.length) return;
+  const variant = pick(choices);
+  const decoded = await buffer(context, variant.file);
+  if (!decoded) return;
+  const [, , , volume, pitch, reach] = sound;
+  const source = new AudioBufferSourceNode(context, {
+    buffer: decoded,
+    playbackRate: Math.min(Math.max(pitch * variant.pitch, 0.5), 2),
+  });
+  const gain = new GainNode(context, {
+    gain: Math.min(volume, 1) * variant.volume,
+  });
+  const panner = new PannerNode(context, {
+    panningModel: "equalpower",
+    distanceModel: "linear",
+    refDistance: 0,
+    maxDistance: reach,
+  });
+  source.connect(gain).connect(panner).connect(output);
+  return { source, panner };
+};
+
+export const masterGain = (context: BaseAudioContext) => {
+  const master = new GainNode(context, { gain: MASTER_VOLUME });
+  master.connect(context.destination);
+  return master;
+};
+
+/** Where a sound is from the listener's point of view. */
+export const heardFrom = ([x, y, z]: Float32Array, listener: Float32Array) => {
   const [px, py, pz, fx, fy, fz, ux, uy, uz] = listener;
   const [dx, dy, dz] = [x - px, y - py, z - pz];
   const [rx, ry, rz] = [
@@ -50,26 +121,31 @@ const place = ({ panner, at: [x, y, z] }: Playing, listener: Float32Array) => {
     fz * ux - fx * uz,
     fx * uy - fy * ux,
   ];
-  panner.positionX.value = dx * rx + dy * ry + dz * rz;
-  panner.positionY.value = dx * ux + dy * uy + dz * uz;
-  panner.positionZ.value = -(dx * fx + dy * fy + dz * fz);
+  return [
+    dx * rx + dy * ry + dz * rz,
+    dx * ux + dy * uy + dz * uz,
+    -(dx * fx + dy * fy + dz * fz),
+  ];
+};
+
+const place = ({ panner, at }: Playing, listener: Float32Array) => {
+  const [x, y, z] = heardFrom(at, listener);
+  panner.positionX.value = x;
+  panner.positionY.value = y;
+  panner.positionZ.value = z;
 };
 
 export const bindSound = (viewer: Viewer) => {
   const button = $("#sound");
-  const buffers = new Map<string, Promise<AudioBuffer | undefined>>();
   const playing = new Set<Playing>();
   let enabled = storedEnabled();
   let audio: { context: AudioContext; master: GainNode } | undefined;
-  let table: Promise<Record<string, Variant[]>> | undefined;
 
   const wake = () => {
     if (!enabled) return;
     if (!audio) {
       const context = new AudioContext();
-      const master = new GainNode(context, { gain: MASTER_VOLUME });
-      master.connect(context.destination);
-      audio = { context, master };
+      audio = { context, master: masterGain(context) };
     }
     if (audio.context.state === "suspended") void audio.context.resume();
   };
@@ -83,52 +159,15 @@ export const bindSound = (viewer: Viewer) => {
     return on;
   };
 
-  const variants = async (name: string) => {
-    table ??= fetch(`${ROOT}/sounds.json`)
-      .then((response) => (response.ok ? response.json() : {}))
-      .catch(() => ({}));
-    return (await table)[name] ?? [];
-  };
-
-  const buffer = (context: AudioContext, file: string) => {
-    if (!buffers.has(file)) {
-      buffers.set(
-        file,
-        fetch(`${ROOT}/${file}.ogg`)
-          .then((response) => response.arrayBuffer())
-          .then((data) => context.decodeAudioData(data))
-          .catch(() => undefined),
-      );
-    }
-    return buffers.get(file)!;
-  };
-
   const play = async (name: string, sound: Float32Array) => {
-    const choices = await variants(name);
-    if (!audio || !choices.length) return;
-    const { context, master } = audio;
-    const variant = pick(choices);
-    const decoded = await buffer(context, variant.file);
-    if (!decoded || !enabled) return;
-    const [, , , volume, pitch, reach] = sound;
-    const source = new AudioBufferSourceNode(context, {
-      buffer: decoded,
-      playbackRate: Math.min(Math.max(pitch * variant.pitch, 0.5), 2),
-    });
-    const gain = new GainNode(context, {
-      gain: Math.min(volume, 1) * variant.volume,
-    });
-    const panner = new PannerNode(context, {
-      panningModel: "equalpower",
-      distanceModel: "linear",
-      refDistance: 0,
-      maxDistance: reach,
-    });
+    if (!audio) return;
+    const started = await voice(audio.context, audio.master, name, sound);
+    if (!started || !enabled) return;
+    const { source, panner } = started;
     const entry = { panner, at: sound };
     place(entry, viewer.listener);
     playing.add(entry);
     source.addEventListener("ended", () => playing.delete(entry));
-    source.connect(gain).connect(panner).connect(master);
     source.start();
   };
 
@@ -143,9 +182,8 @@ export const bindSound = (viewer: Viewer) => {
       if (audio?.context.state !== "running") return;
       const listener = viewer.listener;
       for (const entry of playing) place(entry, listener);
-      const heard = viewer.heard;
-      for (let index = 0; index < heard.length; index += STRIDE) {
-        void play(names[heard[index]], heard.slice(index + 1, index + STRIDE));
+      for (const { name, sound } of heardSounds(names, viewer.heard)) {
+        void play(name, sound);
       }
     },
   };

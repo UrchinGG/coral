@@ -5,6 +5,8 @@ import "@shared/styles/global.css";
 import "@shared/styles/minecraft.css";
 import "@/replays/replays.css";
 import ChatHud from "@/components/replays/ChatHud.astro";
+import ClipDialog from "@/components/replays/ClipDialog.astro";
+import ClipPanel from "@/components/replays/ClipPanel.astro";
 import HelpDialog from "@/components/replays/HelpDialog.astro";
 import Library from "@/components/replays/Library.astro";
 import Loading from "@/components/replays/Loading.astro";
@@ -44,6 +46,7 @@ import { viewerWasm } from "@/viewer/wasm";
       <Header site="urchin" />
       <main id="stage" class="stage" data-empty>
         <canvas id="view" aria-label="Replay View"></canvas>
+        <div id="clip-frame" class="clip-frame" aria-hidden="true" hidden></div>
         <div class="crosshair" aria-hidden="true"></div>
         <StageTop />
         <ChatHud />
@@ -51,10 +54,12 @@ import { viewerWasm } from "@/viewer/wasm";
         <MatchPanel />
         <Loading />
         <Library />
+        <ClipPanel />
         <Notices />
       </main>
     </div>
     <HelpDialog />
+    <ClipDialog />
   </body>
 </html>
 
@@ -102,7 +107,19 @@ import { viewerWasm } from "@/viewer/wasm";
     inset: 0;
     width: 100%;
     height: 100%;
+    object-fit: contain;
     touch-action: none;
+  }
+
+  .clip-frame {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 50%;
+    aspect-ratio: var(--shape);
+    translate: -50% 0;
+    box-shadow: 0 0 0 100vmax rgb(0 0 0 / 0.4);
+    pointer-events: none;
   }
 
   .crosshair {

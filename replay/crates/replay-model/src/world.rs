@@ -4,7 +4,7 @@ use replay_protocol::{Column, Section};
 
 const DEDUP_MS: u32 = 75;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct World {
     pub sections: Vec<[u16; 4096]>,
     pub initial: Vec<([i32; 3], u32)>,
@@ -12,7 +12,7 @@ pub struct World {
     pub changes: BlockChanges,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct SectionLoads {
     pub t: Vec<u32>,
     pub order: Vec<u32>,
@@ -20,7 +20,7 @@ pub struct SectionLoads {
     pub section: Vec<Option<u32>>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct BlockChanges {
     pub t: Vec<u32>,
     pub order: Vec<u32>,

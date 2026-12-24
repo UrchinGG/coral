@@ -29,6 +29,21 @@ import Icon from "./Icon.astro";
           <i></i>
         </div>
       </div>
+      <div id="clip-range" class="clip-range" hidden>
+        <i></i>
+        <button
+          id="clip-start-handle"
+          type="button"
+          role="slider"
+          aria-label="Clip Start"
+        ></button>
+        <button
+          id="clip-end-handle"
+          type="button"
+          role="slider"
+          aria-label="Clip End"
+        ></button>
+      </div>
       <div id="scrub-tip" class="tip card" role="tooltip" hidden></div>
     </div>
     <span id="duration" class="time total">
@@ -212,6 +227,46 @@ import Icon from "./Icon.astro";
     opacity: 0;
     scale: var(--hover, 0) 1;
     transition: opacity var(--transition);
+  }
+
+  .clip-range {
+    position: absolute;
+    inset: 0 0.375rem;
+    pointer-events: none;
+
+    & i {
+      position: absolute;
+      top: 0.25rem;
+      bottom: 0.25rem;
+      left: calc(var(--start) * 100%);
+      width: calc((var(--end) - var(--start)) * 100%);
+      background: color-mix(in srgb, var(--color-info) 30%, transparent);
+    }
+
+    & button {
+      position: absolute;
+      top: 0.125rem;
+      bottom: 0.125rem;
+      left: calc(var(--end) * 100%);
+      width: 0.5rem;
+      padding: 0;
+      border: 0;
+      border-radius: 0 var(--radius-xs) var(--radius-xs) 0;
+      background: var(--color-info);
+      cursor: ew-resize;
+      pointer-events: auto;
+      touch-action: none;
+
+      @media (pointer: coarse) {
+        width: 1rem;
+      }
+    }
+
+    & #clip-start-handle {
+      left: calc(var(--start) * 100%);
+      border-radius: var(--radius-xs) 0 0 var(--radius-xs);
+      translate: -100% 0;
+    }
   }
 
   .marks {

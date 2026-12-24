@@ -1,3 +1,4 @@
+mod bridges;
 mod motion;
 mod particles;
 mod pose;
@@ -13,6 +14,7 @@ use replay_model::{Effect, EffectKind, EntityState, Equipment, EventKind, Replay
 use motion::Life;
 use pose::Hand;
 
+pub use bridges::{Bridge, bridges};
 pub use particles::{MAX_PARTICLES, Particle, Particles, Sprite, firework_position, trail};
 pub use pose::{Pose, SNEAK_DROP, held_item, part, root};
 pub use sounds::{Origin, Sound, Sounds};
