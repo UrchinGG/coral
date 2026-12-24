@@ -244,20 +244,25 @@ impl Volume {
         (sky, edge)
     }
 
-    fn spread(&self, light: &mut [u8], opacity: &[u8], mut queue: Vec<usize>) {
+    /// Spreads light a step at a time from everywhere it starts, so that few cells are lit twice.
+    fn spread(&self, light: &mut [u8], opacity: &[u8], mut edge: Vec<usize>) {
         let strides = self.strides();
-        while let Some(at) = queue.pop() {
-            let level = light[at];
-            for neighbor in strides
-                .iter()
-                .flat_map(|&stride| [at - stride, at + stride])
-            {
-                let next = level.saturating_sub(opacity[neighbor].max(1));
-                if next > light[neighbor] {
-                    light[neighbor] = next;
-                    queue.push(neighbor);
+        let mut reached = Vec::new();
+        while !edge.is_empty() {
+            for at in edge.drain(..) {
+                let level = light[at];
+                for neighbor in strides
+                    .iter()
+                    .flat_map(|&stride| [at - stride, at + stride])
+                {
+                    let next = level.saturating_sub(opacity[neighbor].max(1));
+                    if next > light[neighbor] {
+                        light[neighbor] = next;
+                        reached.push(neighbor);
+                    }
                 }
             }
+            std::mem::swap(&mut edge, &mut reached);
         }
     }
 }

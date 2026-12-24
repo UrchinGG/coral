@@ -27,7 +27,7 @@ use objects::Objects;
 use players::Person;
 use replay_file::Recording;
 use replay_model::{Item, Replay};
-use replay_render::{Camera, Daylight, Renderer, Scene, SurfaceTarget, Tier, WHITE};
+use replay_render::{Camera, Daylight, Mark, Renderer, Scene, SurfaceTarget, Tier, WHITE};
 use replay_sim::{Origin, Particles, PlayerFrame, Players, Sounds};
 use replay_world::{BlockModels, Flags, Lighting, WorldState, mesh_section};
 use wasm_bindgen::prelude::*;
@@ -399,20 +399,74 @@ impl Viewer {
             self.time = (self.time + dt * self.speed).min(self.duration);
             self.playing = self.time < self.duration;
         }
-        self.show(dt, audible.then_some(from), MESH_BUDGET_MS);
+        let camera = self.stage(dt, audible.then_some(from), MESH_BUDGET_MS);
+        self.renderer.render(&camera, &self.scene);
     }
 
     /// Draws the moment at `time` in full, moving the camera on by `dt` ms, however long that takes.
     #[wasm_bindgen(js_name = renderAt)]
     pub fn render_at(&mut self, time: f64, dt: f64) {
+        let camera = self.stage_at(time, dt);
+        self.renderer.render(&camera, &self.scene);
+    }
+
+    /// Makes `capture` draw at this size, stamped with an RGBA image at a spot in the picture.
+    #[wasm_bindgen(js_name = startCapture)]
+    pub fn start_capture(
+        &mut self,
+        width: u32,
+        height: u32,
+        mark: &[u8],
+        mark_width: u32,
+        mark_x: i32,
+        mark_y: i32,
+    ) -> Result<(), JsError> {
+        let mark = Mark {
+            rgba: mark,
+            size: [mark_width, mark.len() as u32 / 4 / mark_width.max(1)],
+            origin: [mark_x, mark_y],
+        };
+        Ok(self.renderer.start_capture([width, height], &mark)?)
+    }
+
+    #[wasm_bindgen(js_name = stopCapture)]
+    pub fn stop_capture(&mut self) {
+        self.renderer.stop_capture();
+    }
+
+    /// Like `renderAt`, but off screen, for `takeCaptured`. Also draws on screen if `shown`.
+    pub fn capture(&mut self, time: f64, dt: f64, shown: bool) {
+        let camera = self.stage_at(time, dt);
+        self.renderer.capture(&camera, &self.scene);
+        if shown {
+            self.renderer.render(&camera, &self.scene);
+        }
+    }
+
+    /// Copies the oldest captured picture not yet taken into an array as BT.709 I420. Says no until
+    /// the GPU is done with it.
+    #[wasm_bindgen(js_name = takeCaptured)]
+    pub fn take_captured(&mut self, into: &js_sys::Uint8Array) -> Result<bool, JsError> {
+        let picture = self.renderer.take_captured()?;
+        let Some(picture) = picture else {
+            return Ok(false);
+        };
+        if into.length() as usize != picture.len() {
+            return Err(JsError::new("the array must be as large as the picture"));
+        }
+        into.copy_from(&picture);
+        Ok(true)
+    }
+
+    fn stage_at(&mut self, time: f64, dt: f64) -> Camera {
         let from = self.time.min(time);
         self.seek(time);
         self.playing = false;
         self.last_frame = None;
-        self.show(dt, Some(from), f64::INFINITY);
+        self.stage(dt, Some(from), f64::INFINITY)
     }
 
-    fn show(&mut self, dt: f64, heard_from: Option<f64>, mesh_budget: f64) {
+    fn stage(&mut self, dt: f64, heard_from: Option<f64>, mesh_budget: f64) -> Camera {
         let subject = self.subject();
         let (session, assets) = (&self.session, &self.assets);
         let camera = self
@@ -462,7 +516,7 @@ impl Viewer {
                 }
             }
         }
-        self.renderer.render(&camera, &self.scene);
+        camera
     }
 
     fn watch(&mut self, index: u32, mode: Mode) {

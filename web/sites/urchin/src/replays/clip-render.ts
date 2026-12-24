@@ -1,7 +1,7 @@
 import {
   AudioBufferSource,
   BufferTarget,
-  CanvasSource,
+  EncodedVideoPacketSource,
   getFirstEncodableAudioCodec,
   getFirstEncodableVideoCodec,
   Mp4OutputFormat,
@@ -10,6 +10,7 @@ import {
   WebMOutputFormat,
 } from "mediabunny";
 import type { Viewer } from "../viewer/pkg/replay_viewer.js";
+import { clipEncoder, type VideoCodec } from "./clip-encoder";
 import { clipSound } from "./clip-sound";
 import { watermark } from "./watermark";
 
@@ -29,12 +30,26 @@ type Progress = (fraction: number) => void;
 
 const BITS_PER_PIXEL = 0.15;
 const AUDIO_BITRATE = 128_000;
-const LIMIT_MARGIN = 0.9;
+const LIMIT_MARGIN = 0.85;
 const MIN_BITRATE = 100_000;
-const ATTEMPTS = 3;
+/**
+ * The bitrate a picture needs, by pixel and by the square root of the frame rate, as measured on Bed
+ * Wars. VP8 and VP9 can't go lower in realtime mode however bad they look, and H.264 shouldn't.
+ */
+const LEAST_BITRATE = { avc: 0.23, vp9: 0.58, vp8: 0.7 };
+/** H.264 drops to 30 fps only below this size. VP8 and VP9 overshoot too much at 60 to wait. */
+const SMOOTH_PIXELS = 1280 * 720;
+const CALM_FPS = 30;
+const SMALLEST_SIDE = 240;
+/** How much of a clip to encode before judging how large it will be. */
+const JUDGED_FROM = 0.4;
+const CLEARLY_OVER = 1.05;
 /** The camera runs up to the first frame for this long, so that it has settled behind the player. */
 const RUN_UP_MS = 1500;
 const RUN_UP_STEP_MS = 1000 / 30;
+/** Pictures the GPU works on at once, so that nothing waits for it. */
+const IN_FLIGHT = 4;
+const SHOWN_EVERY_MS = 200;
 
 /** Lets the page paint and take clicks. Unlike a timer, it isn't slowed down in a background tab. */
 const breathe = () =>
@@ -47,17 +62,25 @@ const breathe = () =>
     port2.postMessage(null);
   });
 
-const pickFormat = async ({ width, height, fps }: ClipOptions) => {
+/** H.264 where the browser has it. Otherwise VP8, which is the fastest, or VP9 if space is tight. */
+const pickFormat = async (
+  { width, height, fps }: ClipOptions,
+  room: number,
+) => {
   const size = { width, height, frameRate: fps };
   if (await getFirstEncodableVideoCodec(["avc"], size)) {
     return {
       container: new Mp4OutputFormat(),
-      video: "avc" as const,
+      video: "avc" as VideoCodec,
       audio: await getFirstEncodableAudioCodec(["aac", "opus"]),
     };
   }
-  const video = await getFirstEncodableVideoCodec(["vp9", "vp8"], size);
-  if (!video) {
+  const tight = room < width * height * Math.sqrt(fps) * LEAST_BITRATE.vp8;
+  const [first, second]: VideoCodec[] = tight ? ["vp9", "vp8"] : ["vp8", "vp9"];
+  const video = (await getFirstEncodableVideoCodec([first], size))
+    ? first
+    : second;
+  if (!(await getFirstEncodableVideoCodec([video], size))) {
     throw new Error(
       "This browser can't encode video. Try a recent Chrome, Edge or Firefox.",
     );
@@ -69,29 +92,25 @@ const pickFormat = async ({ width, height, fps }: ClipOptions) => {
   };
 };
 
+type Format = Awaited<ReturnType<typeof pickFormat>>;
+
+/** Encodes a clip once. Gives up early, without a file, when it is clearly going to be too large. */
 const encode = async (
   viewer: Viewer,
   view: HTMLCanvasElement,
   options: ClipOptions,
+  { container, video, audio }: Format,
   bitrate: number,
   progress: Progress,
   signal: AbortSignal,
 ) => {
-  const { start, end, width, height, fps, speed } = options;
-  const { container, video, audio } = await pickFormat(options);
-  const stamp = await watermark(width, height);
-  const picture = new OffscreenCanvas(width, height);
-  const context = picture.getContext("2d", { alpha: false })!;
+  const { start, end, width, height, fps, speed, limit } = options;
+  const canShrink = Math.min(width, height) > SMALLEST_SIDE;
+  const mark = await watermark(width, height);
   const target = new BufferTarget();
   const output = new Output({ format: container, target });
-  const frames = new CanvasSource(picture, {
-    codec: video,
-    quality: new Quality({
-      bitrate,
-      bitrateMode: options.limit ? "constant" : "variable",
-    }),
-  });
-  output.addVideoTrack(frames, { frameRate: fps });
+  const pictures = new EncodedVideoPacketSource(video);
+  output.addVideoTrack(pictures, { frameRate: fps });
   const track =
     options.sound && audio
       ? new AudioBufferSource({
@@ -100,6 +119,14 @@ const encode = async (
         })
       : undefined;
   if (track) output.addAudioTrack(track);
+  const encoder = clipEncoder({
+    codec: video,
+    width,
+    height,
+    fps,
+    bitrate,
+    constant: limit !== undefined,
+  });
 
   try {
     await output.start();
@@ -109,36 +136,80 @@ const encode = async (
       await breathe();
       signal.throwIfAborted();
     }
+    viewer.startCapture(width, height, mark.rgba, mark.width, mark.x, mark.y);
     const sound = clipSound(viewer, fps);
     const count = Math.max(Math.round(((end - start) / speed / 1000) * fps), 1);
-    for (let frame = 0; frame < count; frame++) {
-      viewer.renderAt(start + ((frame * 1000) / fps) * speed, 1000 / fps);
+    let drawn = 0;
+    let encoded = 0;
+    let shownAt = -Infinity;
+    const picture = new Uint8Array((width * height * 3) / 2);
+    while (encoded < count) {
+      if (drawn < count && drawn - encoded < IN_FLIGHT && encoder.hasRoom()) {
+        const now = performance.now();
+        const shown = now - shownAt > SHOWN_EVERY_MS;
+        if (shown) shownAt = now;
+        const time = start + ((drawn * 1000) / fps) * speed;
+        viewer.capture(time, 1000 / fps, shown);
+        sound.hear();
+        drawn++;
+      }
+      const taken = viewer.takeCaptured(picture);
+      if (taken) {
+        encoder.encode(picture, encoded++);
+        progress(encoded / count);
+        const { done, bytes } = encoder.progress();
+        const expected = (bytes / done) * count;
+        if (
+          limit &&
+          canShrink &&
+          done > count * JUDGED_FROM &&
+          expected > limit * CLEARLY_OVER
+        ) {
+          await output.cancel();
+          return { bytes: expected };
+        }
+      }
+      await breathe();
+      signal.throwIfAborted();
       if (view.getContext("webgl2")?.isContextLost()) {
         throw new Error("The graphics driver stopped. Reload the page.");
       }
-      sound.hear();
-      context.drawImage(view, 0, 0, width, height);
-      stamp(context);
-      await frames.add(frame / fps, 1 / fps);
-      progress((frame + 1) / count);
-      await breathe();
-      signal.throwIfAborted();
     }
+    await encoder.finish(pictures);
     if (track) await track.add(await sound.mix());
     await output.finalize();
     signal.throwIfAborted();
   } catch (error) {
     if (output.state !== "finalized") await output.cancel();
     throw error;
+  } finally {
+    encoder.close();
+    viewer.stopCapture();
   }
   return {
+    bytes: target.buffer!.byteLength,
     blob: new Blob([target.buffer!], { type: container.mimeType }),
     extension: container.fileExtension,
     silent: options.sound && !track,
   };
 };
 
-/** Renders a clip frame by frame, so a slow computer takes longer but drops nothing. */
+/** Dimensions the engine can capture: multiples of 8. */
+const shrink = (options: ClipOptions, scale: number): ClipOptions => {
+  const { width, height } = options;
+  const least = Math.min(1, SMALLEST_SIDE / Math.min(width, height));
+  const by = Math.min(Math.max(scale, least), 1);
+  return {
+    ...options,
+    width: Math.round((width * by) / 8) * 8,
+    height: Math.round((height * by) / 8) * 8,
+  };
+};
+
+/**
+ * Renders a clip frame by frame, so a slow computer takes longer but drops nothing. A clip that
+ * wouldn't fit its limit is made in a lower resolution or at 30 fps.
+ */
 export const renderClip = async (
   viewer: Viewer,
   view: HTMLCanvasElement,
@@ -146,23 +217,48 @@ export const renderClip = async (
   progress: Progress,
   signal: AbortSignal,
 ) => {
-  const { start, end, width, height, fps, speed, limit } = options;
+  const { start, end, fps, speed, limit, sound } = options;
   const seconds = (end - start) / 1000 / speed;
-  const best = width * height * fps * BITS_PER_PIXEL;
   const room = limit
-    ? (limit * 8 * LIMIT_MARGIN) / seconds - (options.sound ? AUDIO_BITRATE : 0)
+    ? Math.max(
+        (limit * 8 * LIMIT_MARGIN) / seconds - (sound ? AUDIO_BITRATE : 0),
+        MIN_BITRATE,
+      )
     : Infinity;
-  let bitrate = Math.max(Math.min(best, room), MIN_BITRATE);
-  for (let attempt = 1; ; attempt++) {
+  const format = await pickFormat(options, room);
+  const affordable = (rate: number) =>
+    room / (LEAST_BITRATE[format.video] * Math.sqrt(rate));
+  const wanted = options.width * options.height;
+  const smoothPixels =
+    format.video === "avc" ? Math.min(wanted, SMOOTH_PIXELS) : wanted;
+  const calmer = fps > CALM_FPS && affordable(fps) < smoothPixels;
+  const rate = calmer ? CALM_FPS : fps;
+  let tried = shrink(
+    { ...options, fps: rate },
+    Math.sqrt(affordable(rate) / wanted),
+  );
+  let spare = 1;
+  for (;;) {
+    const { width, height } = tried;
+    const best = width * height * rate * BITS_PER_PIXEL;
+    const bitrate = Math.round(Math.min(best, room * spare));
     const clip = await encode(
       viewer,
       view,
-      options,
-      Math.round(bitrate),
+      tried,
+      format,
+      bitrate,
       progress,
       signal,
     );
-    if (!limit || clip.blob.size <= limit || attempt === ATTEMPTS) return clip;
-    bitrate *= (limit / clip.blob.size) * LIMIT_MARGIN;
+    const smaller =
+      limit && clip.bytes > limit
+        ? shrink(tried, Math.sqrt(limit / clip.bytes) * LIMIT_MARGIN)
+        : tried;
+    if (clip.blob && smaller.width === width) {
+      return { ...clip, blob: clip.blob, width, height, fps: rate };
+    }
+    tried = smaller;
+    spare *= limit ? limit / clip.bytes : 1;
   }
 };

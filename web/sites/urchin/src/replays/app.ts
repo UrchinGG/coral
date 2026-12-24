@@ -250,17 +250,12 @@ const run = async (viewer: Viewer) => {
     on: () => viewer.autoCamera,
     toggle: () => (viewer.autoCamera = !viewer.autoCamera),
   });
-  const canvas = bindCanvas(
-    viewer,
-    follow,
-    hud.isOpen,
-    (index, { clientX, clientY }) => {
-      const tags = session?.match.players[index ?? -1]?.tags ?? [];
-      if (tags.length) showTagTip(tags, clientX, clientY);
-      else hideTagTip();
-    },
-  );
-  const clip = bindClip(viewer, canvas, () => library.setOpen(false));
+  bindCanvas(viewer, follow, hud.isOpen, (index, { clientX, clientY }) => {
+    const tags = session?.match.players[index ?? -1]?.tags ?? [];
+    if (tags.length) showTagTip(tags, clientX, clientY);
+    else hideTagTip();
+  });
+  const clip = bindClip(viewer, () => library.setOpen(false));
   $("#library-toggle").addEventListener("click", clip.close);
   bindTooltips();
   if (viewer.adapter.software) showGpuNotice();

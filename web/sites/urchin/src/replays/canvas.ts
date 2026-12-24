@@ -35,7 +35,6 @@ export const bindCanvas = (
   let pressed: PointerEvent | undefined;
   let hovered: PointerEvent | undefined;
   let lastTap: PointerEvent | undefined;
-  let fixed = false;
   const { software, tier } = viewer.adapter;
 
   const tappable = () => viewer.camera !== "fly" && !chatting();
@@ -135,7 +134,6 @@ export const bindCanvas = (
   };
 
   const resize = () => {
-    if (fixed) return;
     const { clientWidth, clientHeight } = canvas;
     viewer.resize(
       clientWidth,
@@ -170,16 +168,4 @@ export const bindCanvas = (
   resize();
   inset();
   followMotion();
-
-  return {
-    /** Draws at an exact size, whatever the page's, until `fit` is called. */
-    fix(width: number, height: number) {
-      fixed = true;
-      viewer.resize(width, height, 1);
-    },
-    fit() {
-      fixed = false;
-      resize();
-    },
-  };
 };
