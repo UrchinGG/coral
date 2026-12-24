@@ -40,14 +40,7 @@ const readTime = (text: string) => {
 
 const megabytes = (bytes: number) => `${(bytes / 1e6).toFixed(1)} MB`;
 
-export const bindClip = (
-  viewer: Viewer,
-  canvas: {
-    fix: (width: number, height: number) => void;
-    fit: () => void;
-  },
-  onOpen: () => void,
-) => {
+export const bindClip = (viewer: Viewer, onOpen: () => void) => {
   const view = $<HTMLCanvasElement>("#view");
   const panel = $("#clip");
   const toggle = $("#clip-toggle");
@@ -338,6 +331,7 @@ export const bindClip = (
     const clipped = match;
     const resumeAt = viewer.time;
     const { width, height } = size();
+    const fps = Number(option("fps"));
     const limited = option("limit") === "discord";
     const name = fileName("");
     setPreviewing(false);
@@ -345,17 +339,16 @@ export const bindClip = (
     viewer.input(new Event("blur"));
     showProgress(0);
     showDialog("Rendering Clip");
-    canvas.fix(width, height);
     try {
       const { renderClip } = await import("./clip-render");
-      const { blob, extension, silent } = await renderClip(
+      const { blob, extension, silent, ...made } = await renderClip(
         viewer,
         view,
         {
           ...range,
           width,
           height,
-          fps: Number(option("fps")),
+          fps,
           speed: Number(option("speed")),
           sound: checked("sound"),
           limit: limited ? DISCORD_LIMIT : undefined,
@@ -367,10 +360,13 @@ export const bindClip = (
       download.download = name + extension;
       video.hidden = download.hidden = false;
       const notes = [
-        `${width}×${height}, ${megabytes(blob.size)}.`,
+        `${made.width}×${made.height}, ${made.fps} fps, ${megabytes(blob.size)}.`,
+        made.height < height || made.fps < fps
+          ? "The resolution or frame rate was lowered to fit in 10 MB."
+          : "",
         silent ? "This browser can't encode sound, so the clip is silent." : "",
         limited && blob.size > DISCORD_LIMIT
-          ? "It didn't fit in 10 MB. Try a shorter clip or a lower resolution."
+          ? "It didn't fit in 10 MB. Try a shorter clip."
           : "",
       ];
       showDialog("Clip Ready", notes.filter(Boolean).join(" "), true);
@@ -388,7 +384,6 @@ export const bindClip = (
       }
     } finally {
       rendering = undefined;
-      canvas.fit();
       if (match === clipped) viewer.seek(resumeAt);
     }
   };

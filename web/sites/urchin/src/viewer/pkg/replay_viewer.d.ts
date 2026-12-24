@@ -61,6 +61,10 @@ export class Viewer {
     private constructor();
     free(): void;
     [Symbol.dispose](): void;
+    /**
+     * Like `renderAt`, but off screen, for `takeCaptured`. Also draws on screen if `shown`.
+     */
+    capture(time: number, dt: number, shown: boolean): void;
     static create(canvas: HTMLCanvasElement, web_gpu: boolean): Promise<Viewer>;
     follow(index: number): void;
     frame(now: number): void;
@@ -82,6 +86,16 @@ export class Viewer {
     setReducedMotion(reduced: boolean): void;
     setSkin(index: number, rgba: Uint8Array): void;
     setSpeed(speed: number): void;
+    /**
+     * Makes `capture` draw at this size, stamped with an RGBA image at a spot in the picture.
+     */
+    startCapture(width: number, height: number, mark: Uint8Array, mark_width: number, mark_x: number, mark_y: number): void;
+    stopCapture(): void;
+    /**
+     * Copies the oldest captured picture not yet taken into an array as BT.709 I420. Says no until
+     * the GPU is done with it.
+     */
+    takeCaptured(into: Uint8Array): boolean;
     toggle(): void;
     readonly adapter: Adapter;
     autoCamera: boolean;
@@ -107,6 +121,7 @@ export interface InitOutput {
     readonly viewer_adapter: (a: number) => any;
     readonly viewer_autoCamera: (a: number) => number;
     readonly viewer_camera: (a: number) => [number, number];
+    readonly viewer_capture: (a: number, b: number, c: number, d: number) => void;
     readonly viewer_create: (a: any, b: number) => any;
     readonly viewer_durationMs: (a: number) => number;
     readonly viewer_flySpeed: (a: number) => number;
@@ -138,13 +153,16 @@ export interface InitOutput {
     readonly viewer_set_followDistance: (a: number, b: number) => void;
     readonly viewer_set_nameTags: (a: number, b: number) => void;
     readonly viewer_soundNames: (a: number) => [number, number];
+    readonly viewer_startCapture: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number];
+    readonly viewer_stopCapture: (a: number) => void;
+    readonly viewer_takeCaptured: (a: number, b: any) => [number, number, number];
     readonly viewer_time: (a: number) => number;
     readonly viewer_toggle: (a: number) => void;
     readonly wasm_bindgen__convert__closures_____invoke__h0336e21b40292da5: (a: number, b: number, c: any, d: any) => void;
     readonly wasm_bindgen__convert__closures_____invoke__h874035d0ffbb1438: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen__convert__closures_____invoke__h874035d0ffbb1438_38: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen__convert__closures_____invoke__h874035d0ffbb1438_39: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen__convert__closures_____invoke__h874035d0ffbb1438_40: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen__convert__closures_____invoke__h874035d0ffbb1438_42: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen__convert__closures_____invoke__h874035d0ffbb1438_43: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen__convert__closures_____invoke__h874035d0ffbb1438_44: (a: number, b: number, c: any) => [number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_exn_store: (a: number) => void;
