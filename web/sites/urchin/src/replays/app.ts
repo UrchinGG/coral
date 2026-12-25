@@ -211,14 +211,19 @@ const run = async (viewer: Viewer) => {
       session = {
         match,
         everyFrame: [
-          showTimeline(
+          timeline.show(
             match,
             input === requestedRecording ? requested.marks : [],
           ),
           hud.show(match),
           sound.show(viewer.soundNames),
         ],
-        everyTick: [panel.show(match), showPill(match), watchAfterFinal(match)],
+        everyTick: [
+          panel.show(match),
+          showPill(match),
+          timeline.showBridges(match),
+          watchAfterFinal(match),
+        ],
       };
       showSkins(viewer, match.info.skins);
       showSummary(match, name, bytes);
@@ -243,7 +248,7 @@ const run = async (viewer: Viewer) => {
 
   const playback = bindPlayback(viewer, seekBy, setCamera);
   const sound = bindSound(viewer);
-  const showTimeline = bindTimeline(seek);
+  const timeline = bindTimeline(seek);
   const hud = bindHud(() => stage.toggleAttribute("data-chat", false));
   const panel = bindPanel({ seekBefore, jump, follow, step: stepEvent });
   const showPill = bindPill(stepPlayer, {

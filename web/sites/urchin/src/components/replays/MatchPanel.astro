@@ -12,6 +12,7 @@ const kinds = [
   { kind: "final", label: "Finals" },
   { kind: "bed", label: "Beds" },
   { kind: "eliminated", label: "Teams" },
+  { kind: "bridge", label: "Bridges" },
 ];
 ---
 
@@ -62,7 +63,9 @@ const kinds = [
             class="chip"
             type="button"
             data-kind={kind}
-            aria-pressed={kind === "kill" ? "false" : "true"}
+            aria-pressed={
+              kind === "kill" || kind === "bridge" ? "false" : "true"
+            }
           >
             {label}
           </button>
@@ -293,14 +296,14 @@ const kinds = [
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 0.5rem;
+    gap: 0.25rem;
     padding: 0.25rem 0.625rem 0.375rem;
     background: var(--color-background);
   }
 
   .chip {
     height: 1.625rem;
-    padding: 0 0.4375rem;
+    padding: 0 0.3125rem;
 
     @media (pointer: coarse) {
       height: 2.25rem;
@@ -309,6 +312,12 @@ const kinds = [
 
   .steps {
     display: flex;
+
+    @media (pointer: fine) {
+      & .icon-button {
+        width: 1.5rem;
+      }
+    }
   }
 
   .list {

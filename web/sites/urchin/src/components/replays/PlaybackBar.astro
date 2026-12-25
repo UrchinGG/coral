@@ -24,6 +24,7 @@ import Icon from "./Icon.astro";
           <i class="hover"></i>
           <i class="played"></i>
         </div>
+        <div id="bridges" class="bridges" aria-hidden="true"></div>
         <div id="marks" class="marks" aria-hidden="true"></div>
         <div class="head" aria-hidden="true">
           <i></i>
@@ -266,6 +267,21 @@ import Icon from "./Icon.astro";
       left: calc(var(--start) * 100%);
       border-radius: var(--radius-xs) 0 0 var(--radius-xs);
       translate: -100% 0;
+    }
+  }
+
+  .bridges {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+
+    & :global(i) {
+      position: absolute;
+      top: calc(var(--rail) + 5px);
+      min-width: 3px;
+      height: 3px;
+      border-radius: 1px;
+      background: var(--color-info);
     }
   }
 

@@ -99,7 +99,7 @@ export const bindPanel = (actions: {
     empty.hidden = shown > 0;
     empty.textContent = events.length
       ? "Nothing matches the filters."
-      : "No kills, beds or final kills in this replay.";
+      : "No kills, beds, final kills or bridges in this replay.";
   };
 
   setOpen(pinned);
