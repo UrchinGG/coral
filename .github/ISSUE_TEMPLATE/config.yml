@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: API docs
+    url: https://urchin.gg/docs
+    about: Endpoints, authentication, rate limits and error codes
+  - name: Help with your API key or account
+    url: https://discord.gg/urchin
+    about: For locked or blocked keys, open a ticket in the Urchin Discord server

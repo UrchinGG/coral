@@ -1,0 +1,17 @@
+name: API suggestion
+description: Suggest a new endpoint, field or option, or a docs improvement
+labels: [enhancement, api]
+body:
+  - type: textarea
+    id: request
+    attributes:
+      label: What would you like the API to do?
+      description: Mention the endpoint if it changes an existing one.
+      placeholder: Add a parameter to GET /v3/player/tags that...
+    validations:
+      required: true
+  - type: textarea
+    id: use-case
+    attributes:
+      label: What are you building with it?
+      description: Optional. It helps us find the best way to support it.
