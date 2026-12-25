@@ -9,7 +9,7 @@ use serenity::all::*;
 use crate::framework::Data;
 use crate::utils::format_uuid_dashed;
 
-const TICKET_URL: &str = "https://discord.com/channels/1339318572069158962/1563910345532113027";
+pub const TICKET_URL: &str = "https://discord.com/channels/1339318572069158962/1563910345532113027";
 
 /// Grace period so a tag removed shortly after being added never reaches the player.
 const NOTICE_DELAY: Duration = Duration::from_secs(5 * 60);
