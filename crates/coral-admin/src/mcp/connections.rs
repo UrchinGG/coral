@@ -1,4 +1,5 @@
 use axum::extract::{Path, State};
+use axum::http::{HeaderMap, HeaderValue, header};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use chrono::{DateTime, Utc};
@@ -81,8 +82,7 @@ async fn disconnect(
     Extension(actor): Extension<AdminActor>,
     Path(id): Path<String>,
 ) -> Result<Json<Done>, AdminError> {
-    let own = state.grants.of(actor.discord_id).await?;
-    let Some((id, grant)) = own.into_iter().find(|(own, _)| *own == id) else {
+    let Some(grant) = state.grants.owned(&id, actor.discord_id).await? else {
         return Err(AdminError::NotFound("no such connected app".into()));
     };
     state.grants.end(&id, actor.discord_id).await?;
@@ -110,7 +110,14 @@ async fn approve(
     State(state): State<McpState>,
     Extension(actor): Extension<AdminActor>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Json<Answer>, AdminError> {
+    // Previews on other urchin.gg addresses get the same cookie, but must not connect apps.
+    if headers.get(header::ORIGIN).map(HeaderValue::as_bytes) != Some(state.issuer().as_bytes()) {
+        return Err(AdminError::Forbidden(
+            "Apps can only be connected from the live dashboard".into(),
+        ));
+    }
     let pending = state.grants.answer(&id).await?.ok_or_else(expired)?;
     let Pending {
         redirect_uri,

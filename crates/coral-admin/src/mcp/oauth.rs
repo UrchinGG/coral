@@ -11,6 +11,7 @@ use url::Url;
 
 use super::grants::{self, ACCESS_TTL, Client, Pending, Tokens};
 use super::{McpState, SCOPE};
+use crate::error::AdminError;
 use crate::perimeter::MOUNT;
 use crate::permissions::Permission;
 
@@ -23,12 +24,13 @@ const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "[::1]", "localhost"];
 const MAX_REDIRECTS: usize = 10;
 const MAX_REDIRECT_CHARS: usize = 500;
 const MAX_NAME_CHARS: usize = 60;
-const MAX_STATE_CHARS: usize = 2000;
+const MAX_STATE_CHARS: usize = 1000;
 const CHALLENGE_CHARS: usize = 43;
 const DEFAULT_NAME: &str = "Unnamed app";
 const CLIENT_IP_HEADER: &str = "cf-connecting-ip";
 const HOUR: Duration = Duration::from_secs(60 * 60);
 const REGISTRATIONS_PER_HOUR: u64 = 20;
+const SIGN_INS_PER_HOUR: u64 = 60;
 const CODE_GRANT: &str = "authorization_code";
 const REFRESH_GRANT: &str = "refresh_token";
 const BAD_LINK: &str = "This sign-in link isn't valid. Start again from your app.";
@@ -84,6 +86,14 @@ impl OauthError {
         }
     }
 
+    fn unavailable() -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            error: "temporarily_unavailable",
+            description: "Try again in a moment",
+        }
+    }
+
     fn invalid_grant() -> Self {
         Self::bad("invalid_grant", "Sign in again from your app")
     }
@@ -99,11 +109,14 @@ impl IntoResponse for OauthError {
 impl From<redis::RedisError> for OauthError {
     fn from(error: redis::RedisError) -> Self {
         tracing::error!("MCP sign-in could not reach Redis: {error}");
-        Self {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            error: "temporarily_unavailable",
-            description: "Try again in a moment",
-        }
+        Self::unavailable()
+    }
+}
+
+impl From<AdminError> for OauthError {
+    fn from(error: AdminError) -> Self {
+        tracing::error!("MCP sign-in could not read a staff rank: {error}");
+        Self::unavailable()
     }
 }
 
@@ -151,21 +164,7 @@ pub async fn register(
     headers: HeaderMap,
     body: Result<Json<Registration>, JsonRejection>,
 ) -> Result<Response, OauthError> {
-    let caller = headers
-        .get(CLIENT_IP_HEADER)
-        .and_then(|ip| ip.to_str().ok())
-        .unwrap_or("unknown");
-    let count = state
-        .grants
-        .count(&format!("register:{caller}"), HOUR)
-        .await?;
-    if count > REGISTRATIONS_PER_HOUR {
-        return Err(OauthError {
-            status: StatusCode::TOO_MANY_REQUESTS,
-            error: "slow_down",
-            description: "Too many apps registered from here. Try again later",
-        });
-    }
+    limit(&state, &headers, "register", REGISTRATIONS_PER_HOUR).await?;
     let Json(body) = body?;
     if !(1..=MAX_REDIRECTS).contains(&body.redirect_uris.len())
         || !body.redirect_uris.iter().all(|uri| allowed_redirect(uri))
@@ -198,8 +197,10 @@ pub async fn register(
 /// Checks the app's request, then hands over to the dashboard page where staff allow or deny it.
 pub async fn authorize(
     State(state): State<McpState>,
+    headers: HeaderMap,
     Query(query): Query<AuthorizeQuery>,
 ) -> Result<Response, OauthError> {
+    limit(&state, &headers, "authorize", SIGN_INS_PER_HOUR).await?;
     let Some(client_id) = query.client_id else {
         return Ok(bad_link());
     };
@@ -304,7 +305,7 @@ async fn exchange_code(state: &McpState, form: TokenForm) -> Result<Tokens, Oaut
     let matches = form.client_id.as_deref() == Some(code.request.client_id.as_str())
         && form.redirect_uri.as_deref() == Some(code.request.redirect_uri.as_str())
         && grants::pkce_matches(verifier, &code.request.challenge);
-    if !matches || !is_staff(state, code.discord_id).await {
+    if !matches || !is_staff(state, code.discord_id).await? {
         return Err(OauthError::invalid_grant());
     }
     Ok(state.grants.connect(code).await?)
@@ -315,26 +316,58 @@ async fn refresh(state: &McpState, form: TokenForm) -> Result<Tokens, OauthError
         .refresh_token
         .as_deref()
         .ok_or_else(OauthError::invalid_grant)?;
-    let (id, grant) = state
+    let (refresh, grant) = state
         .grants
-        .spend_refresh(token)
+        .by_refresh(token)
         .await?
         .ok_or_else(OauthError::invalid_grant)?;
     if form.client_id.as_deref() != Some(grant.client_id.as_str())
-        || !is_staff(state, grant.discord_id).await
+        || !is_staff(state, grant.discord_id).await?
     {
-        state.grants.end(&id, grant.discord_id).await?;
+        state
+            .grants
+            .end(&refresh.grant_id, grant.discord_id)
+            .await?;
+        return Err(OauthError::invalid_grant());
+    }
+    if !state.grants.spend(token, &refresh, &grant).await? {
         return Err(OauthError::invalid_grant());
     }
     state
         .grants
-        .renew(&id, grant)
+        .renew(&refresh.grant_id, grant)
         .await?
         .ok_or_else(OauthError::invalid_grant)
 }
 
-async fn is_staff(state: &McpState, discord_id: i64) -> bool {
-    state.auth.rank(discord_id).await >= Permission::Staff.minimum()
+async fn is_staff(state: &McpState, discord_id: i64) -> Result<bool, AdminError> {
+    Ok(state.auth.try_rank(discord_id).await? >= Permission::Staff.minimum())
+}
+
+/// Each of these stores something for anyone who asks, so one address only gets so many.
+async fn limit(
+    state: &McpState,
+    headers: &HeaderMap,
+    what: &str,
+    per_hour: u64,
+) -> Result<(), OauthError> {
+    let caller = headers
+        .get(CLIENT_IP_HEADER)
+        .and_then(|ip| ip.to_str().ok())
+        .unwrap_or("unknown");
+    if state
+        .grants
+        .count(&format!("{what}:{caller}"), HOUR)
+        .await?
+        > per_hour
+    {
+        return Err(OauthError {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            error: "slow_down",
+            description: "Too many tries from here. Try again later",
+        });
+    }
+    Ok(())
 }
 
 fn same_resource(state: &McpState, given: Option<&str>) -> bool {

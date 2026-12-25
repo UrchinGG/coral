@@ -133,11 +133,14 @@ mod tests {
 
     #[async_trait::async_trait]
     impl auth::StaffRanks for FixedRanks {
-        async fn rank(&self, discord_id: i64) -> database::AccessRank {
-            match discord_id {
+        async fn rank(
+            &self,
+            discord_id: i64,
+        ) -> Result<database::AccessRank, crate::error::AdminError> {
+            Ok(match discord_id {
                 HELPER => database::AccessRank::Helper,
                 _ => database::AccessRank::Default,
-            }
+            })
         }
     }
 

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::body::{Body, to_bytes};
@@ -17,6 +18,7 @@ use super::McpState;
 use crate::auth::{AuthConfig, StaffRanks};
 use crate::boot::BootSource;
 use crate::coverage::{Coverage, CoverageCache};
+use crate::error::AdminError;
 use crate::perimeter;
 use crate::session::SESSION_COOKIE;
 use crate::session::tests::MemorySessions;
@@ -24,21 +26,23 @@ use crate::session::tests::MemorySessions;
 const BASE: &str = "https://admin.example";
 const CALLBACK: &str = "http://127.0.0.1:4000/callback";
 const VERIFIER: &str = "a-verifier-that-is-long-enough-to-be-allowed-by-the-spec";
+const UUID: &str = "94589c87999b4a7ab3add2ae50711e64";
 const OWNER: i64 = 1;
 const HELPER: i64 = 2;
 const MEMBER: i64 = 3;
 
 #[derive(Default)]
-struct Ranks(Mutex<HashMap<i64, AccessRank>>);
+struct Ranks(Mutex<HashMap<i64, AccessRank>>, AtomicBool);
 
 #[async_trait::async_trait]
 impl StaffRanks for Ranks {
-    async fn rank(&self, discord_id: i64) -> AccessRank {
+    async fn rank(&self, discord_id: i64) -> Result<AccessRank, AdminError> {
+        if self.1.load(Ordering::Relaxed) {
+            return Err(AdminError::Database("secret".into()));
+        }
         let ranks = self.0.lock().unwrap();
-        ranks
-            .get(&discord_id)
-            .copied()
-            .unwrap_or(AccessRank::Default)
+        let rank = ranks.get(&discord_id).copied();
+        Ok(rank.unwrap_or(AccessRank::Default))
     }
 }
 
@@ -46,6 +50,7 @@ struct Site {
     app: Router,
     sessions: Arc<MemorySessions>,
     ranks: Arc<Ranks>,
+    mcp: McpState,
 }
 
 struct App {
@@ -68,6 +73,10 @@ fn stub_api() -> Router {
             get(|| async { Json(json!({ "total": 5 })) }),
         )
         .route(
+            "/status/budgets",
+            get(|| async { AdminError::Database("secret".into()) }),
+        )
+        .route(
             "/status/{view}",
             get(|| async { Json(json!({ "ok": true })) }),
         )
@@ -88,7 +97,8 @@ impl Site {
         let boot = BootSource::new(None, coverage, Vec::new());
         let mcp = McpState::unstored(auth.clone());
         Self {
-            app: perimeter::router(auth, boot, stub_api(), mcp),
+            app: perimeter::router(auth, boot, stub_api(), mcp.clone()),
+            mcp,
             sessions,
             ranks,
         }
@@ -115,6 +125,7 @@ impl Site {
             .uri(format!("/dashboard/api{path}"))
             .header(header::COOKIE, cookie)
             .header("sec-fetch-site", "same-origin")
+            .header(header::ORIGIN, BASE)
             .body(Body::empty())
             .unwrap();
         answer(self.send(request).await).await
@@ -298,7 +309,7 @@ async fn an_owner_connects_an_app_and_reads_without_keys_or_ips() {
     let (_, list) = site.rpc(app.access(), "tools/list", json!({})).await;
     assert_eq!(tool_names(&list).len(), 6, "{list}");
     let player = site
-        .tool(app.access(), "get_player", json!({ "uuid": "x" }))
+        .tool(app.access(), "get_player", json!({ "uuid": UUID }))
         .await;
     assert_eq!(
         player["result"]["content"][0]["text"],
@@ -409,22 +420,70 @@ async fn codes_need_their_verifier_and_client_and_work_once() {
 }
 
 #[tokio::test]
-async fn refreshing_rotates_tokens_and_reuse_disconnects_the_app() {
+async fn a_repeated_refresh_works_briefly_and_later_disconnects_the_app() {
     let site = Site::new();
     let app = site.connect(OWNER).await;
-    let (status, renewed) = site.refresh(&app.client_id, app.refresh()).await;
-    assert_eq!(status, StatusCode::OK);
-    let access = renewed["access_token"].as_str().unwrap();
-    assert_eq!(
-        site.rpc(access, "tools/list", json!({})).await.0,
-        StatusCode::OK
-    );
+    let mut access = vec![app.access().to_owned()];
+    for _ in 0..2 {
+        let (status, renewed) = site.refresh(&app.client_id, app.refresh()).await;
+        assert_eq!(status, StatusCode::OK);
+        access.push(renewed["access_token"].as_str().unwrap().to_owned());
+    }
+    for token in &access {
+        let (status, _) = site.rpc(token, "tools/list", json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    site.mcp.grants.forget_grace(app.refresh()).await;
     let (status, _) = site.refresh(&app.client_id, app.refresh()).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    for token in [access, app.access()] {
+    for token in &access {
         let (status, _) = site.rpc(token, "tools/list", json!({})).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
+}
+
+#[tokio::test]
+async fn a_database_outage_pauses_apps_without_disconnecting_them() {
+    let site = Site::new();
+    let app = site.connect(HELPER).await;
+    site.ranks.1.store(true, Ordering::Relaxed);
+    let (status, _) = site.rpc(app.access(), "tools/list", json!({})).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let (status, _) = site.refresh(&app.client_id, app.refresh()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    site.ranks.1.store(false, Ordering::Relaxed);
+    let (status, _) = site.refresh(&app.client_id, app.refresh()).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn previews_cannot_connect_apps_with_the_shared_cookie() {
+    let site = Site::new();
+    let (_, request) = site.ask().await;
+    let path = format!("/dashboard/api/connections/requests/{request}/approve");
+    for origin in [Some("https://pr-1.admin.example"), None] {
+        let cookie = format!("{SESSION_COOKIE}={}", site.sessions.sign_in(OWNER));
+        let mut approve = Request::post(&path)
+            .header(header::COOKIE, cookie)
+            .header("sec-fetch-site", "same-origin");
+        if let Some(origin) = origin {
+            approve = approve.header(header::ORIGIN, origin);
+        }
+        let response = site.send(approve.body(Body::empty()).unwrap()).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{origin:?}");
+    }
+}
+
+#[tokio::test]
+async fn server_errors_reach_apps_without_their_message() {
+    let site = Site::new();
+    let app = site.connect(OWNER).await;
+    let failed = site
+        .tool(app.access(), "status", json!({ "view": "budgets" }))
+        .await;
+    assert_eq!(failed["result"]["isError"], true, "{failed}");
+    let text = failed["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(text, "500 Internal Server Error: database");
 }
 
 #[tokio::test]
@@ -491,6 +550,16 @@ async fn registering_and_calling_are_rate_limited() {
         assert_eq!(site.register(CALLBACK).await.0, StatusCode::CREATED);
     }
     let (status, _) = site.register(CALLBACK).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+
+    let (_, client) = Site::new().register(CALLBACK).await;
+    let site = Site::new();
+    let client = client["client_id"].as_str().unwrap();
+    for _ in 0..60 {
+        let status = site.authorize(client, &[]).await.status();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    let status = site.authorize(client, &[]).await.status();
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
 
     let site = Site::new();
