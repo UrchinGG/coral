@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use redis::RedisResult;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -17,7 +17,7 @@ const GRANT_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const NEW_CLIENT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const USED_CLIENT_TTL: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 const REQUEST_TTL: Duration = Duration::from_secs(10 * 60);
-const REPEAT_GRACE_SECS: i64 = 60;
+const REPEAT_GRACE: TimeDelta = TimeDelta::seconds(15);
 const CODE_TTL: Duration = Duration::from_secs(5 * 60);
 
 /// An app that registered itself. Its name is whatever it claims to be.
@@ -51,6 +51,12 @@ pub struct Grant {
     pub client_name: String,
     pub created_at: DateTime<Utc>,
     pub renewed_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Refresh {
+    pub grant_id: String,
+    spent_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,39 +134,47 @@ impl Grants {
         self.issue_tokens(&id, &grant).await
     }
 
-    pub async fn by_refresh(&self, token: &str) -> RedisResult<Option<(String, Grant)>> {
-        let Some(id) = self.store.get(&refresh_key(token)).await? else {
+    pub async fn by_refresh(&self, token: &str) -> RedisResult<Option<(Refresh, Grant)>> {
+        let Some(refresh) = self.read::<Refresh>(&refresh_key(token)).await? else {
             return Ok(None);
         };
-        Ok(self.grant(&id).await?.map(|grant| (id, grant)))
+        let grant = self.grant(&refresh.grant_id).await?;
+        Ok(grant.map(|grant| (refresh, grant)))
     }
 
     /// Spends a refresh token, false when it was spent before. An app may repeat itself briefly,
     /// since an answer can get lost on the way; later than that a copy leaked, so the grant ends.
-    pub async fn spend(&self, token: &str, id: &str, grant: &Grant) -> RedisResult<bool> {
-        let key = spent_key(token);
-        let now = Utc::now().timestamp();
-        if self.store.claim(&key, now.to_string(), GRANT_TTL).await? {
-            return Ok(true);
+    /// The time is kept in the token's own record, so Redis cannot evict one without the other.
+    pub async fn spend(&self, token: &str, refresh: &Refresh, grant: &Grant) -> RedisResult<bool> {
+        let now = Utc::now();
+        if let Some(spent_at) = refresh.spent_at {
+            if now - spent_at <= REPEAT_GRACE {
+                return Ok(true);
+            }
+            tracing::warn!(
+                discord_id = grant.discord_id,
+                "a spent MCP refresh token came back; its app is disconnected"
+            );
+            self.end(&refresh.grant_id, grant.discord_id).await?;
+            return Ok(false);
         }
-        let spent_at = self.store.get(&key).await?;
-        let spent_at = spent_at.and_then(|at| at.parse::<i64>().ok());
-        if spent_at.is_some_and(|at| now - at <= REPEAT_GRACE_SECS) {
-            return Ok(true);
-        }
-        tracing::warn!(
-            discord_id = grant.discord_id,
-            "a spent MCP refresh token came back; its app is disconnected"
-        );
-        self.end(id, grant.discord_id).await?;
-        Ok(false)
+        let spent = Refresh {
+            spent_at: Some(now),
+            ..refresh.clone()
+        };
+        self.store
+            .replace(&refresh_key(token), to_json(&spent), GRANT_TTL)
+            .await
     }
 
     #[cfg(test)]
     pub async fn forget_grace(&self, token: &str) {
-        let ttl = GRANT_TTL;
-        self.store
-            .put(&spent_key(token), "0".into(), ttl)
+        let (refresh, _) = self.by_refresh(token).await.unwrap().unwrap();
+        let spent = Refresh {
+            spent_at: Some(DateTime::UNIX_EPOCH),
+            ..refresh
+        };
+        self.write(&refresh_key(token), &spent, GRANT_TTL)
             .await
             .unwrap();
     }
@@ -191,13 +205,13 @@ impl Grants {
 
     /// Ends the grant either kind of token belongs to.
     pub async fn revoke_token(&self, token: &str, client_id: &str) -> RedisResult<()> {
-        for key in [access_key(token), refresh_key(token)] {
-            if let Some(id) = self.store.get(&key).await?
-                && let Some(grant) = self.grant(&id).await?
-                && grant.client_id == client_id
-            {
-                self.end(&id, grant.discord_id).await?;
-            }
+        let access = self.store.get(&access_key(token)).await?;
+        let refresh = self.read::<Refresh>(&refresh_key(token)).await?;
+        if let Some(id) = access.or(refresh.map(|refresh| refresh.grant_id))
+            && let Some(grant) = self.grant(&id).await?
+            && grant.client_id == client_id
+        {
+            self.end(&id, grant.discord_id).await?;
         }
         Ok(())
     }
@@ -240,8 +254,11 @@ impl Grants {
         self.store
             .put(&access_key(&tokens.access), id.into(), ACCESS_TTL)
             .await?;
-        self.store
-            .put(&refresh_key(&tokens.refresh), id.into(), GRANT_TTL)
+        let refresh = Refresh {
+            grant_id: id.into(),
+            spent_at: None,
+        };
+        self.write(&refresh_key(&tokens.refresh), &refresh, GRANT_TTL)
             .await?;
         if let Some(client) = self.client(&grant.client_id).await? {
             self.write(&client_key(&grant.client_id), &client, USED_CLIENT_TTL)
@@ -306,8 +323,4 @@ fn access_key(token: &str) -> String {
 
 fn refresh_key(token: &str) -> String {
     format!("refresh:{}", hashed(token))
-}
-
-fn spent_key(token: &str) -> String {
-    format!("spent:{}", hashed(token))
 }

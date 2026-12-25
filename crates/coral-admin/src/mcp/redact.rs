@@ -1,5 +1,7 @@
 use serde_json::{Map, Value};
 
+use crate::traffic::class::known_method;
+
 /// Every field a tool result may contain. Anything else is dropped, so a field added to the
 /// dashboard later stays private until someone puts it here. Leave out whatever identifies an API
 /// key, a network or a device, and any text copied from a request.
@@ -184,6 +186,7 @@ const PUBLIC_FIELDS: &[&str] = &[
     "mojang_upstream",
     "oversized",
     "part",
+    "penalties",
     "previous",
     "refused",
     "rolled_to",
@@ -210,6 +213,7 @@ const PUBLIC_FIELDS: &[&str] = &[
 ];
 const LABELS: &str = "labels";
 const CAUSES: &str = "causes";
+const METHOD: &str = "method";
 const SUBJECTS: &str = "subjects";
 /// References that are a key, an IP, or a name exactly as someone sent it.
 const PRIVATE_KINDS: [&str; 3] = ["ip", "key", "name"];
@@ -232,6 +236,10 @@ fn keep_fields(value: &mut Value) {
         Value::Object(fields) => {
             fields.retain(|name, value| {
                 let counts = name == CAUSES && is_counts(value);
+                // Callers can make up a method, so it can hold any text.
+                if name == METHOD && !is_known_method(value) {
+                    return false;
+                }
                 (counts || PUBLIC_FIELDS.contains(&name.as_str())) && !is_private(value)
             });
             fields
@@ -274,6 +282,12 @@ fn keep_known_subjects(answer: &mut Value, labels: &Map<String, Value>) {
                 .collect();
         }
     }
+}
+
+fn is_known_method(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|method| known_method(method).is_ok())
 }
 
 fn is_counts(value: &Value) -> bool {
@@ -377,8 +391,21 @@ mod tests {
                 "hits": [{ "ref": { "kind": "player", "uuid": "u" }, "reason": "current name" }],
                 "failures": [{ "lookup": "plugin", "code": "database" }],
                 "callers": { "rows": [{ "requests": 3 }] },
+                "penalties": [{ "ttl_s": 3 }],
                 "causes": { "ok": 3 },
             })
+        );
+    }
+
+    #[test]
+    fn a_made_up_method_is_dropped() {
+        let answer = json!({ "items": [
+            { "method": "GET", "status": 200 },
+            { "method": "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d", "status": 404 },
+        ] });
+        assert_eq!(
+            kept(answer),
+            json!({ "items": [{ "method": "GET", "status": 200 }, { "status": 404 }] })
         );
     }
 

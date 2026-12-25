@@ -316,7 +316,7 @@ async fn refresh(state: &McpState, form: TokenForm) -> Result<Tokens, OauthError
         .refresh_token
         .as_deref()
         .ok_or_else(OauthError::invalid_grant)?;
-    let (id, grant) = state
+    let (refresh, grant) = state
         .grants
         .by_refresh(token)
         .await?
@@ -324,15 +324,18 @@ async fn refresh(state: &McpState, form: TokenForm) -> Result<Tokens, OauthError
     if form.client_id.as_deref() != Some(grant.client_id.as_str())
         || !is_staff(state, grant.discord_id).await?
     {
-        state.grants.end(&id, grant.discord_id).await?;
+        state
+            .grants
+            .end(&refresh.grant_id, grant.discord_id)
+            .await?;
         return Err(OauthError::invalid_grant());
     }
-    if !state.grants.spend(token, &id, &grant).await? {
+    if !state.grants.spend(token, &refresh, &grant).await? {
         return Err(OauthError::invalid_grant());
     }
     state
         .grants
-        .renew(&id, grant)
+        .renew(&refresh.grant_id, grant)
         .await?
         .ok_or_else(OauthError::invalid_grant)
 }
