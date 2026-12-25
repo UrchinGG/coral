@@ -73,6 +73,10 @@ fn stub_api() -> Router {
             get(|| async { Json(json!({ "total": 5 })) }),
         )
         .route(
+            "/traffic/hypixel-callers",
+            get(|| async { Json(json!({ "kinds": [] })) }),
+        )
+        .route(
             "/status/budgets",
             get(|| async { AdminError::Database("secret".into()) }),
         )
@@ -307,7 +311,7 @@ async fn an_owner_connects_an_app_and_reads_without_keys_or_ips() {
     assert_eq!(status, StatusCode::OK, "{hello}");
     assert_eq!(hello["result"]["serverInfo"]["name"], "urchin");
     let (_, list) = site.rpc(app.access(), "tools/list", json!({})).await;
-    assert_eq!(tool_names(&list).len(), 6, "{list}");
+    assert_eq!(tool_names(&list).len(), 7, "{list}");
     let player = site
         .tool(app.access(), "get_player", json!({ "uuid": UUID }))
         .await;
@@ -351,6 +355,30 @@ async fn a_helper_gets_only_what_their_rank_allows() {
         .tool(app.access(), "traffic", json!({ "view": "summary" }))
         .await;
     assert_eq!(summary["result"]["isError"], true, "{summary}");
+}
+
+#[tokio::test]
+async fn an_admin_sees_hypixel_callers_but_not_the_request_log() {
+    let site = Site::new();
+    let app = site.connect(HELPER).await;
+    let ranks = &site.ranks.0;
+    ranks.lock().unwrap().insert(HELPER, AccessRank::Admin);
+    let (_, list) = site.rpc(app.access(), "tools/list", json!({})).await;
+    assert_eq!(
+        tool_names(&list),
+        [
+            "search",
+            "get_player",
+            "get_account",
+            "status",
+            "traffic",
+            "hypixel"
+        ]
+    );
+    let callers = site
+        .tool(app.access(), "hypixel", json!({ "view": "callers" }))
+        .await;
+    assert_eq!(callers["result"]["isError"], false, "{callers}");
 }
 
 #[tokio::test]

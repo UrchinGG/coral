@@ -29,7 +29,7 @@ const DATE_TIME: &str = "date-time";
 const MAX_ROWS: u64 = 100;
 const DEFAULT_ROWS: u64 = 25;
 
-pub const TOOLS: [ToolSpec; 6] = [
+pub const TOOLS: [ToolSpec; 7] = [
     ToolSpec {
         name: "search",
         description: "Find members, Minecraft players and guilds by name, Discord ID or UUID. \
@@ -102,7 +102,7 @@ pub const TOOLS: [ToolSpec; 6] = [
     },
     ToolSpec {
         name: "traffic",
-        description: "API traffic over a window: a summary, the busiest routes, the top callers, \
+        description: "API traffic over a window: a summary, the busiest routes, the top API callers, \
                       or upstream calls to Hypixel and Mojang. Pass window, or both from and to. \
                       Only upstream is open to every staff rank; the rest is for owners.",
         needs: Permission::Staff,
@@ -125,6 +125,28 @@ pub const TOOLS: [ToolSpec; 6] = [
             let view = segment(&arguments, "view");
             arguments.remove("view");
             Call::get(with_query(&format!("/traffic/{view}"), &arguments))
+        },
+    },
+    ToolSpec {
+        name: "hypixel",
+        description: "Who uses up the Hypixel limit. callers ranks members by live Hypixel calls \
+                      today and over 7 days, per kind of key. The rest is about the allowance for \
+                      wasted calls: waste-charges totals them by reason and by route, \
+                      waste-at-risk lists members close to a block, and waste-peaks is each \
+                      key's highest spend. For the limit itself use status with view budgets.",
+        needs: Permission::KeyLimitsWrite,
+        fields: || {
+            json!({
+                "view": {
+                    "type": "string",
+                    "enum": ["callers", "waste-charges", "waste-at-risk", "waste-peaks"],
+                },
+            })
+        },
+        required: &["view"],
+        call: |arguments| match arguments.get("view").and_then(Value::as_str) {
+            Some("callers") => Call::get("/traffic/hypixel-callers".into()),
+            _ => Call::get(format!("/traffic/{}", segment(&arguments, "view"))),
         },
     },
     ToolSpec {
@@ -322,6 +344,16 @@ mod tests {
     }
 
     #[test]
+    fn every_hypixel_view_is_open_to_the_rank_that_sees_the_tool() {
+        let tool = ToolSpec::named("hypixel").unwrap();
+        for view in (tool.fields)()["view"]["enum"].as_array().unwrap() {
+            let call = call("hypixel", json!({ "view": view })).unwrap();
+            let needed = Permission::for_route(&call.method, &call.path);
+            assert_eq!(needed, tool.needs, "{view}");
+        }
+    }
+
+    #[test]
     fn unlisted_mistyped_and_missing_arguments_are_refused() {
         for (tool, arguments) in [
             ("query_requests", json!({ "ip": "1.2.3.4" })),
@@ -372,6 +404,7 @@ mod tests {
             ("get_account", json!({ "discord_id": "354598337325826048" })),
             ("status", json!({ "view": "health" })),
             ("traffic", json!({ "view": "summary" })),
+            ("hypixel", json!({ "view": "callers" })),
             ("query_requests", json!({})),
         ] {
             let call = call(tool, arguments).unwrap();
@@ -380,6 +413,6 @@ mod tests {
                 "{tool}"
             );
         }
-        assert_eq!(TOOLS.len(), 6);
+        assert_eq!(TOOLS.len(), 7);
     }
 }
