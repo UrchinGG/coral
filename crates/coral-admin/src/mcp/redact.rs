@@ -202,6 +202,20 @@ const PUBLIC_FIELDS: &[&str] = &[
     "uploads",
     "window",
     "windows",
+    // Hypixel calls
+    "allowance",
+    "blocked_keys",
+    "charges",
+    "clients",
+    "days",
+    "kinds",
+    "next_block_days",
+    "peaks",
+    "reasons",
+    "refill_per_day",
+    "spent",
+    "today",
+    "week",
     // The request log
     "body_subjects",
     "cause",
@@ -211,6 +225,8 @@ const PUBLIC_FIELDS: &[&str] = &[
     "outcome_status",
     "scanned_to",
 ];
+/// How many keys, or a list of their owners. On a member it holds the keys themselves.
+const KEYS: &str = "keys";
 const LABELS: &str = "labels";
 const CAUSES: &str = "causes";
 const METHOD: &str = "method";
@@ -240,7 +256,8 @@ fn keep_fields(value: &mut Value) {
                 if name == METHOD && !is_known_method(value) {
                     return false;
                 }
-                (counts || PUBLIC_FIELDS.contains(&name.as_str())) && !is_private(value)
+                let keys = name == KEYS && is_count_or_list(value);
+                (counts || keys || PUBLIC_FIELDS.contains(&name.as_str())) && !is_private(value)
             });
             fields
                 .iter_mut()
@@ -288,6 +305,11 @@ fn is_known_method(value: &Value) -> bool {
     value
         .as_str()
         .is_some_and(|method| known_method(method).is_ok())
+}
+
+fn is_count_or_list(value: &Value) -> bool {
+    let is_list = |items: &Vec<Value>| items.iter().all(Value::is_object);
+    value.is_number() || value.as_array().is_some_and(is_list)
 }
 
 fn is_counts(value: &Value) -> bool {
@@ -395,6 +417,42 @@ mod tests {
                 "causes": { "ok": 3 },
             })
         );
+    }
+
+    #[test]
+    fn hypixel_usage_keeps_owners_and_counts_but_no_keys_or_agents() {
+        let account = json!({ "kind": "account", "discord_id": "1", "member_id": 2 });
+        let answer = json!({
+            "kinds": [{
+                "kind": "personal",
+                "callers": [{ "account": account, "today": 3, "week": 9 }],
+            }],
+            "reasons": [{ "reason": "lookup", "today": 1, "week": 2, "keys": 1 }],
+            "clients": [{
+                "route": "/v3/player", "user_agent": "secret", "charges": 2, "keys": 1,
+                "blocked_keys": 0,
+            }],
+            "keys": [{ "account": account, "spent": 4.5, "key": "secret" }],
+        });
+        assert_eq!(
+            kept(answer),
+            json!({
+                "kinds": [{
+                    "kind": "personal",
+                    "callers": [{ "account": account, "today": 3, "week": 9 }],
+                }],
+                "reasons": [{ "reason": "lookup", "today": 1, "week": 2, "keys": 1 }],
+                "clients": [{ "route": "/v3/player", "charges": 2, "keys": 1, "blocked_keys": 0 }],
+                "keys": [{ "account": account, "spent": 4.5 }],
+            })
+        );
+        for keys in [
+            json!({ "personal": "secret" }),
+            json!(["secret"]),
+            json!("secret"),
+        ] {
+            assert_eq!(kept(json!({ "keys": keys })), json!({}));
+        }
     }
 
     #[test]
