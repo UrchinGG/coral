@@ -8,7 +8,8 @@
 # Usage: .github/fast-runner.sh on | off | off --now | status | watch
 #   off        lets the test jobs already sent here finish first
 #   off --now  stops at once; a test job running here fails and has to be re-run
-#   watch      runs until this machine shuts down, then does off --now; meant for a systemd user unit
+#   watch      waits until this machine shuts down or suspends, does off --now and exits; meant for
+#              a systemd user unit with Restart=always
 set -euo pipefail
 
 repo=${FAST_RUNNER_REPO:-UrchinGG/coral}
@@ -97,11 +98,11 @@ clear_stale() {
     done
 }
 
-# Runs under systemd-inhibit, which holds the shutdown back for a few seconds. Stopping later,
+# Runs under systemd-inhibit, which holds the shutdown or suspend back for a few seconds. Stopping later,
 # from a unit's ExecStop, could be too late: gh needs the network and the desktop keyring.
-wait_for_shutdown() {
+wait_for_power_down() {
     clear_stale &
-    grep -q -m 1 'PrepareForShutdown (true' < <(
+    grep -q -m 1 -E 'PrepareFor(Shutdown|Sleep) \(true' < <(
         gdbus monitor --system --dest org.freedesktop.login1 --object-path /org/freedesktop/login1
     )
     off --now
@@ -123,10 +124,10 @@ case "${1:-} ${2:-}" in
     "off --now") off --now ;;
     "status ") status ;;
     "watch ")
-        exec systemd-inhibit --what=shutdown --mode=delay --who="Fast CI runner" \
-            --why="Sending CI jobs back to the other runners" "$0" wait-for-shutdown
+        exec systemd-inhibit --what=shutdown:sleep --mode=delay --who="Fast CI runner" \
+            --why="Sending CI jobs back to the other runners" "$0" wait-for-power-down
         ;;
-    "wait-for-shutdown ") wait_for_shutdown ;;
+    "wait-for-power-down ") wait_for_power_down ;;
     *)
         echo "Usage: $0 on | off | off --now | status | watch" >&2
         exit 2
