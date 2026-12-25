@@ -41,6 +41,11 @@
     handle /dashboard* {
         reverse_proxy coral-admin:8080
     }
+    # Staff connect AI apps to the dashboard here.
+    @mcp path /mcp /oauth/* /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/mcp /.well-known/oauth-authorization-server
+    handle @mcp {
+        reverse_proxy coral-admin:8080
+    }
     @starfish_site path /starfish /starfish/*
     handle @starfish_site {
         uri strip_prefix /starfish

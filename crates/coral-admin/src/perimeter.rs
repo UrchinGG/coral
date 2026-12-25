@@ -7,17 +7,22 @@ use axum::routing::get;
 
 use crate::auth::{self, AuthConfig};
 use crate::boot::BootSource;
+use crate::mcp::{self, McpState};
 use crate::{layers, permissions, routes, security};
 
 /// Where the dashboard is served on the Urchin site; Caddy forwards this path to coral-admin.
 pub const MOUNT: &str = "/dashboard";
 
-pub fn router<S>(auth_config: Arc<AuthConfig>, boot: BootSource, api: Router<S>) -> Router<S>
-where
-    S: Clone + Send + Sync + 'static,
-{
+pub fn router(
+    auth_config: Arc<AuthConfig>,
+    boot: BootSource,
+    api: Router,
+    mcp: McpState,
+) -> Router {
+    let api = api.fallback(routes::api_not_found);
+    let tools_api = api.clone().layer(from_fn(permissions::authorize));
     let api = api
-        .fallback(routes::api_not_found)
+        .nest("/connections", mcp::connections::router(mcp.clone()))
         .layer(from_fn_with_state(
             auth_config.clone(),
             security::same_origin_writes,
@@ -39,6 +44,7 @@ where
             get(|| async { Redirect::permanent(MOUNT) }),
         )
         .nest(MOUNT, dashboard)
+        .merge(mcp::router(mcp, tools_api))
         .layer(from_fn(security::headers));
     layers::apply(app)
 }
@@ -110,7 +116,8 @@ mod tests {
                 CoverageCache::fixed(Coverage::default()),
                 Vec::new(),
             );
-            router(self.auth.clone(), boot, stub_api())
+            let mcp = McpState::unstored(self.auth.clone());
+            router(self.auth.clone(), boot, stub_api(), mcp)
                 .oneshot(request.body(Body::empty()).unwrap())
                 .await
                 .unwrap()

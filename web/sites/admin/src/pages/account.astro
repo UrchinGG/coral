@@ -59,12 +59,24 @@ import { page } from "@/lib/paths";
         <p class="meta"></p>
       </div>
     </section>
+
+    <section class="block" id="apps" hidden>
+      <div class="block-head">
+        <h2>Connected apps</h2>
+      </div>
+      <ul class="apps" role="list"></ul>
+      <p class="hint">
+        AI apps can read the dashboard as you, but not change anything. Add{" "}
+        <code class="server"></code> as an MCP server in Claude to connect it.
+      </p>
+    </section>
   </div>
 </Admin>
 
 <script>
   import { account } from "@shared/account";
-  import { el } from "@/lib/dom";
+  import { call, load } from "@/lib/api";
+  import { el, problem } from "@/lib/dom";
   import { FORMATS } from "@/lib/format";
   import {
     activityChart,
@@ -73,6 +85,7 @@ import { page } from "@/lib/paths";
     type KeyActivity,
   } from "@/lib/keychart";
   import { displayName, head, UNKNOWN_PLAYER } from "@/lib/minecraft";
+  import { can, session } from "@/lib/session";
   import { day } from "@/lib/time";
 
   interface Linked {
@@ -117,6 +130,12 @@ import { page } from "@/lib/paths";
     licensed: boolean;
     changes_left: number;
     version: string | null;
+  }
+
+  interface ConnectedApp {
+    id: string;
+    app: string;
+    connected_at: string;
   }
 
   const NEAR_LIMIT = 0.85;
@@ -322,9 +341,54 @@ import { page } from "@/lib/paths";
     section.hidden = false;
   }
 
+  function connectedApp(connected: ConnectedApp) {
+    const button = el("button", {
+      type: "button",
+      className: "button small",
+      textContent: "Disconnect",
+    });
+    const item = el(
+      "li",
+      {},
+      el("span", { textContent: connected.app }),
+      el("span", {
+        className: "dim",
+        textContent: `Connected ${day(connected.connected_at)}`,
+      }),
+      button,
+    );
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      try {
+        await call(`/connections/${connected.id}`, "DELETE");
+        item.remove();
+      } catch (error) {
+        button.disabled = false;
+        item.querySelector(".problem")?.remove();
+        item.append(problem((error as Error).message));
+      }
+    });
+    return item;
+  }
+
+  async function showApps() {
+    const section = document.getElementById("apps")!;
+    section.querySelector(".server")!.textContent = `${location.origin}/mcp`;
+    section.hidden = false;
+    const list = section.querySelector(".apps")!;
+    try {
+      const apps = await load<ConnectedApp[]>("/connections");
+      list.replaceChildren(...apps.map(connectedApp));
+    } catch (error) {
+      list.after(problem((error as Error).message, showApps));
+    }
+  }
+
   const activity = sharedActivity((window) =>
     me<Activity>(`activity?window=${window}`),
   );
+
+  if (can(await session(), "staff")) showApps();
 
   const user = await account();
   if (user) {
@@ -465,6 +529,31 @@ import { page } from "@/lib/paths";
       margin-left: auto;
       color: var(--color-text-muted);
       font-size: var(--text-xs);
+    }
+  }
+
+  .apps {
+    display: grid;
+    gap: 0.5rem;
+
+    &:empty {
+      display: none;
+    }
+
+    & :global(li) {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.25rem 0.75rem;
+      align-items: center;
+      font-size: var(--text-sm);
+    }
+
+    & :global(.dim) {
+      color: var(--color-text-muted);
+    }
+
+    & :global(.button) {
+      margin-left: auto;
     }
   }
 
