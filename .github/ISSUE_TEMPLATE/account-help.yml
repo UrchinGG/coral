@@ -7,13 +7,11 @@ body:
         # [Click here to get help on Discord](https://discord.gg/urchin)
 
         Open a ticket there. We can't fix keys or accounts from GitHub.
-  # GitHub needs one input per form. Issue bodies max out at 65,536 characters,
-  # so this minimum can never be met and the form can't be submitted.
-  - type: input
-    id: blocked
+  # .github/workflows/account-help.yml closes any issue that contains this label.
+  - type: checkboxes
+    id: discord
     attributes:
-      label: This form can't be submitted
-      description: Use the Discord link above.
-    validations:
-      required: true
-      min_length: 100000
+      label: Don't submit this form, it gets closed automatically
+      options:
+        - label: I understand that nobody can help with my key or account here
+          required: true
