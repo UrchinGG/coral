@@ -9,6 +9,7 @@ export function siteConfig(site: string, port: number) {
     trailingSlash: "never",
     build: { format: "file" },
     server: { port },
+    vite: { server: { strictPort: true } },
     env: {
       schema: {
         CORAL_API_URL: url("https://api.urchin.gg"),
