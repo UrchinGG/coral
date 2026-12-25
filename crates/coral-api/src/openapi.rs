@@ -16,6 +16,7 @@ use crate::{
         minecraft_auth::{ChallengeResponse, SignInRequest, SignInResponse},
         replays::{ReplayRecordingResponse, ReplayRequest},
         resolve::ResolveResponse,
+        search::{PlayerSearchResponse, SearchedPlayer},
         session::*,
         tags::{AddTagBody, LockRequest, RemoveTagBody, TargetQuery, UpdateTagBody},
         verify::{RedeemCodeResponse, StoreCodeRequest},
@@ -65,6 +66,7 @@ use crate::{
         crate::routes::hypixel::player,
         crate::routes::hypixel::guild,
         crate::routes::resolve::resolve_player,
+        crate::routes::search::search_players,
         crate::routes::verify::store_code,
         crate::routes::verify::redeem_code,
 
@@ -94,6 +96,7 @@ use crate::{
             AddTagBody, RemoveTagBody, UpdateTagBody, LockRequest, TargetQuery,
             PlayerStatsResponse,
             ResolveResponse,
+            PlayerSearchResponse, SearchedPlayer,
             StoreCodeRequest, RedeemCodeResponse,
             ChallengeResponse, SignInRequest, SignInResponse,
             AccessResponse, MemberAccess,

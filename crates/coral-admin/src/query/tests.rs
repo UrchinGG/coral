@@ -750,14 +750,14 @@ async fn player_searches_match_uuids_resolved_names_and_held_names() {
     clear(&fixture.db, from, to).await;
     let player = Uuid::parse_str("7300000a999b4a7ab3add2ae50711e64").unwrap();
     let hex = player.simple().to_string();
-    sqlx::query("DELETE FROM player_snapshots WHERE uuid = $1")
+    sqlx::query("DELETE FROM player_history WHERE uuid = $1")
         .bind(&hex)
         .execute(fixture.db.pool())
         .await
         .unwrap();
     sqlx::query(
-        "INSERT INTO player_snapshots (uuid, timestamp, username, is_baseline, data) VALUES
-         ($1, $2, 'HeldBefore', true, '{}'), ($1, $3, 'HeldAfter', true, '{}')",
+        "INSERT INTO player_history (uuid, timestamp, username, data) VALUES
+         ($1, $2, 'HeldBefore', '{}'), ($1, $3, 'HeldAfter', '{}')",
     )
     .bind(&hex)
     .bind(at(0, 0) - TimeDelta::days(30))

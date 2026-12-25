@@ -96,7 +96,7 @@ async fn player_briefs(db: &Database, players: &[Uuid]) -> Result<Vec<PlayerBrie
     let rows: Vec<BriefRow> = sqlx::query_as(
         "SELECT p.uuid::uuid AS player, tag.tag_type, owner.discord_id AS owner_discord,
                 owner.member_id AS owner_member,
-                (SELECT max(timestamp) FROM player_snapshots s WHERE s.uuid = p.uuid) AS last_seen
+                (SELECT max(timestamp) FROM player_history_with_legacy s WHERE s.uuid = p.uuid) AS last_seen
          FROM unnest($1::text[]) AS p(uuid)
          LEFT JOIN LATERAL (
              SELECT tag_type FROM (
@@ -163,7 +163,7 @@ mod tests {
     }
 
     async fn forget(db: &Database) {
-        for table in ["player_events", "player_snapshots", "member_mc_links"] {
+        for table in ["player_events", "player_history", "member_mc_links"] {
             sqlx::query(&format!("DELETE FROM {table} WHERE uuid = ANY($1)"))
                 .bind([LINKED, BARE])
                 .execute(db.pool())
@@ -183,8 +183,8 @@ mod tests {
                ($1, 'tag_set', 'sniper', 'old', now() - interval '3 days'),
                ($1, 'tag_clear', 'sniper', NULL, now() - interval '2 days'),
                ($1, 'tag_set', 'caution', 'kept', now() - interval '1 day')",
-            "INSERT INTO player_snapshots (uuid, timestamp, is_baseline, data)
-               VALUES ($1, '2020-02-01', true, '{}'), ($1, '2020-02-03', false, '{}')",
+            "INSERT INTO player_history (uuid, timestamp, data)
+               VALUES ($1, '2020-02-01', '{}'), ($1, '2020-02-03', '{}')",
         ] {
             sqlx::query(statement)
                 .bind(LINKED)

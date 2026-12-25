@@ -169,7 +169,7 @@ async fn snapshot_summary(db: &Database, uuid: &str) -> Result<SnapshotSummary, 
     let rows: Vec<MonthRow> = sqlx::query_as(
         "SELECT to_char(timestamp AT TIME ZONE 'UTC', 'YYYY-MM') AS month,
                 count(*) AS count, min(timestamp) AS first, max(timestamp) AS last
-         FROM player_snapshots WHERE uuid = $1
+         FROM player_history_with_legacy WHERE uuid = $1
          GROUP BY 1 ORDER BY 1",
     )
     .bind(uuid)
@@ -199,7 +199,7 @@ async fn name_spellings(
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT held.name, spelled.username
          FROM unnest($2::text[]) AS held(name)
-         CROSS JOIN LATERAL (SELECT username FROM player_snapshots
+         CROSS JOIN LATERAL (SELECT username FROM player_history_with_legacy
                              WHERE uuid = $1 AND lower(username) = held.name
                              ORDER BY timestamp DESC LIMIT 1) spelled",
     )
@@ -502,7 +502,7 @@ mod tests {
         let uuid = "73000018000040008000000000000001";
         let guild_id = "730000180000400080000001";
         for (statement, key) in [
-            ("DELETE FROM player_snapshots WHERE uuid = $1", uuid),
+            ("DELETE FROM player_history WHERE uuid = $1", uuid),
             ("DELETE FROM guild_current WHERE guild_id = $1", guild_id),
         ] {
             sqlx::query(statement)
@@ -512,10 +512,10 @@ mod tests {
                 .unwrap();
         }
         sqlx::query(
-            "INSERT INTO player_snapshots (uuid, timestamp, username, is_baseline, data) VALUES
-               ($1, '2020-01-31 23:00Z', 'kes_tr', true, '{}'),
-               ($1, '2020-03-02 00:00Z', 'Kestrel_', false, '{}'),
-               ($1, '2020-03-05 00:00Z', 'KESTREL_', false, '{}')",
+            "INSERT INTO player_history (uuid, timestamp, username, data) VALUES
+               ($1, '2020-01-31 23:00Z', 'kes_tr', '{}'),
+               ($1, '2020-03-02 00:00Z', 'Kestrel_', '{}'),
+               ($1, '2020-03-05 00:00Z', 'KESTREL_', '{}')",
         )
         .bind(uuid)
         .execute(db.pool())

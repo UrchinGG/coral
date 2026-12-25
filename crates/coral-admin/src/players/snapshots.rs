@@ -1,7 +1,7 @@
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Months, NaiveDate, NaiveTime, Utc};
-use database::{CacheRepository, Database};
+use database::{CacheRepository, Database, calculate_delta, deep_merge_mut};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use sqlx::FromRow;
@@ -145,18 +145,14 @@ pub async fn read_snapshot_at(
     query: SnapshotAtQuery,
 ) -> Result<SnapshotAt, AdminError> {
     let uuid = player.simple().to_string();
-    let (data, delta) = tokio::try_join!(
-        async {
-            CacheRepository::new(db.pool())
-                .get_snapshot_at(&uuid, query.ts)
-                .await
-                .context("rebuild the snapshot")
-        },
-        stored_delta(db, &uuid, query.ts),
-    )?;
-    let data = data.ok_or_else(|| {
-        AdminError::NotFound(format!("the player has no snapshot at {}", query.ts))
-    })?;
+    let data = CacheRepository::new(db.pool())
+        .get_snapshot_at(&uuid, query.ts)
+        .await
+        .context("rebuild the snapshot")?
+        .ok_or_else(|| {
+            AdminError::NotFound(format!("the player has no snapshot at {}", query.ts))
+        })?;
+    let delta = changes_at(db, &uuid, query.ts, &data).await?;
     Ok(SnapshotAt {
         ts: query.ts,
         data,
@@ -164,21 +160,23 @@ pub async fn read_snapshot_at(
     })
 }
 
-async fn stored_delta(
+/// What changed at `ts`, worked out from the undo stored for it.
+async fn changes_at(
     db: &Database,
     uuid: &str,
     ts: DateTime<Utc>,
+    data: &Value,
 ) -> Result<Option<Value>, AdminError> {
-    sqlx::query_scalar(
-        "SELECT data FROM player_snapshots
-         WHERE uuid = $1 AND timestamp = $2 AND NOT is_baseline
-         ORDER BY id DESC LIMIT 1",
-    )
-    .bind(uuid)
-    .bind(ts)
-    .fetch_optional(db.pool())
-    .await
-    .context("read the snapshot's stored changes")
+    let undo = CacheRepository::new(db.pool())
+        .undo_at(uuid, ts)
+        .await
+        .context("read the snapshot's stored changes")?;
+    let Some(undo) = undo else {
+        return Ok(None);
+    };
+    let mut before = data.clone();
+    deep_merge_mut(&mut before, &undo).context("apply the snapshot's stored changes")?;
+    Ok(calculate_delta(&before, data))
 }
 
 async fn snapshot_rows(
@@ -189,8 +187,8 @@ async fn snapshot_rows(
 ) -> Result<Vec<SnapshotRow>, AdminError> {
     let (from, until) = month.map(SnapshotMonth::bounds).unzip();
     sqlx::query_as(
-        "SELECT id, timestamp AS ts, source, is_baseline AS baseline, username
-         FROM player_snapshots
+        "SELECT id, timestamp AS ts, source, false AS baseline, username
+         FROM player_history_with_legacy
          WHERE uuid = $1
            AND ($2::timestamptz IS NULL OR timestamp >= $2)
            AND ($3::timestamptz IS NULL OR timestamp < $3)
@@ -249,16 +247,21 @@ mod tests {
 
     async fn snapshotted(db: &Database, player: Uuid) -> String {
         let uuid = player.simple().to_string();
-        sqlx::query("DELETE FROM player_snapshots WHERE uuid = $1")
-            .bind(&uuid)
-            .execute(db.pool())
-            .await
-            .unwrap();
+        for statement in [
+            "DELETE FROM player_history WHERE uuid = $1",
+            "DELETE FROM players WHERE uuid = $1",
+        ] {
+            sqlx::query(statement)
+                .bind(&uuid)
+                .execute(db.pool())
+                .await
+                .unwrap();
+        }
         uuid
     }
 
     #[tokio::test]
-    async fn snapshots_page_by_month_and_rebuild_from_the_baseline() {
+    async fn snapshots_page_by_month_and_rebuild_from_the_latest() {
         let Some(db) = crate::players::fixtures::database().await else {
             return;
         };
@@ -266,25 +269,30 @@ mod tests {
         let uuid = snapshotted(&db, player).await;
         let first_day = Utc.with_ymd_and_hms(2020, 2, 1, 0, 0, 0).unwrap();
         let next_month = Utc.with_ymd_and_hms(2020, 3, 1, 0, 0, 0).unwrap();
+        let february_snapshots = SNAPSHOT_PAGE_ROWS as i32 + 5;
         sqlx::query(
-            "INSERT INTO player_snapshots (uuid, timestamp, source, username, is_baseline, data)
-             SELECT $1, $2 + make_interval(mins => n), 'test', 'Snap', n = 0,
-                    CASE WHEN n = 0 THEN '{\"stats\":{\"wins\":0},\"name\":\"Snap\"}'::jsonb
-                         ELSE jsonb_build_object('stats', jsonb_build_object('wins', n)) END
-             FROM generate_series(0, $3) AS n",
+            "WITH player AS (INSERT INTO players (uuid) VALUES ($1))
+             INSERT INTO player_current (uuid, updated_at, data)
+             VALUES ($1, $2, '{\"stats\":{\"wins\":999},\"name\":\"Snap\"}')",
         )
         .bind(&uuid)
-        .bind(first_day)
-        .bind(SNAPSHOT_PAGE_ROWS as i32 + 4)
+        .bind(next_month)
         .execute(db.pool())
         .await
         .unwrap();
         sqlx::query(
-            "INSERT INTO player_snapshots (uuid, timestamp, source, username, is_baseline, data)
-             VALUES ($1, $2, 'test', 'Snap', false, '{\"stats\":{\"wins\":999}}')",
+            "INSERT INTO player_history (uuid, timestamp, source, username, data)
+             SELECT $1, $2 + make_interval(mins => n), 'test', 'Snap',
+                    CASE WHEN n = 0 THEN '{}'::bytea
+                         ELSE convert_to(jsonb_build_object('stats', jsonb_build_object('wins', n - 1))::text, 'UTF8') END
+             FROM generate_series(0, $4 - 1) AS n
+             UNION ALL
+             SELECT $1, $3, 'test', 'Snap', convert_to(jsonb_build_object('stats', jsonb_build_object('wins', $4 - 1))::text, 'UTF8')",
         )
         .bind(&uuid)
+        .bind(first_day)
         .bind(next_month)
+        .bind(february_snapshots)
         .execute(db.pool())
         .await
         .unwrap();
@@ -328,7 +336,6 @@ mod tests {
             SNAPSHOT_PAGE_ROWS as usize + 5
         );
         assert_eq!(rest.next_cursor, None);
-        assert!(rest.rows.last().unwrap().baseline);
 
         let at = first_day + TimeDelta::minutes(3);
         let rebuilt = read_snapshot_at(&db, player, SnapshotAtQuery { ts: at })
@@ -342,10 +349,14 @@ mod tests {
             rebuilt.delta,
             Some(serde_json::json!({ "stats": { "wins": 3 } }))
         );
-        let baseline = read_snapshot_at(&db, player, SnapshotAtQuery { ts: first_day })
+        let first = read_snapshot_at(&db, player, SnapshotAtQuery { ts: first_day })
             .await
             .unwrap();
-        assert_eq!(baseline.delta, None);
+        assert_eq!(
+            first.data,
+            serde_json::json!({ "stats": { "wins": 0 }, "name": "Snap" })
+        );
+        assert_eq!(first.delta, None);
         let missing = Uuid::parse_str("73000011000040008000000000000001").unwrap();
         assert_eq!(
             read_snapshot_at(&db, missing, SnapshotAtQuery { ts: at })

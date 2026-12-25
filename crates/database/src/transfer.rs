@@ -10,7 +10,6 @@ use crate::members::{COLUMNS as MEMBER_COLUMNS, Member};
 const SNOWFLAKE_COLUMNS: &[(&str, &str)] = &[
     ("player_events", "author"),
     ("player_events", "displaced_author"),
-    ("player_snapshots", "discord_id"),
     ("pending_tag_notices", "discord_id"),
     ("guild_config", "configured_by"),
     ("guild_sync_jobs", "created_by"),

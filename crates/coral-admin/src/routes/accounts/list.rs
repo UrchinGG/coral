@@ -312,7 +312,7 @@ fn push_text_match(sql: &mut QueryBuilder<'static, Postgres>, text: &str) {
         .push_bind(bare.clone())
         .push(" OR m.id IN (SELECT l.member_id FROM member_mc_links l WHERE l.unlinked_at IS NULL AND (l.uuid = ")
         .push_bind(bare)
-        .push(" OR l.uuid IN (SELECT s.uuid FROM player_snapshots s WHERE lower(s.username) = ")
+        .push(" OR l.uuid IN (SELECT s.uuid FROM player_history_with_legacy s WHERE lower(s.username) = ")
         .push_bind(text.to_lowercase())
         .push(")))")
         .push(" OR EXISTS (SELECT 1 FROM discord_username_cache c WHERE c.discord_id = m.discord_id AND ");
@@ -533,7 +533,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query("INSERT INTO player_snapshots (uuid, username, data) VALUES ($1, $2, '{}')")
+        sqlx::query("INSERT INTO player_history (uuid, username, data) VALUES ($1, $2, '{}')")
             .bind(&player)
             .bind(&name)
             .execute(&pool)
