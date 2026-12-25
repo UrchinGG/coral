@@ -1,0 +1,30 @@
+name: API problem
+description: An endpoint returns an error, wrong data, or is slow
+labels: [bug, api]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Issues are public. **Remove your API key or token** from anything you paste, including `?key=` in URLs.
+  - type: input
+    id: endpoint
+    attributes:
+      label: Endpoint
+      placeholder: GET /v3/player/tags
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What went wrong?
+      description: What you sent, what you got back, and what you expected instead.
+      placeholder: |
+        Looking up player "Notch" returns a 404 with { "error": "..." }.
+        I expected their tags.
+    validations:
+      required: true
+  - type: input
+    id: request-id
+    attributes:
+      label: Request ID
+      description: The `X-Request-Id` response header, if you have it. It lets us find your exact request.
