@@ -532,7 +532,7 @@ mod tests {
         };
         let repo = LeaderboardRepository::new(&pool);
         for board in Leaderboard::ALL {
-            repo.top(board, None, None, 10).await.unwrap();
+            repo.top(board, None, None, i64::MAX).await.unwrap();
             repo.top(board, Some(Utc::now()), Some("sniper"), 10)
                 .await
                 .unwrap();
