@@ -7,7 +7,7 @@ use serde::Deserialize;
 use crate::auth::AdminActor;
 use crate::error::AdminError;
 use crate::search::{
-    DEFAULT_HIT_LIMIT, MAX_HIT_LIMIT, MAX_QUERY_CHARS, SearchHit, SearchResults, Searcher,
+    DEFAULT_HIT_LIMIT, ForApp, MAX_HIT_LIMIT, MAX_QUERY_CHARS, SearchHit, SearchResults, Searcher,
 };
 use crate::state::AppState;
 
@@ -34,11 +34,13 @@ pub fn router() -> Router<AppState> {
 async fn local(
     State(state): State<AppState>,
     Extension(actor): Extension<AdminActor>,
+    for_app: Option<Extension<ForApp>>,
     body: Result<Json<SearchBody>, JsonRejection>,
 ) -> Result<Json<SearchResults>, AdminError> {
     let Json(body) = body?;
     body.validate()?;
     let results = Searcher::new(&state)
+        .for_app(for_app.is_some())
         .search(&body.q, body.limit, actor)
         .await?;
     Ok(Json(results))

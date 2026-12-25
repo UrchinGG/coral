@@ -17,6 +17,7 @@ const GRANT_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const NEW_CLIENT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const USED_CLIENT_TTL: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 const REQUEST_TTL: Duration = Duration::from_secs(10 * 60);
+const REPEAT_GRACE_SECS: i64 = 60;
 const CODE_TTL: Duration = Duration::from_secs(5 * 60);
 
 /// An app that registered itself. Its name is whatever it claims to be.
@@ -127,24 +128,41 @@ impl Grants {
         self.issue_tokens(&id, &grant).await
     }
 
-    /// The grant a refresh token belongs to, spending the token. A token spent twice means a copy
-    /// leaked, so the whole grant ends.
-    pub async fn spend_refresh(&self, token: &str) -> RedisResult<Option<(String, Grant)>> {
+    pub async fn by_refresh(&self, token: &str) -> RedisResult<Option<(String, Grant)>> {
         let Some(id) = self.store.get(&refresh_key(token)).await? else {
             return Ok(None);
         };
-        let Some(grant) = self.grant(&id).await? else {
-            return Ok(None);
-        };
-        if !self.store.claim(&spent_key(token), GRANT_TTL).await? {
-            tracing::warn!(
-                discord_id = grant.discord_id,
-                "a spent MCP refresh token came back; its app is disconnected"
-            );
-            self.end(&id, grant.discord_id).await?;
-            return Ok(None);
+        Ok(self.grant(&id).await?.map(|grant| (id, grant)))
+    }
+
+    /// Spends a refresh token, false when it was spent before. An app may repeat itself briefly,
+    /// since an answer can get lost on the way; later than that a copy leaked, so the grant ends.
+    pub async fn spend(&self, token: &str, id: &str, grant: &Grant) -> RedisResult<bool> {
+        let key = spent_key(token);
+        let now = Utc::now().timestamp();
+        if self.store.claim(&key, now.to_string(), GRANT_TTL).await? {
+            return Ok(true);
         }
-        Ok(Some((id, grant)))
+        let spent_at = self.store.get(&key).await?;
+        let spent_at = spent_at.and_then(|at| at.parse::<i64>().ok());
+        if spent_at.is_some_and(|at| now - at <= REPEAT_GRACE_SECS) {
+            return Ok(true);
+        }
+        tracing::warn!(
+            discord_id = grant.discord_id,
+            "a spent MCP refresh token came back; its app is disconnected"
+        );
+        self.end(id, grant.discord_id).await?;
+        Ok(false)
+    }
+
+    #[cfg(test)]
+    pub async fn forget_grace(&self, token: &str) {
+        let ttl = GRANT_TTL;
+        self.store
+            .put(&spent_key(token), "0".into(), ttl)
+            .await
+            .unwrap();
     }
 
     /// Fresh tokens for the grant, or none when it ended in the meantime.
@@ -157,6 +175,10 @@ impl Grants {
         if !self.store.replace(&grant_key(id), value, GRANT_TTL).await? {
             return Ok(None);
         }
+        // Redis may have evicted the list, and an app missing from it could not be disconnected.
+        self.store
+            .add_member(&owner_key(grant.discord_id), id)
+            .await?;
         self.issue_tokens(id, &grant).await.map(Some)
     }
 
@@ -194,6 +216,11 @@ impl Grants {
         }
         grants.sort_by_key(|(_, grant)| std::cmp::Reverse(grant.renewed_at));
         Ok(grants)
+    }
+
+    pub async fn owned(&self, id: &str, discord_id: i64) -> RedisResult<Option<Grant>> {
+        let grant = self.grant(id).await?;
+        Ok(grant.filter(|grant| grant.discord_id == discord_id))
     }
 
     pub async fn end(&self, id: &str, discord_id: i64) -> RedisResult<()> {

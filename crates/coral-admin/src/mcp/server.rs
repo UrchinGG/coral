@@ -18,12 +18,14 @@ use rmcp::{ErrorData, RoleServer, ServerHandler};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use super::redact::redact;
+use super::redact::keep_public;
 use super::tools::{Call, TOOLS, ToolSpec};
 use super::{McpState, SCOPE};
 use crate::audit;
 use crate::auth::AdminActor;
+use crate::error::AdminError;
 use crate::permissions::Permission;
+use crate::search::ForApp;
 
 const MINUTE: Duration = Duration::from_secs(60);
 const REQUESTS_PER_MINUTE: u64 = 120;
@@ -84,7 +86,7 @@ pub async fn entry(State(endpoint): State<McpEndpoint>, mut request: Request) ->
             return (StatusCode::TOO_MANY_REQUESTS, retry).into_response();
         }
         Ok(_) => {}
-        Err(error) => return unavailable(&error),
+        Err(error) => return unavailable(&error.into()),
     }
     request.extensions_mut().insert(actor);
     endpoint.transport.handle(request).await.into_response()
@@ -94,7 +96,7 @@ pub async fn entry(State(endpoint): State<McpEndpoint>, mut request: Request) ->
 async fn signed_in(
     state: &McpState,
     headers: &HeaderMap,
-) -> redis::RedisResult<Option<AdminActor>> {
+) -> Result<Option<AdminActor>, AdminError> {
     let token = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -107,7 +109,7 @@ async fn signed_in(
     };
     let actor = AdminActor {
         discord_id: grant.discord_id,
-        rank: state.auth.rank(grant.discord_id).await,
+        rank: state.auth.try_rank(grant.discord_id).await?,
     };
     Ok(actor.can(Permission::Staff).then_some(actor))
 }
@@ -119,8 +121,8 @@ fn sign_in_needed(state: &McpState) -> Response {
     (StatusCode::UNAUTHORIZED, headers).into_response()
 }
 
-fn unavailable(error: &redis::RedisError) -> Response {
-    tracing::error!("the MCP server could not reach Redis: {error}");
+fn unavailable(error: &AdminError) -> Response {
+    tracing::error!("the MCP server could not check a call: {error}");
     StatusCode::SERVICE_UNAVAILABLE.into_response()
 }
 
@@ -162,7 +164,7 @@ impl ServerHandler for Dashboard {
             .filter(|tool| actor.can(tool.needs))
             .ok_or_else(|| ErrorData::invalid_params("no such tool", None))?;
         let arguments = request.arguments.unwrap_or_default();
-        let details = json!({ "arguments": &arguments });
+        let details = json!({ "arguments": tool.loggable(&arguments) });
         let outcome = match tool.call(arguments) {
             Ok(call) => {
                 let pool = &self.state.pool;
@@ -190,6 +192,7 @@ impl Dashboard {
             .uri(call.path)
             .header(header::CONTENT_TYPE, "application/json")
             .extension(actor)
+            .extension(ForApp)
             .body(body)
             .map_err(|_| "the arguments do not form a valid request".to_owned())?;
         let Ok(response) = self.api.clone().oneshot(request).await;
@@ -199,11 +202,16 @@ impl Dashboard {
             .map_err(|_| too_large())?;
         let mut answer: Value = serde_json::from_slice(&bytes)
             .map_err(|_| format!("the dashboard answered {status} without JSON"))?;
+        if status.is_server_error() {
+            // The message can quote the database, so it stays in our own logs.
+            let code = answer["error"]["code"].as_str().unwrap_or("internal");
+            return Err(format!("{status}: {code}"));
+        }
         if !status.is_success() {
             let message = answer["error"]["message"].as_str().unwrap_or("no details");
             return Err(format!("{status}: {message}"));
         }
-        redact(&mut answer);
+        keep_public(&mut answer);
         let text = answer.to_string();
         if text.len() > MAX_RESULT_CHARS {
             return Err(too_large());

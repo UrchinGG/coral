@@ -1,59 +1,293 @@
-use serde_json::Value;
+use serde_json::{Map, Value};
 
-/// Fields that identify a key, a network or a device, or that can carry one in free text.
-/// `row` and `config` are raw database values.
-const PRIVATE_FIELDS: [&str; 22] = [
-    "api_key",
-    "body",
-    "config",
-    "country",
-    "headers",
-    "ip",
-    "ip_count",
-    "key",
-    "key_prefix",
-    "keys",
-    "last_ip",
-    "network",
-    "networks",
-    "path",
-    "personal",
-    "prefix",
-    "query",
-    "row",
-    "top_agent",
-    "top_ip",
-    "user_agent",
-    "developer",
+/// Every field a tool result may contain. Anything else is dropped, so a field added to the
+/// dashboard later stays private until someone puts it here. Leave out whatever identifies an API
+/// key, a network or a device, and any text copied from a request.
+const PUBLIC_FIELDS: &[&str] = &[
+    // References to members, players and guilds
+    "account",
+    "account_id",
+    "actor",
+    "author",
+    "by",
+    "discord_id",
+    "guild",
+    "guild_id",
+    "kind",
+    "member_id",
+    "player",
+    "ref",
+    "request_id",
+    "requester",
+    "service",
+    "slug",
+    "ts",
+    "uuid",
+    // Search
+    "code",
+    "exact",
+    "failures",
+    "hits",
+    "lookup",
+    "reason",
+    "score",
+    // Players
+    "active",
+    "also_primary_of",
+    "at",
+    "blacklist",
+    "color",
+    "count",
+    "current",
+    "dashed",
+    "display_name",
+    "displaced",
+    "ended",
+    "expires_at",
+    "first",
+    "first_seen",
+    "hide_username",
+    "history",
+    "how",
+    "id",
+    "joined",
+    "last",
+    "last_14d",
+    "last_24h",
+    "last_seen",
+    "linked_at",
+    "locked",
+    "locks",
+    "minecraft_block",
+    "month",
+    "months",
+    "name",
+    "names",
+    "owners",
+    "primary_shared_with",
+    "rank",
+    "relation",
+    "requesters_14d",
+    "requests",
+    "reviewed_by",
+    "session_markers",
+    "snapshots",
+    "tag",
+    "tag_type",
+    "unlinked_at",
+    // Members
+    "accepted_tags",
+    "access_level",
+    "accurate_verdicts",
+    "active_session",
+    "activity",
+    "bonus_verdicts",
+    "can_tag",
+    "can_vote",
+    "created_at",
+    "d14",
+    "effective_level",
+    "errors",
+    "former_minecraft",
+    "github_username",
+    "h24",
+    "incorrect_verdicts",
+    "is_owner",
+    "issued_at",
+    "items",
+    "join_date",
+    "key_locked",
+    "last_request_at",
+    "license_status",
+    "member",
+    "mentions_24h",
+    "minecraft",
+    "rate_limited_caller",
+    "rate_limited_upstream",
+    "rejected_tags",
+    "request_count",
+    "revoked_at",
+    "revoked_by",
+    "standing",
+    "starfish",
+    "status",
+    "strike_count",
+    "strikes",
+    "struck_by",
+    "tag_reason",
+    "tagging_disabled",
+    "user_id",
+    "vote_reason",
+    // Traffic
+    "background",
+    "c2xx",
+    "c401_invalid",
+    "c408",
+    "c413",
+    "c429_caller",
+    "c429_upstream",
+    "c4xx",
+    "c5xx",
+    "caller",
+    "callers",
+    "capacity",
+    "classes",
+    "delta",
+    "error_rate",
+    "from",
+    "generated_at",
+    "history_from",
+    "key_kind",
+    "last_hour",
+    "limit",
+    "method",
+    "p50",
+    "p95",
+    "p99",
+    "prev",
+    "range",
+    "rate_limited",
+    "remaining",
+    "resets_in_s",
+    "route",
+    "rpm_now",
+    "series",
+    "spark",
+    "step_s",
+    "subjects",
+    "t",
+    "to",
+    "totals",
+    "upstream",
+    "used",
+    "window_s",
+    // Status
+    "agents",
+    "anonymous",
+    "calls",
+    "discord",
+    "endpoint",
+    "endpoints",
+    "failing",
+    "failure_rate",
+    "flagged",
+    "hypixel",
+    "label",
+    "lag_s",
+    "last_10m",
+    "last_1h",
+    "last_limited",
+    "limited",
+    "loud",
+    "missing",
+    "mojang",
+    "mojang_upstream",
+    "oversized",
+    "part",
+    "previous",
+    "refused",
+    "rolled_to",
+    "rows",
+    "sampled_from",
+    "scanned_all",
+    "scope",
+    "share",
+    "stalled",
+    "starfish_bearer",
+    "total",
+    "ttl_s",
+    "uploads",
+    "window",
+    "windows",
+    // The request log
+    "body_subjects",
+    "cause",
+    "clamped_from",
+    "latency_ms",
+    "next_cursor",
+    "outcome_status",
+    "scanned_to",
 ];
-const PRIVATE_KINDS: [&str; 2] = ["ip", "key"];
+const LABELS: &str = "labels";
+const CAUSES: &str = "causes";
+const SUBJECTS: &str = "subjects";
+/// References that are a key, an IP, or a name exactly as someone sent it.
+const PRIVATE_KINDS: [&str; 3] = ["ip", "key", "name"];
 
-/// Removes API keys and network details at any depth, whatever the staff member may see in the
-/// dashboard: results go to an AI provider.
-pub fn redact(value: &mut Value) {
+/// Cuts a dashboard answer down to what may leave for an AI provider, whatever the staff member
+/// may see themselves.
+pub fn keep_public(answer: &mut Value) {
+    let labels = answer.get(LABELS).map(names).unwrap_or_default();
+    keep_known_subjects(answer, &labels);
+    keep_fields(answer);
+    if let Some(answer) = answer.as_object_mut()
+        && !labels.is_empty()
+    {
+        answer.insert(LABELS.into(), Value::Object(labels));
+    }
+}
+
+fn keep_fields(value: &mut Value) {
     match value {
         Value::Object(fields) => {
             fields.retain(|name, value| {
-                !PRIVATE_FIELDS.contains(&name.as_str()) && !is_private(value)
+                let counts = name == CAUSES && is_counts(value);
+                (counts || PUBLIC_FIELDS.contains(&name.as_str())) && !is_private(value)
             });
-            fields.values_mut().for_each(redact);
+            fields
+                .iter_mut()
+                .filter(|(name, _)| *name != CAUSES)
+                .for_each(|(_, value)| keep_fields(value));
         }
         Value::Array(items) => {
             items.retain(|item| !is_private(item));
-            items.iter_mut().for_each(redact);
+            items.iter_mut().for_each(keep_fields);
         }
         _ => {}
     }
 }
 
-/// References to an IP or a key, and search hits pointing at one.
+/// Labels are keyed by Discord id and player UUID instead of by field name.
+fn names(labels: &Value) -> Map<String, Value> {
+    ["discord", "minecraft"]
+        .into_iter()
+        .filter_map(|kind| {
+            let names = labels[kind].as_object()?;
+            let all_text = names.values().all(Value::is_string);
+            (all_text && !names.is_empty()).then(|| (kind.into(), names.clone().into()))
+        })
+        .collect()
+}
+
+/// A key sent where a player belongs looks like a player UUID, so requests only name players that
+/// have a known name.
+fn keep_known_subjects(answer: &mut Value, labels: &Map<String, Value>) {
+    let known = labels.get("minecraft");
+    let rows = answer.get_mut("items").and_then(Value::as_array_mut);
+    for row in rows.into_iter().flatten() {
+        if let Some(subjects) = row.get_mut(SUBJECTS).and_then(Value::as_array_mut) {
+            *subjects = subjects
+                .iter()
+                .filter_map(|subject| subject["player"].as_str())
+                .filter(|player| known.is_some_and(|known| known.get(*player).is_some()))
+                .map(|player| serde_json::json!({ "player": player }))
+                .collect();
+        }
+    }
+}
+
+fn is_counts(value: &Value) -> bool {
+    value
+        .as_object()
+        .is_some_and(|counts| counts.values().all(Value::is_number))
+}
+
+/// A private reference, or a search hit pointing at one.
 fn is_private(value: &Value) -> bool {
-    let kind = |value: &Value| {
-        value["kind"]
-            .as_str()
-            .is_some_and(|kind| PRIVATE_KINDS.contains(&kind))
-    };
-    kind(value) || kind(&value["ref"])
+    [&value["kind"], &value["ref"]["kind"]]
+        .iter()
+        .filter_map(|kind| kind.as_str())
+        .any(|kind| PRIVATE_KINDS.contains(&kind))
 }
 
 #[cfg(test)]
@@ -62,39 +296,97 @@ mod tests {
 
     use super::*;
 
+    fn kept(mut answer: Value) -> Value {
+        keep_public(&mut answer);
+        answer
+    }
+
     #[test]
-    fn keys_and_networks_are_removed_at_any_depth() {
-        let mut value = json!({
+    fn members_keep_their_record_but_no_keys_networks_or_raw_rows() {
+        let answer = json!({
             "account": { "kind": "account", "discord_id": "1" },
             "keys": { "personal": "secret", "developer": { "key": "secret" } },
             "member": { "id": 4, "row": { "api_key": "secret" }, "config": { "x": "secret" } },
             "activity": { "last_ip": { "kind": "ip", "ip": "secret" }, "mentions_24h": 2 },
-            "items": [{
-                "route": "/v3/player",
-                "path": "/v3/player?key=secret",
-                "query": "key=secret",
-                "requester": { "kind": "key", "prefix": "secret" },
-                "actor": { "kind": "account", "discord_id": "2" },
-                "user_agent": "secret",
-            }],
-            "hits": [
-                { "ref": { "kind": "ip", "ip": "secret" }, "reason": "secret" },
-                { "ref": { "kind": "player", "uuid": "u" }, "reason": "current name" },
-            ],
+            "minecraft": [{ "player": { "kind": "player", "uuid": "u" }, "relation": "alt" }],
+            "labels": { "discord": { "1": "racon" }, "minecraft": {}, "pending": ["x"] },
         });
-        redact(&mut value);
         assert_eq!(
-            value,
+            kept(answer),
             json!({
                 "account": { "kind": "account", "discord_id": "1" },
                 "member": { "id": 4 },
                 "activity": { "mentions_24h": 2 },
+                "minecraft": [{ "player": { "kind": "player", "uuid": "u" }, "relation": "alt" }],
+                "labels": { "discord": { "1": "racon" } },
+            })
+        );
+    }
+
+    #[test]
+    fn requests_lose_everything_the_caller_sent() {
+        let answer = json!({
+            "items": [{
+                "route": "/v3/player",
+                "path": "/v3/player?key=secret",
+                "query": "key=secret",
+                "error": "Player not found: secret",
+                "user_agent": "secret",
+                "country": "secret",
+                "key_prefix": "secret",
+                "requester": { "kind": "key", "prefix": "secret" },
+                "actor": { "kind": "account", "discord_id": "2" },
+                "subjects": [
+                    { "player": "known", "name": "secret", "raw": "secret", "form": "x" },
+                    { "player": "secret", "name": null, "raw": "secret", "form": "x" },
+                ],
+            }],
+            "labels": { "discord": {}, "minecraft": { "known": "oJugg" } },
+        });
+        assert_eq!(
+            kept(answer),
+            json!({
                 "items": [{
                     "route": "/v3/player",
                     "actor": { "kind": "account", "discord_id": "2" },
+                    "subjects": [{ "player": "known" }],
                 }],
-                "hits": [{ "ref": { "kind": "player", "uuid": "u" }, "reason": "current name" }],
+                "labels": { "minecraft": { "known": "oJugg" } },
             })
+        );
+    }
+
+    #[test]
+    fn searches_and_status_lose_echoes_agents_and_messages() {
+        let answer = json!({
+            "interpretations": ["secret"],
+            "hits": [
+                { "ref": { "kind": "ip", "ip": "secret" }, "reason": "secret" },
+                { "ref": { "kind": "name", "name": "secret" }, "reason": "secret" },
+                { "ref": { "kind": "player", "uuid": "u" }, "reason": "current name" },
+            ],
+            "failures": [{ "lookup": "plugin", "code": "database", "message": "secret" }],
+            "callers": { "rows": [{ "client": "secret", "requests": 3 }] },
+            "networks": { "rows": [{ "top_ip": "secret" }] },
+            "penalties": [{ "bucket": "secret", "ttl_s": 3 }],
+            "causes": { "ok": 3 },
+        });
+        assert_eq!(
+            kept(answer),
+            json!({
+                "hits": [{ "ref": { "kind": "player", "uuid": "u" }, "reason": "current name" }],
+                "failures": [{ "lookup": "plugin", "code": "database" }],
+                "callers": { "rows": [{ "requests": 3 }] },
+                "causes": { "ok": 3 },
+            })
+        );
+    }
+
+    #[test]
+    fn a_field_nobody_listed_is_dropped() {
+        assert_eq!(
+            kept(json!({ "name": "x", "brand_new": "secret" })),
+            json!({ "name": "x" })
         );
     }
 }

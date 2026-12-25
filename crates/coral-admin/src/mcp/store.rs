@@ -15,8 +15,8 @@ pub trait Store: Send + Sync {
     async fn get(&self, key: &str) -> RedisResult<Option<String>>;
     /// Reads and removes in one step, so a one-time value is only ever handed out once.
     async fn take(&self, key: &str) -> RedisResult<Option<String>>;
-    /// True for the first caller only, until the claim expires.
-    async fn claim(&self, key: &str, ttl: Duration) -> RedisResult<bool>;
+    /// Sets `key` only while it is free: true for the first caller, until the claim expires.
+    async fn claim(&self, key: &str, value: String, ttl: Duration) -> RedisResult<bool>;
     /// Counts one more use of `key` in a window that starts with its first use.
     async fn count(&self, key: &str, window: Duration) -> RedisResult<u64>;
     async fn add_member(&self, key: &str, member: &str) -> RedisResult<()>;
@@ -55,11 +55,14 @@ impl Store for RedisPool {
         self.connection().get_del(full(key)).await
     }
 
-    async fn claim(&self, key: &str, ttl: Duration) -> RedisResult<bool> {
+    async fn claim(&self, key: &str, value: String, ttl: Duration) -> RedisResult<bool> {
         let options = SetOptions::default()
             .conditional_set(ExistenceCheck::NX)
             .with_expiration(SetExpiry::EX(ttl.as_secs()));
-        let set: Option<String> = self.connection().set_options(full(key), 1, options).await?;
+        let set: Option<String> = self
+            .connection()
+            .set_options(full(key), value, options)
+            .await?;
         Ok(set.is_some())
     }
 
@@ -128,9 +131,13 @@ pub mod tests {
             Ok(self.values.lock().unwrap().remove(key))
         }
 
-        async fn claim(&self, key: &str, _: Duration) -> RedisResult<bool> {
+        async fn claim(&self, key: &str, value: String, _: Duration) -> RedisResult<bool> {
             let mut values = self.values.lock().unwrap();
-            Ok(values.insert(key.into(), "1".into()).is_none())
+            let free = !values.contains_key(key);
+            if free {
+                values.insert(key.into(), value);
+            }
+            Ok(free)
         }
 
         async fn count(&self, key: &str, _: Duration) -> RedisResult<u64> {
@@ -169,8 +176,9 @@ pub mod tests {
         assert_eq!(store.get(&key("a")).await.unwrap().as_deref(), Some("1"));
         assert_eq!(store.take(&key("a")).await.unwrap().as_deref(), Some("1"));
         assert_eq!(store.take(&key("a")).await.unwrap(), None);
-        assert!(store.claim(&key("c"), minute).await.unwrap());
-        assert!(!store.claim(&key("c"), minute).await.unwrap());
+        assert!(store.claim(&key("c"), "1".into(), minute).await.unwrap());
+        assert!(!store.claim(&key("c"), "2".into(), minute).await.unwrap());
+        assert_eq!(store.get(&key("c")).await.unwrap().as_deref(), Some("1"));
         assert_eq!(store.count(&key("n"), minute).await.unwrap(), 1);
         assert_eq!(store.count(&key("n"), minute).await.unwrap(), 2);
         store.add_member(&key("s"), "x").await.unwrap();
