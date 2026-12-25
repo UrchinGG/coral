@@ -562,7 +562,7 @@ impl<'a> WrappedRepository<'a> {
                  UNION ALL
                  SELECT voter_id, correct FROM legacy
              ) t
-             GROUP BY voter_id HAVING SUM(n) > 0 ORDER BY 2 DESC",
+             GROUP BY voter_id HAVING SUM(n) > 0 ORDER BY 2 DESC, 1",
             legacy_votes_sql(rules.bonus_weight, "$1", "$2"),
         ))
         .bind(w.start)
@@ -580,7 +580,7 @@ impl<'a> WrappedRepository<'a> {
                  UNION ALL
                  SELECT voter_id, correct + wrong FROM legacy
              ) t
-             GROUP BY voter_id HAVING SUM(n) > 0 ORDER BY 2 DESC",
+             GROUP BY voter_id HAVING SUM(n) > 0 ORDER BY 2 DESC, 1",
             legacy_votes_sql(0, "$1", "$2"),
         ))
         .bind(w.start)
@@ -1175,7 +1175,7 @@ mod tests {
             .unwrap();
         assert_eq!(rows.iter().find(|r| r.0 == voter).map(|r| r.1), Some(1));
         for board in Leaderboard::ALL {
-            if board != Leaderboard::CorrectVotes {
+            if board.supports_periods() {
                 LeaderboardRepository::new(&pool)
                     .ranking(board, w.start, w.end)
                     .await
