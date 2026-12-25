@@ -1,3 +1,4 @@
+import type { Bridge } from "../viewer/pkg/replay_viewer.js";
 import { $, clock, h } from "./dom";
 import type { Match } from "./match";
 
@@ -7,6 +8,7 @@ export const bindTimeline = (seek: (time: number) => void) => {
   let duration = 1;
   let pendingSeek: number | undefined;
   let pressed = false;
+  let bridges: Bridge[] = [];
 
   const fraction = (clientX: number) => {
     const { left, width } = track.getBoundingClientRect();
@@ -26,7 +28,13 @@ export const bindTimeline = (seek: (time: number) => void) => {
   const hover = (event: PointerEvent) => {
     const x = fraction(event.clientX);
     track.style.setProperty("--hover", String(x));
-    tip.textContent = clock(x * duration);
+    const time = x * duration;
+    const bridge = bridges.find(
+      ({ startMs, endMs }) => startMs <= time && time <= endMs,
+    );
+    tip.textContent = bridge
+      ? `${clock(time)}, bridged ${bridge.blocks} blocks`
+      : clock(time);
     tip.hidden = false;
     const room = track.clientWidth - tip.offsetWidth;
     tip.style.translate = `${Math.min(Math.max(x * track.clientWidth - tip.offsetWidth / 2, 0), room)}px`;
@@ -65,7 +73,7 @@ export const bindTimeline = (seek: (time: number) => void) => {
     if (!pressed) leave();
   });
 
-  return (match: Match, marks: number[]) => {
+  const show = (match: Match, marks: number[]) => {
     duration = match.info.durationMs;
     $("#marks").replaceChildren(
       ...marks
@@ -88,4 +96,27 @@ export const bindTimeline = (seek: (time: number) => void) => {
       $("#time").textContent = clock(time);
     };
   };
+
+  /** Marks the bridges of whoever the camera is on. */
+  const showBridges = (match: Match) => {
+    let shown: number | undefined;
+    const mark = (player?: number) => {
+      shown = player;
+      bridges = match.info.bridges.filter((bridge) => bridge.player === player);
+      $("#bridges").replaceChildren(
+        ...bridges.map(({ startMs, endMs }) => {
+          const span = h("i");
+          span.style.left = `${(startMs / duration) * 100}%`;
+          span.style.width = `${((endMs - startMs) / duration) * 100}%`;
+          return span;
+        }),
+      );
+    };
+    mark();
+    return (_time: number, _presence: Uint8Array, watched?: number) => {
+      if (watched !== shown) mark(watched);
+    };
+  };
+
+  return { show, showBridges };
 };
