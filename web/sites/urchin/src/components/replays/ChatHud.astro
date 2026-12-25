@@ -17,10 +17,17 @@
     font-size: calc(var(--gui-pixel) * 9);
     line-height: calc(var(--gui-pixel) * 9);
     pointer-events: none;
+    transition: opacity var(--transition);
 
     @media (width < 37.5rem) {
       --gui-pixel: 1.5px;
       left: 0.5rem;
+    }
+
+    @media (width < 40rem) {
+      :global(.stage[data-panel]) & {
+        opacity: 0;
+      }
     }
   }
 

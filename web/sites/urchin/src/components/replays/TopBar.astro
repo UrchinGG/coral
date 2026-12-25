@@ -159,6 +159,7 @@ import Icon from "./Icon.astro";
   @media (width < 40rem) {
     .replay-bar {
       grid-template-columns: minmax(0, 1fr) auto;
+      column-gap: 0;
     }
 
     .middle {
@@ -166,8 +167,21 @@ import Icon from "./Icon.astro";
       grid-column: 1 / -1;
     }
 
+    .lead {
+      justify-self: stretch;
+      border-right: 0;
+      border-radius: var(--radius-lg) 0 0 var(--radius-lg);
+    }
+
+    .actions {
+      border-left: 0;
+      border-radius: 0 var(--radius-lg) var(--radius-lg) 0;
+      clip-path: inset(-2rem -2rem -2rem 0);
+    }
+
     .library {
       aspect-ratio: 1;
+      justify-content: center;
       padding: 0;
 
       & span {
@@ -177,10 +191,11 @@ import Icon from "./Icon.astro";
 
     .heading {
       margin-left: 0.25rem;
-      padding-left: 0.5rem;
+      padding-left: 0.625rem;
     }
 
-    #subtitle {
+    #subtitle,
+    #panel-toggle {
       display: none;
     }
   }

@@ -145,7 +145,12 @@ export const bindCanvas = (
     const bottom =
       stage.getBoundingClientRect().bottom -
       transport.getBoundingClientRect().top;
-    viewer.setInsets(panel.inert ? 0 : panel.offsetWidth, bottom);
+    // A full-width panel is the phone sheet, which covers the bottom instead.
+    const side =
+      panel.hasAttribute("data-open") && panel.offsetWidth < stage.clientWidth
+        ? panel.offsetWidth
+        : 0;
+    viewer.setInsets(side, bottom);
     stage.style.setProperty("--transport-inset", `${bottom}px`);
   };
   const followMotion = () => viewer.setReducedMotion(motion.matches);
@@ -162,7 +167,12 @@ export const bindCanvas = (
   const insets = new ResizeObserver(inset);
   insets.observe(transport);
   insets.observe(panel);
-  new MutationObserver(inset).observe(panel, { attributeFilter: ["inert"] });
+  new MutationObserver(inset).observe(panel, {
+    attributeFilter: ["data-open"],
+  });
+  transport.addEventListener("transitionend", (event) => {
+    if (event.target === transport) inset();
+  });
   motion.addEventListener("change", followMotion);
   watchPixelRatio();
   resize();

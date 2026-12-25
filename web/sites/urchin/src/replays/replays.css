@@ -27,6 +27,15 @@ select {
   cursor: pointer;
 }
 
+button,
+a {
+  -webkit-tap-highlight-color: transparent;
+}
+
+:is(.icon-button, .button, .segmented > button):not(:disabled):active {
+  scale: 0.96;
+}
+
 * {
   scrollbar-color: var(--color-surface-raised-hover) transparent;
   scrollbar-width: thin;
@@ -45,7 +54,8 @@ select {
   color: var(--color-text-secondary);
   transition:
     background-color var(--transition),
-    color var(--transition);
+    color var(--transition),
+    scale 150ms ease-out;
 
   @media (hover: hover) {
     &:hover {
@@ -81,7 +91,8 @@ select {
   transition:
     border-color var(--transition),
     background-color var(--transition),
-    color var(--transition);
+    color var(--transition),
+    scale 150ms ease-out;
 
   @media (hover: hover) {
     &:hover {
@@ -142,7 +153,8 @@ select {
     font-weight: 500;
     transition:
       background-color var(--transition),
-      color var(--transition);
+      color var(--transition),
+      scale 150ms ease-out;
 
     @media (hover: hover) {
       &:hover {
