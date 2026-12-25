@@ -17,6 +17,10 @@ const RANKS: [&str; 6] = [
 const VIEWING_MINUTES_BY_RANK: [Option<i64>; 6] =
     [Some(30), Some(1440), Some(2880), Some(4320), None, None];
 const WATCH_PAGE: &str = "https://urchin.gg/replays";
+/// The failure detail of a replay that Hypixel does not have.
+pub const REPLAY_NOT_FOUND_DETAIL: &str = "Replay was not found on Hypixel.";
+/// Hypixel deletes replays after this long, so one not recorded by then is gone.
+const REPLAY_KEPT_DAYS: i32 = 4;
 const ESTIMATE_DRIFT_SECONDS: i32 = 5;
 const DASHED_UUID: &str = "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$";
 
@@ -322,6 +326,28 @@ impl<'a> ReplayRecordingRepository<'a> {
             .collect())
     }
 
+    /// Those of `replays` that can't be watched: not recorded, and either missing
+    /// from Hypixel or first seen here longer ago than Hypixel keeps replays.
+    pub async fn invalid_among(&self, replays: &[Uuid]) -> Result<Vec<Uuid>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT id FROM UNNEST($1::uuid[]) AS id
+             LEFT JOIN replay_recordings r ON r.replay_id = id
+             WHERE r.state IS DISTINCT FROM 'ready'
+               AND ((r.state = 'failed' AND r.state_detail = $2)
+                    OR LEAST(r.played_before,
+                             (SELECT MIN(e.added_at) FROM review_evidence e
+                              WHERE LOWER(e.replay_id) = id::text),
+                             (SELECT MIN(p.added_at) FROM evidence_post_replays p
+                              WHERE p.replay_id = id))
+                       < NOW() - make_interval(days => $3))",
+        )
+        .bind(replays)
+        .bind(REPLAY_NOT_FOUND_DETAIL)
+        .bind(REPLAY_KEPT_DAYS)
+        .fetch_all(self.pool)
+        .await
+    }
+
     pub async fn players(&self, replay_id: Uuid) -> Result<Vec<String>, sqlx::Error> {
         sqlx::query_scalar(
             "SELECT uuid FROM replay_recording_players WHERE replay_id = $1 AND NOT unidentified",
@@ -500,6 +526,41 @@ mod tests {
         library.store_summary(replay, &summary).await.unwrap();
         assert_eq!(repo.players(replay).await.unwrap(), [real.uuid]);
         assert!(!library.unsummarized().await.unwrap().contains(&replay));
+    }
+
+    #[tokio::test]
+    async fn missing_and_expired_replays_are_invalid_unless_recorded() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let _queue = QUEUE.lock().await;
+        let repo = ReplayRecordingRepository::new(&pool);
+        let [missing, kicked, waiting, expired, recorded, unknown] =
+            std::array::from_fn(|_| Uuid::new_v4());
+        for replay in [missing, kicked, waiting, expired, recorded] {
+            repo.enqueue(replay, 47).await.unwrap();
+        }
+        sqlx::query(
+            "UPDATE replay_recordings SET played_before = NOW() - INTERVAL '5 days'
+             WHERE replay_id = ANY($1)",
+        )
+        .bind([expired, recorded])
+        .execute(&pool)
+        .await
+        .unwrap();
+        repo.mark_ready(recorded, 1_000, 10).await.unwrap();
+        repo.mark_failed(missing, REPLAY_NOT_FOUND_DETAIL)
+            .await
+            .unwrap();
+        repo.mark_failed(kicked, "Kicked.").await.unwrap();
+        let mut invalid = repo
+            .invalid_among(&[missing, kicked, waiting, expired, recorded, unknown])
+            .await
+            .unwrap();
+        invalid.sort();
+        let mut expected = [missing, expired];
+        expected.sort();
+        assert_eq!(invalid, expected);
     }
 
     #[tokio::test]

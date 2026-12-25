@@ -1621,6 +1621,40 @@ impl<'a> ReviewRepository<'a> {
         .await
     }
 
+    /// Accepted reviews of players none of whose reviews have had their evidence
+    /// posted, most recently resolved first.
+    pub async fn awaiting_evidence_post(&self) -> Result<Vec<i64>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT r.id FROM review r
+             WHERE r.status = 'accepted'
+               AND NOT EXISTS (SELECT 1 FROM review p
+                               WHERE p.player_uuid = r.player_uuid
+                                 AND p.evidence_posted_at IS NOT NULL)
+             ORDER BY r.resolved_at DESC, r.id DESC",
+        )
+        .fetch_all(self.pool)
+        .await
+    }
+
+    /// Whether all of the review's evidence reached the player's evidence post.
+    pub async fn evidence_posted(&self, id: i64) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM review
+                            WHERE id = $1 AND evidence_posted_at IS NOT NULL)",
+        )
+        .bind(id)
+        .fetch_one(self.pool)
+        .await
+    }
+
+    pub async fn mark_evidence_posted(&self, id: i64) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE review SET evidence_posted_at = NOW() WHERE id = $1")
+            .bind(id)
+            .execute(self.pool)
+            .await?;
+        Ok(())
+    }
+
     async fn status_error(&self, review_id: i64) -> ReviewError {
         match self.get(review_id).await {
             Ok(Some(review)) => ReviewError::WrongStatus(review.status),
@@ -2353,6 +2387,30 @@ mod tests {
             kept.id
         );
         assert!(repo.draft_for(&uuid, source).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_accepted_review_awaits_its_evidence_post_until_marked() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let repo = ReviewRepository::new(&pool);
+        let review = published_review(&repo, unique(11_000_000_000_000)).await;
+        let awaiting = || async {
+            let ids = repo.awaiting_evidence_post().await.unwrap();
+            ids.contains(&review.id)
+        };
+        assert!(!awaiting().await);
+
+        repo.resolve(review.id, ReviewStatus::Accepted, false, None)
+            .await
+            .unwrap();
+        assert!(awaiting().await);
+        assert!(!repo.evidence_posted(review.id).await.unwrap());
+
+        repo.mark_evidence_posted(review.id).await.unwrap();
+        assert!(!awaiting().await);
+        assert!(repo.evidence_posted(review.id).await.unwrap());
     }
 
     #[tokio::test]

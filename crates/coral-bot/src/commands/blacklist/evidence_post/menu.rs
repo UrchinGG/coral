@@ -114,7 +114,15 @@ pub async fn handle_media_modal(
         .iter()
         .map(|a| (a.filename.to_string(), a.url.to_string()))
         .collect();
-    let message = add_sources(ctx, data, thread_id, &sources, staff, Credit::Confirmer).await;
+    let message = add_sources(
+        ctx,
+        data,
+        thread_id,
+        &sources,
+        staff,
+        Some(Credit::Confirmer),
+    )
+    .await;
     modal
         .edit_response(
             &ctx.http,
@@ -241,7 +249,7 @@ pub async fn attach_replays(
         return Ok(ALREADY_ADDED.to_string());
     }
     let conversion =
-        ops::add_replays(ctx, data, thread_id, &fresh, staff, Credit::Confirmer).await?;
+        ops::add_replays(ctx, data, thread_id, &fresh, staff, Some(Credit::Confirmer)).await?;
     let recordings = ReplayRecordingRepository::new(data.db.pool());
     for replay in &fresh {
         recordings.enqueue(replay.replay_id, staff as i64).await?;
@@ -343,18 +351,32 @@ pub async fn add_sources(
     thread_id: i64,
     sources: &[(String, String)],
     actor: u64,
-    credit: Credit,
+    credit: Option<Credit>,
 ) -> String {
+    match try_add_sources(ctx, data, thread_id, sources, actor, credit).await {
+        Ok(result) => upload_summary(&result),
+        Err(message) => message,
+    }
+}
+
+pub async fn try_add_sources(
+    ctx: &Context,
+    data: &Data,
+    thread_id: i64,
+    sources: &[(String, String)],
+    actor: u64,
+    credit: Option<Credit>,
+) -> Result<ops::UploadResult, String> {
     let rejected: Vec<&str> = sources
         .iter()
         .filter(|(name, _)| !is_media_filename(name))
         .map(|(name, _)| name.as_str())
         .collect();
     if !rejected.is_empty() {
-        return format!(
+        return Err(format!(
             "Only images and videos are accepted (png, jpg, gif, webp, mp4, webm, mov). Not added: {}",
             rejected.join(", ")
-        );
+        ));
     }
     let mut files = Vec::new();
     let mut failed = Vec::new();
@@ -365,15 +387,14 @@ pub async fn add_sources(
         }
     }
     if !failed.is_empty() {
-        return format!(
+        return Err(format!(
             "These files could not be downloaded, so nothing was added: {}",
             failed.join(", ")
-        );
+        ));
     }
-    match ops::upload(ctx, data, thread_id, files, actor, credit).await {
-        Ok(result) => upload_summary(&result),
-        Err(e) => e.to_string(),
-    }
+    ops::upload(ctx, data, thread_id, files, actor, credit)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 fn upload_summary(result: &ops::UploadResult) -> String {

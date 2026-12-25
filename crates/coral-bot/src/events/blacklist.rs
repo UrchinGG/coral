@@ -85,6 +85,7 @@ async fn handle_event(ctx: &Context, data: &Data, event: BlacklistEvent) -> anyh
             if is_confirmed(&old_tag) && !is_confirmed(&new_tag) {
                 archive_evidence(ctx, data, &uuid).await;
             }
+            sync_unconfirmed_evidence(ctx, data, &uuid).await;
             let all_tags = repo.get_active_tags(&uuid).await.unwrap_or_default();
             let name = resolve_name(data, &uuid).await;
             channel::post_tag_changed(
@@ -126,6 +127,7 @@ async fn handle_event(ctx: &Context, data: &Data, event: BlacklistEvent) -> anyh
             if is_confirmed(&tag) {
                 archive_evidence(ctx, data, &uuid).await;
             }
+            sync_unconfirmed_evidence(ctx, data, &uuid).await;
             let name = resolve_name(data, &uuid).await;
             channel::post_tag_removed(
                 ctx,
@@ -213,6 +215,14 @@ async fn archive_evidence(ctx: &Context, data: &Data, uuid: &str) {
         crate::commands::blacklist::evidence_post::ops::archive_for_player(ctx, data, uuid).await
     {
         tracing::error!("Archiving the evidence post for {uuid} failed: {e}");
+    }
+}
+
+async fn sync_unconfirmed_evidence(ctx: &Context, data: &Data, uuid: &str) {
+    if let Err(e) =
+        crate::commands::blacklist::evidence_post::ops::sync_unconfirmed(ctx, data, uuid).await
+    {
+        tracing::error!("Updating the evidence post for {uuid} failed: {e}");
     }
 }
 

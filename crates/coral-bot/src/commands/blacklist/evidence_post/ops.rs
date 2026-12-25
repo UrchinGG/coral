@@ -2,7 +2,8 @@ use serenity::all::*;
 use uuid::Uuid;
 
 use database::{
-    EvidencePost, EvidencePostRepository, Origin, PostReplay, PostStatus, get_locked, set_status,
+    BlacklistRepository, EvidencePost, EvidencePostRepository, Origin, PostReplay, PostStatus,
+    ReplayRecordingRepository, get_locked, set_status,
 };
 
 use super::convert::{self, Conversion, Credit};
@@ -67,7 +68,7 @@ pub async fn upload(
     thread_id: i64,
     files: Vec<(String, Vec<u8>)>,
     actor: u64,
-    credit: Credit,
+    credit: Option<Credit>,
 ) -> Result<UploadResult, OpError> {
     let repo = EvidencePostRepository::new(data.db.pool());
     let post = repo.get(thread_id).await?.ok_or(OpError::NoPost)?;
@@ -110,16 +111,19 @@ pub async fn upload(
         Change::Add(new_files),
     )
     .await?;
-    let conversion = convert::run(
-        &mut tx,
-        data,
-        &post,
-        !report.files.is_empty(),
-        actor,
-        credit,
-    )
-    .await
-    .map_err(OpError::Database)?;
+    let conversion = match credit {
+        Some(credit) => convert::run(
+            &mut tx,
+            data,
+            &post,
+            !report.files.is_empty(),
+            actor,
+            credit,
+        )
+        .await
+        .map_err(OpError::Database)?,
+        None => Conversion::NotApplicable,
+    };
     if conversion == Conversion::Converted {
         let post = get_locked(&mut tx, thread_id)
             .await?
@@ -148,7 +152,7 @@ pub async fn add_replays(
     thread_id: i64,
     replays: &[PostReplay],
     actor: u64,
-    credit: Credit,
+    credit: Option<Credit>,
 ) -> Result<Conversion, OpError> {
     let repo = EvidencePostRepository::new(data.db.pool());
     let post = repo.get(thread_id).await?.ok_or(OpError::NoPost)?;
@@ -166,7 +170,70 @@ pub async fn add_replays(
         return Err(OpError::Archived);
     }
     repo.add_replays(thread_id, replays).await?;
-    let conversion = convert::run(&mut tx, data, &post, !replays.is_empty(), actor, credit)
+    let conversion = match credit {
+        Some(credit) => convert::run(&mut tx, data, &post, !replays.is_empty(), actor, credit)
+            .await
+            .map_err(OpError::Database)?,
+        None => Conversion::NotApplicable,
+    };
+    let post = get_locked(&mut tx, thread_id)
+        .await?
+        .ok_or(OpError::NoPost)?;
+    let username = username(data, &post).await;
+    let tag = render::tag_view(ctx, data, &post)
+        .await
+        .map_err(OpError::Database)?;
+    edit_post(
+        ctx,
+        data,
+        &post,
+        &username,
+        &tag,
+        View::Live,
+        Change::Rerender,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(conversion)
+}
+
+/// Whether the post holds a replay that is recorded or can still be.
+async fn has_valid_replay(data: &Data, thread_id: i64) -> Result<bool, OpError> {
+    let ids: Vec<Uuid> = EvidencePostRepository::new(data.db.pool())
+        .replays(thread_id)
+        .await?
+        .iter()
+        .map(|replay| replay.replay_id)
+        .collect();
+    let missing = ReplayRecordingRepository::new(data.db.pool())
+        .invalid_among(&ids)
+        .await?;
+    Ok(ids.iter().any(|id| !missing.contains(id)))
+}
+
+/// Confirms the tag from the evidence already on the post.
+pub async fn confirm(
+    ctx: &Context,
+    data: &Data,
+    thread_id: i64,
+    actor: u64,
+    credit: Credit,
+) -> Result<Conversion, OpError> {
+    let repo = EvidencePostRepository::new(data.db.pool());
+    let post = repo.get(thread_id).await?.ok_or(OpError::NoPost)?;
+    let mut tx = repo.begin_locked(&post.uuid).await?;
+    let post = get_locked(&mut tx, thread_id)
+        .await?
+        .ok_or(OpError::NoPost)?;
+    if post.status == Some(PostStatus::Archived) {
+        return Err(OpError::Archived);
+    }
+    if super::reopen_if_idle(ctx, thread_id).await != super::ThreadState::Open {
+        return Err(OpError::Archived);
+    }
+    let has_media = !media::gallery_files(&media::current_media(ctx, thread_id).await?).is_empty();
+    let has_evidence = has_media || has_valid_replay(data, thread_id).await?;
+    let conversion = convert::run(&mut tx, data, &post, has_evidence, actor, credit)
         .await
         .map_err(OpError::Database)?;
     let post = get_locked(&mut tx, thread_id)
@@ -291,6 +358,35 @@ pub async fn archive_for_player(ctx: &Context, data: &Data, uuid: &str) -> Resul
             archive(ctx, data, post.thread_id).await
         }
         _ => Ok(()),
+    }
+}
+
+/// Keeps an unconfirmed post in step with the player's tags: relabelled while a
+/// cheater tag remains, archived once none does.
+pub async fn sync_unconfirmed(ctx: &Context, data: &Data, uuid: &str) -> Result<(), OpError> {
+    let uuid = super::normalize(uuid);
+    let post = EvidencePostRepository::new(data.db.pool())
+        .canonical(&uuid)
+        .await?;
+    let Some(post) = post.filter(|post| post.status == Some(PostStatus::Pending)) else {
+        return Ok(());
+    };
+    let tags = BlacklistRepository::new(data.db.pool())
+        .get_active_tags(&uuid)
+        .await
+        .map_err(|e| OpError::Database(e.into()))?;
+    let tagged = tags.iter().any(|t| {
+        t.tag_type
+            .as_deref()
+            .is_some_and(|ty| render::CHEATER_TAGS.contains(&ty))
+    });
+    if tagged {
+        refresh_for_player(ctx, data, &uuid).await
+    } else if post.pending.is_none() {
+        archive(ctx, data, post.thread_id).await
+    } else {
+        // Started by /confirm: its tag is only added once evidence arrives.
+        Ok(())
     }
 }
 
