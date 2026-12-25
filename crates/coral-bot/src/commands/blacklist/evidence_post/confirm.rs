@@ -4,7 +4,7 @@ use serenity::all::*;
 
 use database::{
     BlacklistRepository, EvidencePost, EvidencePostRepository, NewPost, Origin, PendingTag,
-    PostStatus, ReviewRepository, set_pending,
+    PostStatus, Postgres, ReviewRepository, Transaction, set_pending,
 };
 
 use super::convert::Conversion;
@@ -118,27 +118,26 @@ pub async fn confirm_flow(
     }
 
     let repo = EvidencePostRepository::new(data.db.pool());
-    let mut post = repo.canonical(&target.uuid).await?;
-    if let Some(existing) = &post
+    if let Some(existing) = repo.canonical(&target.uuid).await?
         && existing.status == Some(PostStatus::Confirmed)
+        && let Err(e) = ops::archive(ctx, data, existing.thread_id).await
     {
-        if let Err(e) = ops::archive(ctx, data, existing.thread_id).await {
-            tracing::error!(
-                "Archiving stale evidence post {} failed: {e}",
-                existing.thread_id
-            );
-        }
-        post = repo.get(existing.thread_id).await?;
+        tracing::error!(
+            "Archiving stale evidence post {} failed: {e}",
+            existing.thread_id
+        );
     }
     let pending = pending.filter(|_| !holds(BASE_TAGS));
-    match post {
-        None => create_post(ctx, data, target, pending).await,
+    let mut tx = repo.begin_locked(&target.uuid).await?;
+    // Read after taking the player lock, so a post a concurrent confirm just
+    // created is reused rather than a second forum thread being opened.
+    match repo.canonical(&target.uuid).await? {
+        None => create_post(ctx, data, target, pending, tx).await,
         Some(post) => {
             if let Some(pending) = &pending {
-                let mut tx = repo.begin_locked(&target.uuid).await?;
                 set_pending(&mut tx, post.thread_id, Some(pending)).await?;
-                tx.commit().await?;
             }
+            tx.commit().await?;
             Ok(Reply::View(existing_post_reply(data, target, &post)))
         }
     }
@@ -149,6 +148,7 @@ async fn create_post(
     data: &Data,
     target: &Target,
     pending: Option<PendingTag>,
+    mut tx: Transaction<'_, Postgres>,
 ) -> Result<Reply> {
     let Some(forum_id) = data.evidence_forum_id else {
         return Ok(Reply::Error(
@@ -156,7 +156,6 @@ async fn create_post(
         ));
     };
     let repo = EvidencePostRepository::new(data.db.pool());
-    let mut tx = repo.begin_locked(&target.uuid).await?;
     let title = thread_title(&target.username, &target.uuid);
     let draft = EvidencePost {
         thread_id: 0,
