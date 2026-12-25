@@ -1,0 +1,17 @@
+name: Help with your API key or account
+description: Key locked or blocked? Get help on Discord
+title: "API key or account help"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        # [Click here to get help on Discord](https://discord.gg/urchin)
+
+        Open a ticket there. We can't fix keys or accounts from GitHub.
+  - type: checkboxes
+    id: discord
+    attributes:
+      label: Don't submit this form
+      options:
+        - label: I understand that nobody can help with my key or account here
+          required: true
