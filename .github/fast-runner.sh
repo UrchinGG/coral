@@ -5,9 +5,10 @@
 # set only once the runner is online and removed before it stops, because a job sent to an
 # offline runner waits in the queue.
 #
-# Usage: .github/fast-runner.sh on | off | off --now | status
+# Usage: .github/fast-runner.sh on | off | off --now | status | watch
 #   off        lets the test jobs already sent here finish first
 #   off --now  stops at once; a test job running here fails and has to be re-run
+#   watch      runs until this machine shuts down, then does off --now; meant for a systemd user unit
 set -euo pipefail
 
 repo=${FAST_RUNNER_REPO:-UrchinGG/coral}
@@ -30,9 +31,9 @@ variable() {
 }
 
 unroute() {
-    if [ -n "$(variable)" ]; then
-        gh variable delete TEST_RUNNER -R "$repo"
-    fi
+    local value
+    value=$(variable) || return 1
+    [ -z "$value" ] || gh variable delete TEST_RUNNER -R "$repo"
 }
 
 # Unfinished jobs that were sent to this runner, whether queued or running.
@@ -89,6 +90,23 @@ off() {
     echo "Off."
 }
 
+# After a crash or power cut the variable is still set while the VM is not running.
+clear_stale() {
+    until [ "$(vm_state)" = running ] || (unroute); do
+        sleep 10
+    done
+}
+
+# Runs under systemd-inhibit, which holds the shutdown back for a few seconds. Stopping later,
+# from a unit's ExecStop, could be too late: gh needs the network and the desktop keyring.
+wait_for_shutdown() {
+    clear_stale &
+    grep -q -m 1 'PrepareForShutdown (true' < <(
+        gdbus monitor --system --dest org.freedesktop.login1 --object-path /org/freedesktop/login1
+    )
+    off --now
+}
+
 status() {
     local state online value
     state=$(vm_state)
@@ -104,8 +122,13 @@ case "${1:-} ${2:-}" in
     "off ") off ;;
     "off --now") off --now ;;
     "status ") status ;;
+    "watch ")
+        exec systemd-inhibit --what=shutdown --mode=delay --who="Fast CI runner" \
+            --why="Sending CI jobs back to the other runners" "$0" wait-for-shutdown
+        ;;
+    "wait-for-shutdown ") wait_for_shutdown ;;
     *)
-        echo "Usage: $0 on | off | off --now | status" >&2
+        echo "Usage: $0 on | off | off --now | status | watch" >&2
         exit 2
         ;;
 esac
