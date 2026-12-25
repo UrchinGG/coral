@@ -10,7 +10,7 @@ services and [PRODUCT.md](PRODUCT.md) covers the product and its rules for the w
 crates/coral-api        axum HTTP API behind everything else; OpenAPI at its root
 crates/coral-bot        main Discord bot (serenity): stats, tags, evidence, reviews
 crates/coral-sync       second bot: account linking and Minecraft verification
-crates/coral-admin      staff dashboard backend; embeds web/sites/admin/dist
+crates/coral-admin      staff dashboard backend and MCP server; embeds web/sites/admin/dist
 crates/mc-verify        1.8 Minecraft server players join to prove account ownership
 crates/database         most Postgres queries, and the migration runner
 crates/coral-redis      Redis: rate limits, sessions, events, call history
