@@ -10,7 +10,6 @@ members = [
     "crates/coral-api",
     "crates/coral-bot",
     "crates/coral-admin",
-    "crates/migration",
     "crates/mc-verify",
     "crates/mc-proto",
     "crates/starfish-crypto",
@@ -44,7 +43,6 @@ tower-http = { version = "0.6", features = ["catch-panic", "cors", "timeout", "t
 
 # OpenAPI documentation
 utoipa = { version = "5", features = ["axum_extras", "preserve_path_order"] }
-utoipa-axum = "0.2"
 
 # Database
 sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "json", "chrono", "uuid", "migrate"] }
@@ -70,9 +68,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 dotenvy = "0.15"
 
-# MongoDB (for migration only)
-mongodb = "3"
-
 # Internal crates
 hypixel = { path = "crates/hypixel" }
 blacklist = { path = "crates/blacklist" }
@@ -90,9 +85,7 @@ hex = "0.4"
 base64 = "0.22"
 
 # Minecraft protocol (mc-proto)
-bytes = "1"
 rand = "0.8"
-flate2 = "1.0"
 aes = "0.8"
 rsa = "0.9"
 sha1 = "0.10"

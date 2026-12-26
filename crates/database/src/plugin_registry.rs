@@ -91,17 +91,6 @@ pub struct PluginRating {
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, FromRow)]
-pub struct PluginSortConfig {
-    pub id: i32,
-    pub velocity_weight: f32,
-    pub rating_weight: f32,
-    pub recency_weight: f32,
-    pub rating_prior_confidence: f32,
-    pub rating_prior_mean: f32,
-    pub updated_at: DateTime<Utc>,
-}
-
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PluginSortMode {
@@ -482,30 +471,6 @@ impl<'a> PluginRegistryRepository<'a> {
         Ok(())
     }
 
-    pub async fn list_releases_missing_content_hash(
-        &self,
-    ) -> Result<Vec<(i64, Vec<u8>)>, sqlx::Error> {
-        sqlx::query_as(
-            "SELECT id, body_cache FROM plugin_releases
-             WHERE content_sha256 IS NULL AND body_cache IS NOT NULL",
-        )
-        .fetch_all(self.pool)
-        .await
-    }
-
-    pub async fn set_release_content_hash(
-        &self,
-        release_id: i64,
-        content_sha256: &[u8],
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE plugin_releases SET content_sha256 = $2 WHERE id = $1")
-            .bind(release_id)
-            .bind(content_sha256)
-            .execute(self.pool)
-            .await?;
-        Ok(())
-    }
-
     pub async fn yank_release(
         &self,
         plugin_id: i64,
@@ -641,27 +606,6 @@ impl<'a> PluginRegistryRepository<'a> {
             .bind(user_id)
             .bind(plugin_id)
             .fetch_optional(self.pool)
-            .await
-    }
-
-    pub async fn list_plugin_ratings(
-        &self,
-        plugin_id: i64,
-        limit: i64,
-    ) -> Result<Vec<PluginRating>, sqlx::Error> {
-        sqlx::query_as(
-            "SELECT * FROM plugin_ratings WHERE plugin_id = $1 AND review IS NOT NULL
-             ORDER BY updated_at DESC LIMIT $2",
-        )
-        .bind(plugin_id)
-        .bind(limit)
-        .fetch_all(self.pool)
-        .await
-    }
-
-    pub async fn get_sort_config(&self) -> Result<PluginSortConfig, sqlx::Error> {
-        sqlx::query_as("SELECT * FROM plugin_sort_config WHERE id = 1")
-            .fetch_one(self.pool)
             .await
     }
 
@@ -1028,84 +972,6 @@ mod tests {
         for plugin in &plugins {
             repo.delete_plugin(plugin.id).await.unwrap();
         }
-        cleanup_rating_fixtures(&pool, nonce, nonce).await;
-    }
-
-    #[tokio::test]
-    async fn backfill_accessors_find_and_fill_missing_content_hashes() {
-        let Some(pool) = test_pool().await else {
-            return;
-        };
-        let repo = PluginRegistryRepository::new(&pool);
-        let nonce = Utc::now().timestamp_nanos_opt().unwrap();
-        cleanup_rating_fixtures(&pool, nonce, nonce).await;
-
-        let (user_id,): (i64,) =
-            sqlx::query_as("INSERT INTO starfish_users (discord_id) VALUES ($1) RETURNING id")
-                .bind(nonce)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-
-        let plugin = repo
-            .create_plugin(NewPlugin {
-                slug: &format!("test-backfill-plugin-{nonce}"),
-                owner_user_id: user_id,
-                repo: "test/backfill-repo",
-                github_repo_id: nonce,
-                display_name: "Test Backfill Plugin",
-                description: "fixture",
-                homepage: None,
-            })
-            .await
-            .unwrap();
-
-        let release = repo
-            .create_release(NewRelease {
-                plugin_id: plugin.id,
-                version: "1.0.0",
-                git_sha: "0123456789abcdef0123456789abcdef01234567",
-                asset_url: "https://example.com/plugin.zip",
-                asset_sha256: b"asset-hash",
-                content_sha256: b"placeholder",
-                asset_size: 42,
-                body_cache: b"zip-bytes",
-                manifest_json: &serde_json::json!({}),
-                changelog: None,
-            })
-            .await
-            .unwrap();
-
-        sqlx::query("UPDATE plugin_releases SET content_sha256 = NULL WHERE id = $1")
-            .bind(release.id)
-            .execute(&pool)
-            .await
-            .unwrap();
-
-        let missing = repo.list_releases_missing_content_hash().await.unwrap();
-        let row = missing
-            .iter()
-            .find(|(id, _)| *id == release.id)
-            .expect("nulled release appears in backfill listing");
-        assert_eq!(row.1.as_slice(), b"zip-bytes");
-
-        repo.set_release_content_hash(release.id, b"computed-hash")
-            .await
-            .unwrap();
-
-        let missing = repo.list_releases_missing_content_hash().await.unwrap();
-        assert!(missing.iter().all(|(id, _)| *id != release.id));
-
-        let refreshed = repo
-            .get_release_by_version(plugin.id, "1.0.0")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            refreshed.content_sha256.as_deref(),
-            Some(b"computed-hash".as_slice())
-        );
-
         cleanup_rating_fixtures(&pool, nonce, nonce).await;
     }
 

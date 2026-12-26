@@ -14,7 +14,6 @@ database = { path = "../database" }
 coral-redis = { path = "../coral-redis" }
 blacklist = { path = "../blacklist" }
 reqlog.workspace = true
-expr.workspace = true
 clients.workspace = true
 hypixel.workspace = true
 

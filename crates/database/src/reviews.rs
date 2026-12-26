@@ -1705,23 +1705,6 @@ impl<'a> ReviewRepository<'a> {
         .await
     }
 
-    /// Accepted reviews of players none of whose reviews have had their evidence
-    /// posted, most recently resolved first.
-    pub async fn awaiting_evidence_post(&self) -> Result<Vec<i64>, sqlx::Error> {
-        sqlx::query_scalar(
-            "SELECT r.id FROM review r
-             WHERE r.status = 'accepted'
-               AND NOT EXISTS (SELECT 1 FROM review p
-                               WHERE p.player_uuid = r.player_uuid
-                                 AND p.evidence_posted_at IS NOT NULL
-                                 AND (COALESCE(p.resolved_at, p.created_at), p.id)
-                                     >= (COALESCE(r.resolved_at, r.created_at), r.id))
-             ORDER BY r.resolved_at DESC, r.id DESC",
-        )
-        .fetch_all(self.pool)
-        .await
-    }
-
     /// Whether all of the review's evidence reached the player's evidence post.
     pub async fn evidence_posted(&self, id: i64) -> Result<bool, sqlx::Error> {
         sqlx::query_scalar(
@@ -2745,26 +2728,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_accepted_review_awaits_its_evidence_post_until_marked() {
+    async fn an_evidence_post_is_recorded_once_marked() {
         let Some(pool) = test_pool().await else {
             return;
         };
         let repo = ReviewRepository::new(&pool);
         let review = published_review(&repo, unique(11_000_000_000_000)).await;
-        let awaiting = || async {
-            let ids = repo.awaiting_evidence_post().await.unwrap();
-            ids.contains(&review.id)
-        };
-        assert!(!awaiting().await);
-
         repo.resolve(review.id, ReviewStatus::Accepted, false, None)
             .await
             .unwrap();
-        assert!(awaiting().await);
         assert!(!repo.evidence_posted(review.id).await.unwrap());
 
         repo.mark_evidence_posted(review.id).await.unwrap();
-        assert!(!awaiting().await);
         assert!(repo.evidence_posted(review.id).await.unwrap());
     }
 
@@ -2790,39 +2765,6 @@ mod tests {
         assert!(!progress.posted && !progress.replays_copied);
         assert!(progress.copied.is_empty());
         assert_eq!(progress.thread_id, Some(8));
-    }
-
-    #[tokio::test]
-    async fn a_later_review_awaits_its_evidence_post_after_an_earlier_one_was_posted() {
-        let Some(pool) = test_pool().await else {
-            return;
-        };
-        let repo = ReviewRepository::new(&pool);
-        let earlier = published_review(&repo, unique(9_810_000_000_000)).await;
-        let later = published_review(&repo, unique(9_820_000_000_000)).await;
-        for id in [earlier.id, later.id] {
-            repo.resolve(id, ReviewStatus::Accepted, false, None)
-                .await
-                .unwrap();
-        }
-        sqlx::query("UPDATE review SET player_uuid = $2 WHERE id = $1")
-            .bind(later.id)
-            .bind(&earlier.player_uuid)
-            .execute(&pool)
-            .await
-            .unwrap();
-        repo.mark_evidence_posted(earlier.id).await.unwrap();
-        let waiting = repo.awaiting_evidence_post().await.unwrap();
-        assert!(waiting.contains(&later.id) && !waiting.contains(&earlier.id));
-
-        repo.mark_evidence_posted(later.id).await.unwrap();
-        assert!(
-            !repo
-                .awaiting_evidence_post()
-                .await
-                .unwrap()
-                .contains(&later.id)
-        );
     }
 
     #[tokio::test]

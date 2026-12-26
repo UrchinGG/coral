@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use anyhow::{Context as _, Result};
@@ -193,79 +192,6 @@ pub async fn handle_dismiss(
         );
     }
     Ok(())
-}
-
-#[derive(Default)]
-pub struct Backfill {
-    pub created: usize,
-    pub incomplete: usize,
-    pub failed: usize,
-}
-
-/// Posts the evidence of each player's latest accepted review where that has not
-/// happened yet, finishing posts an earlier attempt left incomplete. Players with a
-/// confirmed or archived post, or no unconfirmed cheater tag, are skipped.
-pub async fn backfill(ctx: &Context, data: &Data, actor: u64) -> Result<Backfill> {
-    let mut totals = Backfill::default();
-    let mut handled = HashSet::new();
-    let waiting = ReviewRepository::new(data.db.pool())
-        .awaiting_evidence_post()
-        .await?;
-    for id in waiting {
-        match backfill_one(ctx, data, id, actor, &mut handled).await {
-            Ok(Some(published)) => {
-                totals.created += 1;
-                if !published.problems.is_empty() {
-                    totals.incomplete += 1;
-                    tracing::warn!(
-                        "Backfilled evidence of review {id} is incomplete: {}",
-                        published.problems.join(" ")
-                    );
-                }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                totals.failed += 1;
-                tracing::warn!("Failed to backfill evidence of review {id}: {e}");
-            }
-        }
-    }
-    Ok(totals)
-}
-
-async fn backfill_one(
-    ctx: &Context,
-    data: &Data,
-    review_id: i64,
-    actor: u64,
-    handled: &mut HashSet<String>,
-) -> Result<Option<Published>> {
-    let repo = ReviewRepository::new(data.db.pool());
-    let Some(review) = repo.get(review_id).await? else {
-        return Ok(None);
-    };
-    let Some(revision) = repo.live_revision(review_id).await? else {
-        return Ok(None);
-    };
-    if !REVIEW_TAGS.contains(&revision.tag_type.as_str())
-        || !has_evidence(data, &live_evidence(ctx, data, &review).await?).await?
-    {
-        return Ok(None);
-    }
-    let uuid = evidence_post::normalize(&review.player_uuid);
-    if handled.contains(&uuid) {
-        return Ok(None);
-    }
-    let post = EvidencePostRepository::new(data.db.pool())
-        .canonical(&uuid)
-        .await?;
-    let settled = post.is_some_and(|post| post.status != Some(PostStatus::Pending));
-    if settled || !matches!(player_state(data, &uuid).await?, PlayerState::Ready) {
-        return Ok(None);
-    }
-    handled.insert(uuid.clone());
-    let target = target(data, uuid).await;
-    publish(ctx, data, &review, &target, actor).await.map(Some)
 }
 
 /// A file that failed to upload has no attachment, so it is not evidence.

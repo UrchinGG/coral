@@ -531,13 +531,6 @@ impl<'a> BlacklistRepository<'a> {
         .await
     }
 
-    pub async fn count_players(&self) -> Result<i64, sqlx::Error> {
-        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(DISTINCT uuid) FROM player_events")
-            .fetch_one(self.pool)
-            .await?;
-        Ok(count)
-    }
-
     pub async fn tag_outcomes(
         &self,
         author: i64,

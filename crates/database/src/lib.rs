@@ -65,8 +65,8 @@ pub use minecraft_clients::{CLIENT_RETENTION_DAYS, MinecraftClient, MinecraftCli
 pub use periods::{Period, to_eastern, yearly_reset};
 pub use plugin_registry::{
     DisabledEntry, InstalledWithLatest, NewPlugin, NewRelease, OwnedPluginSummary, Plugin,
-    PluginInstall, PluginRating, PluginRegistryRepository, PluginRelease, PluginSortConfig,
-    PluginSortMode, PluginSummary, ReleaseBody,
+    PluginInstall, PluginRating, PluginRegistryRepository, PluginRelease, PluginSortMode,
+    PluginSummary, ReleaseBody,
 };
 pub use pool::{Database, PoolSettings};
 pub use recorder::{RecorderAccount, RecorderProxy, RecorderRepository, RecorderState};

@@ -6,11 +6,8 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
-hypixel = { path = "../hypixel" }
-
 image.workspace = true
 mctext.workspace = true
-serde.workspace = true
 thiserror.workspace = true
 chrono.workspace = true
 

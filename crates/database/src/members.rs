@@ -342,18 +342,6 @@ impl<'a> MemberRepository<'a> {
                 .await?;
         Ok(total)
     }
-
-    pub async fn record_ip(&self, member_id: i64, ip: &str) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "INSERT INTO api_key_ips (member_id, ip_address) VALUES ($1, $2::inet)
-             ON CONFLICT (member_id, ip_address) DO UPDATE SET last_seen = NOW()",
-        )
-        .bind(member_id)
-        .bind(ip)
-        .execute(self.pool)
-        .await?;
-        Ok(())
-    }
 }
 
 #[cfg(test)]

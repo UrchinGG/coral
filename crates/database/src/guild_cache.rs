@@ -12,7 +12,6 @@ const RECONSTRUCTION_THRESHOLD: Duration = Duration::from_millis(2);
 
 #[derive(FromRow)]
 struct GuildSnapshotRow {
-    is_baseline: bool,
     data: Value,
     timestamp: DateTime<Utc>,
 }
@@ -177,7 +176,7 @@ impl<'a> GuildCacheRepository<'a> {
     ) -> Result<Option<Value>, sqlx::Error> {
         let at = with_millis_tolerance(at);
         let baseline: Option<GuildSnapshotRow> = sqlx::query_as(
-            "SELECT is_baseline, data, timestamp FROM guild_snapshots
+            "SELECT data, timestamp FROM guild_snapshots
              WHERE guild_id = $1 AND is_baseline = true AND timestamp <= $2
              ORDER BY timestamp DESC LIMIT 1",
         )
@@ -188,7 +187,7 @@ impl<'a> GuildCacheRepository<'a> {
 
         let Some(baseline) = baseline else {
             let first: Option<GuildSnapshotRow> = sqlx::query_as(
-                "SELECT is_baseline, data, timestamp FROM guild_snapshots
+                "SELECT data, timestamp FROM guild_snapshots
                  WHERE guild_id = $1 AND is_baseline = true AND timestamp > $2
                  ORDER BY timestamp ASC LIMIT 1",
             )
@@ -209,7 +208,7 @@ impl<'a> GuildCacheRepository<'a> {
         guild_id: &str,
     ) -> Result<Option<GuildSnapshotRow>, sqlx::Error> {
         sqlx::query_as(
-            "SELECT is_baseline, data, timestamp FROM guild_snapshots
+            "SELECT data, timestamp FROM guild_snapshots
              WHERE guild_id = $1 AND is_baseline = true
              ORDER BY timestamp DESC LIMIT 1",
         )

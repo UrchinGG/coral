@@ -113,10 +113,6 @@ pub fn user_addable() -> &'static [&'static TagDefinition] {
     USER_ADDABLE_TAGS
 }
 
-pub fn is_user_addable(name: &str) -> bool {
-    USER_ADDABLE_TAGS.iter().any(|t| t.name == name)
-}
-
 pub fn priority_lane(tag_type: &str) -> Vec<String> {
     let priority = lookup(tag_type).map(|d| d.priority).unwrap_or(0);
     ALL_TAGS

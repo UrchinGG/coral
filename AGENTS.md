@@ -20,9 +20,8 @@ crates/blacklist        tag rules, permissions and scoring
 crates/reqlog           API request log: entries, partitions, rollups
 crates/render           rendered image cards and skins
 crates/expr             small expression evaluator over JSON values
-crates/mc-proto         Minecraft protocol codec, compression, crypto
+crates/mc-proto         encryption for the Minecraft login handshake
 crates/starfish-crypto  Starfish tokens, unlock keys and attestation
-crates/migration        one-off MongoDB to Postgres importer, not schema migrations
 migrations/             Postgres schema, applied by crates/database on connect
 web/                    Astro sites: urchin.gg, Starfish, admin dashboard (web/README.md)
 replay/                 separate Cargo workspace: wasm replay viewer and recorder (replay/README.md)

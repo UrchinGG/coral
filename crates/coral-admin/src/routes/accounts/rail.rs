@@ -36,9 +36,7 @@ pub struct KeyRecord {
 pub enum Limiter {
     Personal,
     Developer,
-    Session,
     SessionUuids,
-    Minecraft,
     MinecraftUuids,
     KeyUuids,
     Tagging,
