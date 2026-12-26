@@ -57,9 +57,6 @@ async fn main() -> Result<()> {
     let state = init_state().await?;
     if state.starfish.is_some() {
         spawn_starfish_cleanup(state.db.clone());
-        tokio::spawn(routes::starfish::plugins::backfill_release_content_hashes(
-            state.db.clone(),
-        ));
     }
     let (request_log, writer) = reqlog::start(&state)?;
     serve(build_router(state, request_log)).await?;

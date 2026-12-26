@@ -46,12 +46,6 @@ pub struct DeveloperKey {
     pub created_at: DateTime<Utc>,
 }
 
-impl DeveloperKey {
-    pub fn has_permission(&self, perm: i64) -> bool {
-        self.permissions & perm != 0
-    }
-}
-
 pub struct DeveloperKeyRepository<'a> {
     pool: &'a PgPool,
 }

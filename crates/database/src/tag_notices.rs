@@ -66,16 +66,4 @@ impl<'a> TagNoticeRepository<'a> {
             .await?;
         Ok(())
     }
-
-    pub async fn has_pending(&self, discord_id: i64) -> Result<bool, sqlx::Error> {
-        sqlx::query_scalar(
-            "SELECT EXISTS(
-                SELECT 1 FROM pending_tag_notices
-                WHERE discord_id = $1 AND delivered_at IS NULL
-            )",
-        )
-        .bind(discord_id)
-        .fetch_one(self.pool)
-        .await
-    }
 }

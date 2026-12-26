@@ -1,5 +1,5 @@
 //! What Coral knows about a member, by source. Each source fills its own namespace
-//! of the context the engine reads: `hypixel`, Coral's own (see `layout`), and one per
+//! of the context the engine reads: `hypixel`, Coral's own (`CORAL_NAMESPACES`), and one per
 //! external source.
 //!
 //! External sources are rows, not code: each speaks the same protocol, keyed by
@@ -18,8 +18,10 @@ use database::{
 };
 
 use crate::framework::Data;
-use crate::layout;
 
+pub const HYPIXEL: &str = "hypixel";
+/// Namespaces Coral fills itself.
+pub const CORAL_NAMESPACES: &[&str] = &["bedwars", "blacklist", "coral", "discord", "standing"];
 /// Hypixel is pulled: a stored profile older than this is refreshed before use.
 pub const HYPIXEL_MAX_AGE: Duration = Duration::from_secs(4 * 3600);
 const PAUSE_NAME_UPDATES: &str = "pause_name_updates";
@@ -191,8 +193,8 @@ pub fn valid_source_name(name: &str) -> bool {
     chars.next().is_some_and(|c| c.is_ascii_lowercase())
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
         && name.len() <= MAX_SOURCE_NAME_LEN
-        && name != layout::HYPIXEL
-        && !layout::CORAL_NAMESPACES.contains(&name)
+        && name != HYPIXEL
+        && !CORAL_NAMESPACES.contains(&name)
 }
 
 pub fn add_external(context: &mut Value, name: &str, value: Value) {
@@ -209,7 +211,7 @@ pub fn context(hypixel: &Value, discord_name: Option<&str>, coral: &CoralFacts) 
         .and_then(|v| v.as_str());
     let (bracket_open, bracket_close) = hypixel::nickname_bracket_glyphs(active_bracket);
     json!({
-        layout::HYPIXEL: player,
+        HYPIXEL: player,
         "bedwars": { "bracket_open": bracket_open, "bracket_close": bracket_close },
         "discord": { "name": discord_name },
         "coral": { "access": coral.access, "linked": true, "starfish": coral.starfish },
@@ -282,5 +284,20 @@ mod tests {
         };
         let changes = engine::linked_changes(&settings, &context, &current, false, false);
         assert_eq!(changes.roles, Some(vec![linked]));
+    }
+
+    #[test]
+    fn a_rule_can_give_starfish_buyers_a_role() {
+        let facts = |starfish| CoralFacts {
+            access: 0,
+            trusted: false,
+            tags: Vec::new(),
+            nickname_paused: false,
+            starfish,
+        };
+        let buyer = context(&json!({}), None, &facts(true));
+        let other = context(&json!({}), None, &facts(false));
+        assert!(expr::eval_condition("coral.starfish", &buyer).unwrap());
+        assert!(!expr::eval_condition("coral.starfish", &other).unwrap());
     }
 }

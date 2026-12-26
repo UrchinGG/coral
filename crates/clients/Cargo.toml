@@ -21,4 +21,3 @@ image.workspace = true
 redis.workspace = true
 async-trait = "0.1"
 base64 = "0.22"
-moka = { version = "0.12", features = ["future"] }

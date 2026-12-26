@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use super::player::{calculate_network_level, color_code, extract_rank_prefix};
+use super::player::{calculate_network_level, extract_rank_prefix};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Mode {
@@ -78,14 +78,6 @@ pub struct GuildInfo {
     pub rank: Option<String>,
     pub joined: Option<i64>,
     pub weekly_gexp: Option<u64>,
-}
-
-impl GuildInfo {
-    pub fn tag_with_color(&self) -> Option<String> {
-        let tag = self.tag.as_ref()?;
-        let color = self.tag_color.as_deref().unwrap_or("GRAY");
-        Some(format!("{}[{}]", color_code(color), tag))
-    }
 }
 
 pub fn ratio(numerator: u64, denominator: u64) -> f64 {

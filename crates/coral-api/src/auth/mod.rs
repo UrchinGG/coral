@@ -9,7 +9,7 @@ use tokio::sync::Semaphore;
 use coral_redis::minecraft_session;
 use database::{
     AccessRank, DeveloperKeyRepository, Member, MemberRepository, MinecraftBlockRepository,
-    PluginRegistryRepository, StarfishRepository,
+    PluginRegistryRepository,
 };
 use reqlog::{Caller, Cause, KeyKind, Outcome, record_caller, record_cause, record_outcome};
 use uuid::Uuid;

@@ -24,8 +24,6 @@ const SESSION_IP_LIMIT: i64 = 3;
 #[derive(Clone)]
 pub struct AuthenticatedStarfishUser {
     pub user: StarfishUser,
-    pub session_token: String,
-    pub hwid: String,
 }
 
 pub struct VerifiedSession {
@@ -102,8 +100,6 @@ pub async fn require_starfish_session(
 
     request.extensions_mut().insert(AuthenticatedStarfishUser {
         user: verified.user,
-        session_token: token,
-        hwid,
     });
 
     Ok(next.run(request).await)
