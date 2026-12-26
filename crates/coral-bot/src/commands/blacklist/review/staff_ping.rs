@@ -1,9 +1,9 @@
 use std::collections::HashSet;
+use std::sync::LazyLock;
 
 use anyhow::{Context as _, Result};
 use blacklist::lookup as lookup_tag;
 use serenity::all::*;
-use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use database::{
@@ -16,6 +16,7 @@ use super::super::evidence_post::confirm::{Reply, Target, confirm_flow, create_p
 use super::super::evidence_post::convert::{Conversion, Credit};
 use super::super::evidence_post::{self, menu::try_add_sources, ops, render};
 use super::REVIEW_TAGS;
+use super::post::Locks;
 use super::publish::{rerender_post, set_forum_tags};
 use crate::commands::blacklist::tag::get_rank;
 use crate::framework::{AccessRank, Data};
@@ -34,9 +35,9 @@ enum PlayerState {
     Ready,
 }
 
-/// Held while evidence is posted, so two actions on one player cannot both make a
-/// post or copy the same media.
-static PUBLISHING: Mutex<()> = Mutex::const_new(());
+/// Held per player while evidence is posted, so two actions on one player cannot both
+/// make a post or copy the same media.
+static PUBLISHING: LazyLock<Locks<String>> = LazyLock::new(Locks::default);
 
 struct Published {
     thread_id: i64,
@@ -267,9 +268,13 @@ async fn backfill_one(
     publish(ctx, data, &review, &target, actor).await.map(Some)
 }
 
+/// A file that failed to upload has no attachment, so it is not evidence.
+fn is_posted_media(piece: &Evidence) -> bool {
+    piece.kind == EvidenceKind::Media && piece.attachment_id.is_some()
+}
+
 async fn has_evidence(data: &Data, evidence: &[Evidence]) -> Result<bool> {
-    Ok(evidence.iter().any(|e| e.kind == EvidenceKind::Media)
-        || !valid_replays(data, evidence).await?.is_empty())
+    Ok(evidence.iter().any(is_posted_media) || !valid_replays(data, evidence).await?.is_empty())
 }
 
 /// Offers the confirmation for a review that was accepted before any of its replays was recorded.
@@ -403,29 +408,42 @@ async fn publish(
     target: &Target,
     actor: u64,
 ) -> Result<Published> {
-    let _publishing = PUBLISHING.lock().await;
+    let _publishing = PUBLISHING.hold(target.uuid.clone()).await;
     let reviews = ReviewRepository::new(data.db.pool());
-    if reviews.evidence_posted(review.id).await? {
+    let progress = reviews.evidence_progress(review.id).await?;
+    if progress.posted {
         let post = EvidencePostRepository::new(data.db.pool())
             .canonical(&target.uuid)
-            .await?
-            .context("the evidence post no longer exists")?;
-        return Ok(Published {
-            thread_id: post.thread_id,
-            problems: Vec::new(),
-        });
+            .await?;
+        if let Some(post) = post
+            && progress.thread_id == Some(post.thread_id)
+            && post.status != Some(PostStatus::Archived)
+        {
+            return Ok(Published {
+                thread_id: post.thread_id,
+                problems: Vec::new(),
+            });
+        }
     }
     let evidence = live_evidence(data, review).await?;
     let thread_id = usable_post(ctx, data, target).await?;
+    reviews.begin_evidence_post(review.id, thread_id).await?;
     let mut problems = Vec::new();
     let mut complete = true;
-    if let Err(e) = copy_replays(ctx, data, thread_id, &evidence, actor).await {
-        problems.push(e.to_string());
-        complete = false;
+    match copy_replays(ctx, data, thread_id, &evidence, actor).await {
+        Ok(None) => {}
+        Ok(Some(problem)) => problems.push(problem),
+        Err(e) => {
+            problems.push(e.to_string());
+            complete = false;
+        }
     }
     match copy_media(ctx, data, review, thread_id, &evidence, actor).await {
         Ok(lost) if lost.is_empty() => {}
-        Ok(lost) => problems.push(format!("Evidence was lost: {}", lost.join(", "))),
+        Ok(lost) => {
+            problems.push(format!("These files did not upload: {}", lost.join(", ")));
+            complete = false;
+        }
         Err(message) => {
             problems.push(message);
             complete = false;
@@ -443,35 +461,48 @@ async fn publish(
     })
 }
 
+/// Adds the review's replays to the post, as many as fit. Returns a note about any left out.
 async fn copy_replays(
     ctx: &Context,
     data: &Data,
     thread_id: i64,
     evidence: &[Evidence],
     actor: u64,
-) -> Result<()> {
-    let on_post = EvidencePostRepository::new(data.db.pool())
-        .replays(thread_id)
-        .await?;
-    let fresh: Vec<PostReplay> = valid_replays(data, evidence)
-        .await?
-        .into_iter()
-        .filter(|replay| !on_post.iter().any(|old| old.replay_id == replay.replay_id))
-        .collect();
-    if fresh.is_empty() {
-        return Ok(());
-    }
-    ops::add_replays(ctx, data, thread_id, &fresh, actor, None).await?;
+) -> Result<Option<String>> {
+    let replays = valid_replays(data, evidence).await?;
     let recordings = ReplayRecordingRepository::new(data.db.pool());
-    for replay in &fresh {
-        if let Err(e) = recordings.enqueue(replay.replay_id, actor as i64).await {
+    for replay in &replays {
+        if let Err(e) = recordings
+            .enqueue_cited(replay.replay_id, actor as i64)
+            .await
+        {
             tracing::warn!("Failed to queue replay {}: {e}", replay.replay_id);
         }
     }
-    Ok(())
+    let on_post = EvidencePostRepository::new(data.db.pool())
+        .replays(thread_id)
+        .await?;
+    let mut fresh: Vec<PostReplay> = replays
+        .into_iter()
+        .filter(|replay| !on_post.iter().any(|old| old.replay_id == replay.replay_id))
+        .collect();
+    let room = evidence_post::MAX_POST_REPLAYS.saturating_sub(on_post.len());
+    let left_out = fresh.split_off(room.min(fresh.len()));
+    if !fresh.is_empty() {
+        ops::add_replays(ctx, data, thread_id, &fresh, actor, None).await?;
+    }
+    if left_out.is_empty() {
+        return Ok(None);
+    }
+    let ids: Vec<String> = left_out.iter().map(|r| r.replay_id.to_string()).collect();
+    Ok(Some(format!(
+        "The post is full, so these replays were left out: {}",
+        ids.join(", ")
+    )))
 }
 
-/// Copies the review's media to the post and returns the files Discord lost.
+/// Copies the review's media that is not on the post yet, and returns the files that did not
+/// arrive.
 async fn copy_media(
     ctx: &Context,
     data: &Data,
@@ -483,12 +514,39 @@ async fn copy_media(
     if !evidence.iter().any(|e| e.kind == EvidenceKind::Media) {
         return Ok(Vec::new());
     }
-    let sources = media_sources(ctx, review, evidence).await?;
+    let unsaved = |e| format!("The evidence post's progress could not be read or saved ({e}).");
+    let reviews = ReviewRepository::new(data.db.pool());
+    let copied = reviews
+        .evidence_progress(review.id)
+        .await
+        .map_err(unsaved)?
+        .copied;
+    let (ids, sources): (Vec<i64>, Vec<(String, String)>) = media_sources(ctx, review, evidence)
+        .await?
+        .into_iter()
+        .filter(|(id, _)| !copied.contains(id))
+        .unzip();
     if sources.is_empty() {
         return Ok(Vec::new());
     }
-    let result = try_add_sources(ctx, data, thread_id, &sources, actor, None).await?;
-    Ok(result.report.lost)
+    let report = try_add_sources(ctx, data, thread_id, &sources, actor, None)
+        .await?
+        .report;
+    // The new files are the last ones listed, in the order they were given.
+    let added = &report.files[report.files.len() - report.added..];
+    let (mut arrived, mut lost) = (Vec::new(), Vec::new());
+    for ((id, (name, _)), filename) in ids.into_iter().zip(sources).zip(added) {
+        if report.lost.contains(filename) {
+            lost.push(name);
+        } else {
+            arrived.push(id);
+        }
+    }
+    reviews
+        .mark_media_copied(review.id, &arrived)
+        .await
+        .map_err(unsaved)?;
+    Ok(lost)
 }
 
 async fn usable_post(ctx: &Context, data: &Data, target: &Target) -> Result<i64> {
@@ -517,6 +575,17 @@ async fn target(data: &Data, uuid: String) -> Target {
             .unwrap_or_else(|| uuid.clone()),
         uuid,
     }
+}
+
+/// Closes the player's open confirmations after the tag was confirmed by any route.
+pub async fn settle_confirmed(ctx: &Context, data: &Data, uuid: &str, staff: i64) -> Result<()> {
+    let waiting = ReviewRepository::new(data.db.pool())
+        .awaiting_confirmation(&evidence_post::normalize(uuid))
+        .await?;
+    for review in waiting {
+        settle(ctx, data, &review, ConfirmState::Confirmed(staff)).await?;
+    }
+    Ok(())
 }
 
 async fn settle(ctx: &Context, data: &Data, review: &Review, state: ConfirmState) -> Result<()> {
@@ -590,7 +659,7 @@ async fn media_sources(
     ctx: &Context,
     review: &Review,
     evidence: &[Evidence],
-) -> Result<Vec<(String, String)>, String> {
+) -> Result<Vec<(i64, (String, String))>, String> {
     let unreadable = || "The review's media could not be read, so nothing was added.".to_string();
     let thread_id = review.thread_id.ok_or_else(unreadable)? as u64;
     let posted = message_media(
@@ -607,7 +676,7 @@ async fn media_sources(
     for item in evidence.iter().filter(|e| e.kind == EvidenceKind::Media) {
         let name = item.filename.clone().unwrap_or_default();
         match matched.files.get(&item.id) {
-            Some(media) => sources.push((name, media.url.clone())),
+            Some(media) => sources.push((item.id, (name, media.url.clone()))),
             // It was never uploaded, so there is nothing to copy.
             None if item.attachment_id.is_none() && matched.absent.contains(&item.id) => {}
             None => missing.push(name),

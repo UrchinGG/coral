@@ -102,6 +102,26 @@ impl<'a> ReplayRecordingRepository<'a> {
         Ok(inserted.rows_affected() == 1)
     }
 
+    /// Queues a replay that reviews cite. It is at least as old as its first citation, which decides
+    /// how soon it is recorded.
+    pub async fn enqueue_cited(
+        &self,
+        replay_id: Uuid,
+        requested_by: i64,
+    ) -> Result<bool, sqlx::Error> {
+        let inserted = sqlx::query(
+            "INSERT INTO replay_recordings (replay_id, requested_by, played_before)
+             SELECT $1, $2, COALESCE(MIN(added_at), NOW()) FROM review_evidence
+             WHERE LOWER(replay_id) = $1::text
+             ON CONFLICT (replay_id) DO NOTHING",
+        )
+        .bind(replay_id)
+        .bind(requested_by)
+        .execute(self.pool)
+        .await?;
+        Ok(inserted.rows_affected() == 1)
+    }
+
     pub async fn enqueue_from_reviews(
         &self,
         added_within_days: i32,
@@ -332,7 +352,7 @@ impl<'a> ReplayRecordingRepository<'a> {
         sqlx::query_scalar(
             "SELECT id FROM UNNEST($1::uuid[]) AS id
              LEFT JOIN replay_recordings r ON r.replay_id = id
-             WHERE r.state IS DISTINCT FROM 'ready'
+             WHERE COALESCE(r.state, '') NOT IN ('ready', 'recording')
                AND ((r.state = 'failed' AND r.state_detail = $2)
                     OR LEAST(r.played_before,
                              (SELECT MIN(e.added_at) FROM review_evidence e
@@ -535,32 +555,73 @@ mod tests {
         };
         let _queue = QUEUE.lock().await;
         let repo = ReplayRecordingRepository::new(&pool);
-        let [missing, kicked, waiting, expired, recorded, unknown] =
-            std::array::from_fn(|_| Uuid::new_v4());
-        for replay in [missing, kicked, waiting, expired, recorded] {
+        let [
+            missing,
+            kicked,
+            waiting,
+            expired,
+            recorded,
+            recording,
+            unknown,
+        ] = std::array::from_fn(|_| Uuid::new_v4());
+        for replay in [missing, kicked, waiting, expired, recorded, recording] {
             repo.enqueue(replay, 47).await.unwrap();
         }
         sqlx::query(
             "UPDATE replay_recordings SET played_before = NOW() - INTERVAL '5 days'
              WHERE replay_id = ANY($1)",
         )
-        .bind([expired, recorded])
+        .bind([expired, recorded, recording])
         .execute(&pool)
         .await
         .unwrap();
+        sqlx::query("UPDATE replay_recordings SET state = 'recording' WHERE replay_id = $1")
+            .bind(recording)
+            .execute(&pool)
+            .await
+            .unwrap();
         repo.mark_ready(recorded, 1_000, 10).await.unwrap();
         repo.mark_failed(missing, REPLAY_NOT_FOUND_DETAIL)
             .await
             .unwrap();
         repo.mark_failed(kicked, "Kicked.").await.unwrap();
         let mut invalid = repo
-            .invalid_among(&[missing, kicked, waiting, expired, recorded, unknown])
+            .invalid_among(&[
+                missing, kicked, waiting, expired, recorded, recording, unknown,
+            ])
             .await
             .unwrap();
         invalid.sort();
         let mut expected = [missing, expired];
         expected.sort();
         assert_eq!(invalid, expected);
+    }
+
+    #[tokio::test]
+    async fn a_cited_replay_is_queued_as_old_as_its_first_citation() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let _queue = QUEUE.lock().await;
+        let repo = ReplayRecordingRepository::new(&pool);
+        let (cited, uncited) = (Uuid::new_v4(), Uuid::new_v4());
+        publish_review_citing(&pool, 48, &[cited.to_string()]).await;
+        sqlx::query(
+            "UPDATE review_evidence SET added_at = NOW() - INTERVAL '3 days'
+             WHERE replay_id = $1",
+        )
+        .bind(cited.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        for replay in [cited, uncited] {
+            assert!(repo.enqueue_cited(replay, 48).await.unwrap());
+            assert!(!repo.enqueue_cited(replay, 48).await.unwrap());
+        }
+        let age =
+            async |replay| Utc::now() - repo.get(replay).await.unwrap().unwrap().played_before;
+        assert_eq!(age(cited).await.num_days(), 3);
+        assert_eq!(age(uncited).await.num_hours(), 0);
     }
 
     #[tokio::test]

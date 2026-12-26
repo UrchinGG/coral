@@ -8,7 +8,7 @@ use database::{
 
 use super::convert::{self, Conversion, Credit};
 use super::media::{self, Change, EditError, EditReport, NewFile, View, edit_post};
-use super::{MAX_EVIDENCE_ITEMS, render};
+use super::{MAX_EVIDENCE_ITEMS, MAX_POST_REPLAYS, render};
 use crate::framework::Data;
 use crate::utils::resolve_username_or_fetch;
 
@@ -17,6 +17,7 @@ pub enum OpError {
     NoPost,
     Archived,
     Full { room: usize },
+    FullOfReplays { room: usize },
     Edit(EditError),
     Database(anyhow::Error),
 }
@@ -36,6 +37,14 @@ impl std::fmt::Display for OpError {
             Self::Full { room } => write!(
                 f,
                 "Only {room} more files fit on this evidence post, so nothing was added."
+            ),
+            Self::FullOfReplays { room: 0 } => write!(
+                f,
+                "This evidence post already holds the maximum of {MAX_POST_REPLAYS} replays."
+            ),
+            Self::FullOfReplays { room } => write!(
+                f,
+                "Only {room} more replays fit on this evidence post, so nothing was added."
             ),
             Self::Edit(e) => write!(f, "{e}"),
             Self::Database(e) => write!(f, "Something went wrong saving the evidence post ({e})."),
@@ -169,32 +178,62 @@ pub async fn add_replays(
     if super::reopen_if_idle(ctx, thread_id).await != super::ThreadState::Open {
         return Err(OpError::Archived);
     }
-    repo.add_replays(thread_id, replays).await?;
+    let on_post = repo.replays(thread_id).await?;
+    let fresh: Vec<PostReplay> = replays
+        .iter()
+        .filter(|replay| !on_post.iter().any(|old| old.replay_id == replay.replay_id))
+        .cloned()
+        .collect();
+    let room = MAX_POST_REPLAYS.saturating_sub(on_post.len());
+    if fresh.len() > room {
+        return Err(OpError::FullOfReplays { room });
+    }
+    repo.add_replays(thread_id, &fresh).await?;
+    let username = username(data, &post).await;
+    if let Err(e) = show(ctx, data, &post, &username).await {
+        // The post doesn't show them, so they must not count as added.
+        for replay in &fresh {
+            repo.remove_replay(thread_id, replay.replay_id).await?;
+        }
+        return Err(e);
+    }
     let conversion = match credit {
         Some(credit) => convert::run(&mut tx, data, &post, !replays.is_empty(), actor, credit)
             .await
             .map_err(OpError::Database)?,
         None => Conversion::NotApplicable,
     };
-    let post = get_locked(&mut tx, thread_id)
-        .await?
-        .ok_or(OpError::NoPost)?;
-    let username = username(data, &post).await;
-    let tag = render::tag_view(ctx, data, &post)
+    if conversion == Conversion::Converted {
+        let post = get_locked(&mut tx, thread_id)
+            .await?
+            .ok_or(OpError::NoPost)?;
+        show(ctx, data, &post, &username).await?;
+    }
+    tx.commit().await?;
+    Ok(conversion)
+}
+
+/// Renders the post again as it is now.
+async fn show(
+    ctx: &Context,
+    data: &Data,
+    post: &EvidencePost,
+    username: &str,
+) -> Result<(), OpError> {
+    let tag = render::tag_view(ctx, data, post)
         .await
         .map_err(OpError::Database)?;
     edit_post(
         ctx,
         data,
-        &post,
-        &username,
+        post,
+        username,
         &tag,
         View::Live,
         Change::Rerender,
     )
     .await?;
-    tx.commit().await?;
-    Ok(conversion)
+    Ok(())
 }
 
 /// Whether the post holds a replay that is recorded or can still be.

@@ -67,6 +67,7 @@ async fn watch(ctx: &Context, data: &Data) -> Result<()> {
             // First, because it may reopen a closed thread, where this message can't be edited.
             super::staff_ping::ping_late_recording(ctx, data, review_id).await;
             sync(ctx, data, review_id).await;
+            super::vote::accept_if_ready(ctx, data, review_id).await;
         }
     }
 }

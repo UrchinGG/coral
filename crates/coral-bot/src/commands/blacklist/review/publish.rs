@@ -8,7 +8,7 @@ use database::{
 };
 
 use super::super::channel::player_snapshot;
-use super::posted::{match_media, media_urls};
+use super::posted::{Matched, match_media, media_urls};
 use super::render::{self, MediaUrls, PostState};
 use super::{ForumTags, Loaded, custom_id, deadline, face_attachment, face_filename, load_live};
 use crate::framework::Data;
@@ -350,6 +350,7 @@ pub async fn try_rerender_post(ctx: &Context, data: &Data, review_id: i64) -> Re
     let media = message_media(&ctx.http, channel_id, message_id).await?;
     let matched = match_media(&loaded.evidence, &media, &[]);
     let urls = media_urls(&matched, &media, &loaded.review.player_uuid);
+    save_found_ids(&repo, &loaded, &matched, thread_id).await;
     loaded.evidence.retain(|e| !matched.absent.contains(&e.id));
     let components = render::public_post(
         &loaded,
@@ -377,6 +378,33 @@ pub async fn try_rerender_post(ctx: &Context, data: &Data, review_id: i64) -> Re
     )
     .await?;
     Ok(())
+}
+
+/// Saves the ids of files that were found without one, so they count as evidence on the post.
+async fn save_found_ids(
+    repo: &ReviewRepository<'_>,
+    loaded: &Loaded,
+    matched: &Matched<'_>,
+    thread_id: i64,
+) {
+    let found: Vec<(String, i64)> = loaded
+        .evidence
+        .iter()
+        .filter(|e| e.attachment_id.is_none())
+        .filter_map(|e| {
+            let file = matched.files.get(&e.id)?;
+            Some((e.filename.clone()?, file.attachment_id.get() as i64))
+        })
+        .collect();
+    if let Err(e) = repo
+        .attach_contributed_media(loaded.review.id, thread_id, &found)
+        .await
+    {
+        tracing::warn!(
+            "Failed to save file ids of review {}: {e}",
+            loaded.review.id
+        );
+    }
 }
 
 pub async fn set_forum_tags(

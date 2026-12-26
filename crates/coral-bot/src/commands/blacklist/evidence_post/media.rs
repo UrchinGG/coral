@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::sync::LazyLock;
+use std::time::Duration;
 
 use serenity::all::*;
 
@@ -8,6 +10,9 @@ use super::render::{self, Refs, TagView};
 use super::{FACE_FILENAME, face_attachment};
 use crate::framework::Data;
 use crate::utils::discord_media::{MessageMedia, message_media};
+
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+static DOWNLOADS: LazyLock<reqwest::Client> = LazyLock::new(reqwest::Client::new);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -309,7 +314,14 @@ async fn hold_files(gallery: &[&MessageMedia]) -> Result<HashMap<u64, Vec<u8>>, 
 }
 
 pub async fn download(url: &str) -> Option<Vec<u8>> {
-    let response = reqwest::get(url).await.ok()?.error_for_status().ok()?;
+    let response = DOWNLOADS
+        .get(url)
+        .timeout(DOWNLOAD_TIMEOUT)
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
     response.bytes().await.ok().map(|b| b.to_vec())
 }
 

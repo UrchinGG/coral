@@ -256,3 +256,35 @@ pub fn notice(
     }
     vec![CreateComponent::Container(CreateContainer::new(parts))]
 }
+
+#[cfg(test)]
+mod tests {
+    use uuid::Uuid;
+
+    use super::super::{MAX_EVIDENCE_ITEMS, MAX_POST_REPLAYS};
+    use super::*;
+    use crate::utils::component_limits::assert_sendable;
+
+    #[test]
+    fn a_full_post_fits_in_one_message() {
+        let uuid = "0".repeat(32);
+        let tag = TagView {
+            tag_type: Some("closet_cheater".into()),
+            reason: "reach".into(),
+            added_line: None,
+            reviewed_line: None,
+        };
+        let refs = Refs {
+            gallery: vec!["https://example.com/a.png".into(); MAX_EVIDENCE_ITEMS],
+            replays: (0..MAX_POST_REPLAYS)
+                .map(|_| PostReplay {
+                    replay_id: Uuid::new_v4(),
+                    timestamps: None,
+                })
+                .collect(),
+            face: format!("attachment://{FACE_FILENAME}"),
+        };
+        assert_sendable(&live("Hexze", &uuid, &tag, &refs));
+        assert_sendable(&archived("Hexze", &uuid, &refs));
+    }
+}

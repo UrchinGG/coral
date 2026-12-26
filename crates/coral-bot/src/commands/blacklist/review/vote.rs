@@ -390,6 +390,30 @@ async fn after_vote(
     Ok(())
 }
 
+/// Accepts a review that had the votes for it but was waiting for a valid replay.
+pub async fn accept_if_ready(ctx: &Context, data: &Data, review_id: i64) {
+    if let Err(e) = try_accept_if_ready(ctx, data, review_id).await {
+        tracing::warn!("Failed to check review {review_id} after a recording changed: {e:#}");
+    }
+}
+
+async fn try_accept_if_ready(ctx: &Context, data: &Data, review_id: i64) -> Result<()> {
+    let repo = ReviewRepository::new(data.db.pool());
+    let open = repo
+        .get(review_id)
+        .await?
+        .is_some_and(|review| review.status == ReviewStatus::Open);
+    if !open || repo.edit_session(review_id).await?.is_some() {
+        return Ok(());
+    }
+    let rules = crate::utils::standing::rules(data).await?;
+    let tally = repo.tally(review_id).await?;
+    if resolve::community_outcome(tally, &rules) == Some(Outcome::Accept) {
+        resolve::resolve(ctx, data, review_id, Outcome::Accept, None).await?;
+    }
+    Ok(())
+}
+
 /// Posts to the mod channel, not the review thread, so reviewers don't learn that votes disagree.
 async fn ping_dispute(ctx: &Context, data: &Data, review: &Review) {
     let Some(channel_id) = data.mod_channel_id else {

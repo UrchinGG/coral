@@ -80,10 +80,10 @@ pub use replay_recordings::{
 pub use review_guide::{ReviewGuideConfig, ReviewGuideRepository};
 pub use review_rules::{ReviewRules, ReviewRulesRepository};
 pub use reviews::{
-    CastOutcome, ConfirmState, ContributedMedia, EditLock, Evidence, EvidenceKind, EvidencePrompt,
-    PlayerSnapshot, PromptOutcome, PromptTally, PublishedAttachment, RequestStatus, RequestTally,
-    RequestVoteChange, Review, ReviewError, ReviewRepository, ReviewStatus, Revision,
-    RevisionRequest, StagedMedia, Tally, Vote, VoteKind,
+    CastOutcome, ConfirmState, ContributedMedia, EditLock, Evidence, EvidenceKind,
+    EvidenceProgress, EvidencePrompt, PlayerSnapshot, PromptOutcome, PromptTally,
+    PublishedAttachment, RequestStatus, RequestTally, RequestVoteChange, Review, ReviewError,
+    ReviewRepository, ReviewStatus, Revision, RevisionRequest, StagedMedia, Tally, Vote, VoteKind,
 };
 pub use sessions::{SessionMarker, SessionRepository};
 pub use sqlx::{Error as SqlxError, PgConnection, Postgres, Transaction};

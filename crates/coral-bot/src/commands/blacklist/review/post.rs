@@ -2,6 +2,7 @@
 //! thread for being idle.
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use anyhow::{Result, anyhow};
@@ -13,19 +14,19 @@ use database::{Review, ReviewStatus};
 
 use super::super::evidence_post::reopen_if_idle;
 
-static POSTS: LazyLock<ReviewLocks> = LazyLock::new(ReviewLocks::default);
-static CLOSINGS: LazyLock<ReviewLocks> = LazyLock::new(ReviewLocks::default);
+static POSTS: LazyLock<Locks<i64>> = LazyLock::new(Locks::default);
+static CLOSINGS: LazyLock<Locks<i64>> = LazyLock::new(Locks::default);
 
-/// One lock per review, kept only while somebody holds or waits for it.
+/// One lock per key, kept only while somebody holds or waits for it.
 #[derive(Default)]
-struct ReviewLocks(Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>);
+pub(super) struct Locks<K>(Mutex<HashMap<K, Arc<tokio::sync::Mutex<()>>>>);
 
-impl ReviewLocks {
-    async fn hold(&self, review_id: i64) -> OwnedMutexGuard<()> {
+impl<K: Eq + Hash> Locks<K> {
+    pub(super) async fn hold(&self, key: K) -> OwnedMutexGuard<()> {
         let lock = {
             let mut locks = self.0.lock().unwrap();
             locks.retain(|_, lock| Arc::strong_count(lock) > 1);
-            locks.entry(review_id).or_default().clone()
+            locks.entry(key).or_default().clone()
         };
         lock.lock_owned().await
     }

@@ -545,6 +545,15 @@ impl EditLock {
     }
 }
 
+/// How far a review's evidence got onto the player's evidence post.
+#[derive(Debug, PartialEq, Eq)]
+pub struct EvidenceProgress {
+    pub posted: bool,
+    pub thread_id: Option<i64>,
+    /// Media evidence already copied, by evidence id.
+    pub copied: Vec<i64>,
+}
+
 pub struct ReviewRepository<'a> {
     pool: &'a PgPool,
 }
@@ -1703,7 +1712,9 @@ impl<'a> ReviewRepository<'a> {
              WHERE r.status = 'accepted'
                AND NOT EXISTS (SELECT 1 FROM review p
                                WHERE p.player_uuid = r.player_uuid
-                                 AND p.evidence_posted_at IS NOT NULL)
+                                 AND p.evidence_posted_at IS NOT NULL
+                                 AND (COALESCE(p.resolved_at, p.created_at), p.id)
+                                     >= (COALESCE(r.resolved_at, r.created_at), r.id))
              ORDER BY r.resolved_at DESC, r.id DESC",
         )
         .fetch_all(self.pool)
@@ -1719,6 +1730,58 @@ impl<'a> ReviewRepository<'a> {
         .bind(id)
         .fetch_one(self.pool)
         .await
+    }
+
+    pub async fn evidence_progress(&self, id: i64) -> Result<EvidenceProgress, sqlx::Error> {
+        let (posted, thread_id, copied) = sqlx::query_as(
+            "SELECT evidence_posted_at IS NOT NULL, evidence_thread_id, evidence_media_copied
+             FROM review WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(self.pool)
+        .await?;
+        Ok(EvidenceProgress {
+            posted,
+            thread_id,
+            copied,
+        })
+    }
+
+    /// Starts over when the evidence goes to another post than before.
+    pub async fn begin_evidence_post(&self, id: i64, thread_id: i64) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE review SET evidence_thread_id = $2, evidence_posted_at = NULL,
+                 evidence_media_copied = '{}'
+             WHERE id = $1 AND evidence_thread_id IS DISTINCT FROM $2",
+        )
+        .bind(id)
+        .bind(thread_id)
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn mark_media_copied(&self, id: i64, evidence: &[i64]) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE review SET evidence_media_copied = evidence_media_copied || $2 WHERE id = $1",
+        )
+        .bind(id)
+        .bind(evidence)
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Reviews of the player that still wait for staff to confirm or dismiss the tag.
+    pub async fn awaiting_confirmation(&self, uuid: &str) -> Result<Vec<Review>, sqlx::Error> {
+        let rows: Vec<ReviewRow> = sqlx::query_as(&format!(
+            "SELECT {REVIEW_COLUMNS} FROM review
+             WHERE LOWER(REPLACE(player_uuid, '-', '')) = $1 AND confirm_state = 'pending'"
+        ))
+        .bind(uuid)
+        .fetch_all(self.pool)
+        .await?;
+        Ok(rows.into_iter().map(Review::from).collect())
     }
 
     pub async fn mark_evidence_posted(&self, id: i64) -> Result<(), sqlx::Error> {
@@ -2692,6 +2755,60 @@ mod tests {
         repo.mark_evidence_posted(review.id).await.unwrap();
         assert!(!awaiting().await);
         assert!(repo.evidence_posted(review.id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_new_evidence_post_starts_the_copy_over() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let repo = ReviewRepository::new(&pool);
+        let review = published_review(&repo, unique(9_800_000_000_000)).await;
+        repo.begin_evidence_post(review.id, 7).await.unwrap();
+        repo.mark_media_copied(review.id, &[1]).await.unwrap();
+        repo.mark_media_copied(review.id, &[2]).await.unwrap();
+        repo.mark_evidence_posted(review.id).await.unwrap();
+        repo.begin_evidence_post(review.id, 7).await.unwrap();
+        let progress = repo.evidence_progress(review.id).await.unwrap();
+        assert_eq!((progress.posted, progress.copied), (true, vec![1, 2]));
+
+        repo.begin_evidence_post(review.id, 8).await.unwrap();
+        let progress = repo.evidence_progress(review.id).await.unwrap();
+        assert_eq!((progress.posted, progress.copied), (false, vec![]));
+        assert_eq!(progress.thread_id, Some(8));
+    }
+
+    #[tokio::test]
+    async fn a_later_review_awaits_its_evidence_post_after_an_earlier_one_was_posted() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let repo = ReviewRepository::new(&pool);
+        let earlier = published_review(&repo, unique(9_810_000_000_000)).await;
+        let later = published_review(&repo, unique(9_820_000_000_000)).await;
+        for id in [earlier.id, later.id] {
+            repo.resolve(id, ReviewStatus::Accepted, false, None)
+                .await
+                .unwrap();
+        }
+        sqlx::query("UPDATE review SET player_uuid = $2 WHERE id = $1")
+            .bind(later.id)
+            .bind(&earlier.player_uuid)
+            .execute(&pool)
+            .await
+            .unwrap();
+        repo.mark_evidence_posted(earlier.id).await.unwrap();
+        let waiting = repo.awaiting_evidence_post().await.unwrap();
+        assert!(waiting.contains(&later.id) && !waiting.contains(&earlier.id));
+
+        repo.mark_evidence_posted(later.id).await.unwrap();
+        assert!(
+            !repo
+                .awaiting_evidence_post()
+                .await
+                .unwrap()
+                .contains(&later.id)
+        );
     }
 
     #[tokio::test]
