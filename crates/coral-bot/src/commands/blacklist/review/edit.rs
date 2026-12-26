@@ -1,13 +1,12 @@
-use std::collections::HashMap;
-
 use anyhow::Result;
 use serenity::all::*;
 
 use database::{EvidenceKind, ReviewError, ReviewRepository, ReviewStatus};
 
+use super::posted::{match_media, media_urls};
 use super::publish::{published_attachments, rerender_post};
-use super::render::{self, MediaUrls, PostState};
-use super::{Loaded, custom_id, deadline, face_attachment, face_filename, load_working};
+use super::render::{self, PostState};
+use super::{Loaded, custom_id, deadline, face_attachment, load_working};
 use crate::framework::Data;
 use crate::interact;
 use crate::utils::discord_media::{MediaReadError, MessageMedia, message_media};
@@ -124,21 +123,9 @@ async fn publish_session(ctx: &Context, data: &Data, loaded: &Loaded) -> Result<
     let channel_id = GenericChannelId::new(thread_id as u64);
     let message_id = MessageId::new(thread_id as u64);
     let existing = message_media(&ctx.http, channel_id, message_id).await?;
-    let by_attachment: HashMap<u64, String> = existing
-        .iter()
-        .map(|m| (m.attachment_id.get(), m.url.clone()))
-        .collect();
-    let urls = MediaUrls {
-        evidence: loaded
-            .evidence
-            .iter()
-            .filter_map(|e| Some((e.id, by_attachment.get(&(e.attachment_id? as u64))?.clone())))
-            .collect(),
-        face: existing
-            .iter()
-            .find(|m| !m.in_gallery && m.filename == face_filename(&loaded.review.player_uuid))
-            .map(|m| m.url.clone()),
-    };
+    let uploading: Vec<&str> = staged.iter().map(|file| file.filename.as_str()).collect();
+    let matched = match_media(&loaded.evidence, &existing, &uploading);
+    let urls = media_urls(&matched, &existing, &loaded.review.player_uuid);
     let components = render::public_post(
         loaded,
         &PostState {
@@ -153,10 +140,9 @@ async fn publish_session(ctx: &Context, data: &Data, loaded: &Loaded) -> Result<
     // Files removed in this edit are dropped, since a message holds at most ten.
     for item in existing.iter().filter(|m| {
         !m.in_gallery
-            || loaded
-                .evidence
-                .iter()
-                .any(|e| e.attachment_id == Some(m.attachment_id.get() as i64))
+            || matched
+                .values()
+                .any(|kept| kept.attachment_id == m.attachment_id)
     }) {
         attachments = attachments.keep(item.attachment_id);
     }

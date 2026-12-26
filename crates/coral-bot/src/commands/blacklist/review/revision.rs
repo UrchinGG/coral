@@ -22,6 +22,8 @@ const SUBMITTER_NO: &str =
 const OWN_REVIEW: &str = "This is your own review. Press Edit on the post to change it.";
 const OWN_REQUEST: &str = "You made this request.";
 const REQUEST_CLOSED: &str = "This revision is no longer open.";
+const APPLIED_NOT_SHOWN: &str =
+    "The revision was applied, but the post could not be updated. Staff can see the error.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
@@ -250,7 +252,24 @@ async fn vote(
     } else {
         voter_vote(ctx, data, &review, request_id, voter, yes).await?
     };
+    if message == REQUEST_CLOSED {
+        retire_request(ctx, data, &review, request_id).await;
+    }
     interact::edit_component(ctx, component, render::simple(message)).await
+}
+
+/// Takes the buttons off a request that was closed while its message could not be edited.
+async fn retire_request(ctx: &Context, data: &Data, review: &Review, request_id: i64) {
+    let retired = async {
+        let repo = ReviewRepository::new(data.db.pool());
+        match repo.revision_request(request_id).await? {
+            Some(request) => edit_request_message(ctx, review, &request, false).await,
+            None => Ok(()),
+        }
+    };
+    if let Err(e) = retired.await {
+        tracing::warn!("Failed to retire revision request {request_id}: {e:?}");
+    }
 }
 
 async fn submitter_vote(
@@ -326,9 +345,12 @@ async fn apply(
         Ok(request) => request,
         Err(e) => return refusal(e),
     };
-    super::publish::try_rerender_post(ctx, data, review.id).await?;
+    // The revision is saved by now, so a failed message must not stop the ones after it.
+    let shown = super::publish::try_rerender_post(ctx, data, review.id).await;
     super::recorder_status::sync(ctx, data, review.id).await;
-    edit_request_message(ctx, review, &request, false).await?;
+    if let Err(e) = edit_request_message(ctx, review, &request, false).await {
+        tracing::warn!("Failed to retire revision request {}: {e:?}", request.id);
+    }
     let by_submitter = applied_by == review.submitter_id as u64;
     let notice = CreateMessage::new()
         .flags(MessageFlags::IS_COMPONENTS_V2)
@@ -336,6 +358,10 @@ async fn apply(
     ctx.http
         .send_message(thread_of(review)?, Vec::<CreateAttachment>::new(), &notice)
         .await?;
+    if let Err(e) = shown {
+        tracing::error!("Failed to re-render review {}: {e:?}", review.id);
+        return Ok(APPLIED_NOT_SHOWN.into());
+    }
     Ok("The revision was applied.".into())
 }
 
