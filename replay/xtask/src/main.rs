@@ -85,6 +85,7 @@ fn inspect(path: &str) -> Result<(), Box<dyn Error>> {
     println!("block changes  {}", world.changes.t.len());
 
     print_events(&replay);
+    print_bridges(&replay);
     print_tally(
         "objects",
         replay
@@ -113,6 +114,21 @@ fn inspect(path: &str) -> Result<(), Box<dyn Error>> {
         (built - building).as_millis()
     );
     Ok(())
+}
+
+fn print_bridges(replay: &Replay) {
+    let mut state = WorldState::new(replay.world.clone());
+    let bridges = replay_sim::bridges(&Players::new(replay), &replay.world.changes, &mut state);
+    println!("bridges        {}", bridges.len());
+    for bridge in bridges {
+        println!(
+            "  {} to {} {:<16} {} blocks",
+            clock(bridge.start),
+            clock(bridge.end),
+            replay.players[bridge.player].username,
+            bridge.blocks,
+        );
+    }
 }
 
 fn mesh(path: &str, assets: &Path) -> Result<(), Box<dyn Error>> {

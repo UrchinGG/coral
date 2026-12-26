@@ -95,7 +95,7 @@ const BOOTS: [(Limb, ModelBox); 2] = [
     (Limb::LeftLeg, leg(0.0, 16.0).mirrored()),
 ];
 
-pub fn draw(draw: &mut Draw, frame: &PlayerFrame, person: &Person) {
+pub fn draw(draw: &mut Draw, frame: &PlayerFrame, person: &Person, named: bool) {
     let pose = &frame.pose;
     let hurt = frame.hurt.is_some() || frame.death.is_some();
     let invisible = frame.state.flags & INVISIBLE != 0;
@@ -110,7 +110,7 @@ pub fn draw(draw: &mut Draw, frame: &PlayerFrame, person: &Person) {
     if frame.state.flags & ON_FIRE != 0 {
         effects::fire(draw, frame.position, PLAYER_WIDTH, PLAYER_HEIGHT);
     }
-    if !invisible {
+    if named && !invisible {
         let drop = if frame.sneaking() { SNEAK_DROP } else { 0.0 };
         let anchor = frame.position + Vec3::Y * (NAME_HEIGHT - drop);
         let name_anchor = match frame.state.health {

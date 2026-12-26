@@ -207,6 +207,14 @@ impl Controls {
         self.follow.turn = Vec2::ZERO;
     }
 
+    pub fn follow_distance(&self) -> f32 {
+        self.follow.orbit.distance
+    }
+
+    pub fn set_follow_distance(&mut self, blocks: f32) {
+        self.follow.orbit.distance = blocks.clamp(FOLLOW_DISTANCE[0], FOLLOW_DISTANCE[1]);
+    }
+
     pub fn veil(&self) -> f32 {
         if self.mode == Mode::Follow {
             self.follow.veil
