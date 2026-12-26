@@ -65,6 +65,7 @@ async fn watch(ctx: &Context, data: &Data) -> Result<()> {
             .await?;
         for review_id in reviews {
             sync(ctx, data, review_id).await;
+            super::staff_ping::ping_late_recording(ctx, data, review_id).await;
         }
     }
 }
@@ -80,7 +81,7 @@ async fn try_sync(ctx: &Context, data: &Data, review_id: i64) -> Result<()> {
     let thread = GenericChannelId::new(thread_id as u64);
     let status = load(data, &review).await?;
     if let Some(message_id) = repo.recorder_status_message(review_id).await? {
-        return edit(ctx, thread, message_id, &review, &status).await;
+        return edit(ctx, message_id, &review, &status).await;
     }
     if status.is_empty() {
         return Ok(());
@@ -97,29 +98,22 @@ async fn try_sync(ctx: &Context, data: &Data, review_id: i64) -> Result<()> {
         .await?;
     let since_posting = load(data, &review).await?;
     if since_posting != status {
-        edit(ctx, thread, message_id, &review, &since_posting).await?;
+        edit(ctx, message_id, &review, &since_posting).await?;
     }
     Ok(())
 }
 
-async fn edit(
-    ctx: &Context,
-    thread: GenericChannelId,
-    message_id: i64,
-    review: &Review,
-    status: &Status,
-) -> Result<()> {
-    ctx.http
-        .edit_message(
-            thread,
-            MessageId::new(message_id as u64),
-            &EditMessage::new()
-                .flags(MessageFlags::IS_COMPONENTS_V2)
-                .components(components(status, &review.player_uuid)),
-            Vec::new(),
-        )
-        .await?;
-    Ok(())
+async fn edit(ctx: &Context, message_id: i64, review: &Review, status: &Status) -> Result<()> {
+    super::post::edit_message(
+        ctx,
+        review,
+        message_id,
+        &EditMessage::new()
+            .flags(MessageFlags::IS_COMPONENTS_V2)
+            .components(components(status, &review.player_uuid)),
+        Vec::new(),
+    )
+    .await
 }
 
 async fn load(data: &Data, review: &Review) -> Result<Status> {

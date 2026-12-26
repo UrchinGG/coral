@@ -26,8 +26,13 @@ const MAX_LISTED_REQUESTS: usize = 4;
 const EVIDENCE_QUESTION: &str = "Add this to the review's evidence?";
 
 pub enum ConsoleMode {
-    Draft { expires_at: DateTime<Utc> },
-    Edit { can_withdraw: bool },
+    Draft {
+        expires_at: DateTime<Utc>,
+    },
+    Edit {
+        expires_at: DateTime<Utc>,
+        can_withdraw: bool,
+    },
 }
 
 pub struct MediaUrls {
@@ -121,10 +126,16 @@ fn console_actions(
                 expires_at.timestamp()
             )),
         ],
-        ConsoleMode::Edit { can_withdraw } => {
-            let mut parts = vec![text(
-                "-# Saving will clear any accept votes so that reviewers read what changed.",
-            )];
+        ConsoleMode::Edit {
+            expires_at,
+            can_withdraw,
+        } => {
+            let mut parts = vec![text(format!(
+                "-# Saving will clear any accept votes so that reviewers read what changed. \
+                 Voting is paused until you finish. This edit is cancelled <t:{}:R> if left \
+                 untouched.",
+                expires_at.timestamp()
+            ))];
             parts.push(CreateContainerComponent::ActionRow(
                 CreateActionRow::buttons(vec![
                     CreateButton::new(custom_id("save", review_id))

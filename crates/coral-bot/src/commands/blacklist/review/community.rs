@@ -390,6 +390,7 @@ async fn attach_to_post(
     review_id: i64,
     downloads: &[Download],
 ) -> Result<()> {
+    let _updating = super::post::lock(review_id).await;
     let Some(loaded) = load_live(ctx, data, review_id).await? else {
         anyhow::bail!("review has no live revision");
     };
@@ -440,17 +441,17 @@ async fn attach_to_post(
     for upload in &uploads {
         attachments = attachments.add(upload.clone());
     }
-    ctx.http
-        .edit_message(
-            channel_id,
-            message_id,
-            &EditMessage::new()
-                .flags(MessageFlags::IS_COMPONENTS_V2)
-                .components(components)
-                .attachments(attachments),
-            uploads,
-        )
-        .await?;
+    super::post::edit_message(
+        ctx,
+        &loaded.review,
+        thread_id,
+        &EditMessage::new()
+            .flags(MessageFlags::IS_COMPONENTS_V2)
+            .components(components)
+            .attachments(attachments),
+        uploads,
+    )
+    .await?;
     let media = message_media(&ctx.http, channel_id, message_id).await?;
     let refs: Vec<(String, i64)> = downloads
         .iter()
