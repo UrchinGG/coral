@@ -205,8 +205,15 @@ pub async fn submit(
         repo.set_player_snapshot(review.id, snapshot).await?;
         review.player = Some(snapshot);
     }
-    let loaded = Loaded { review, ..loaded };
-    let result = create_post(ctx, data, &loaded).await;
+    let mut loaded = Loaded { review, ..loaded };
+    let result = async {
+        // An upload may have finished after the button was pressed. None can be added any more.
+        loaded.evidence = repo
+            .evidence(loaded.review.id, loaded.revision.revision)
+            .await?;
+        create_post(ctx, data, &loaded).await
+    }
+    .await;
     let reply = match result {
         Ok(thread_id) => {
             tokio::spawn(post_followups(
@@ -324,7 +331,7 @@ pub async fn rerender_post(ctx: &Context, data: &Data, review_id: i64) {
 
 pub async fn try_rerender_post(ctx: &Context, data: &Data, review_id: i64) -> Result<()> {
     let _updating = super::post::lock(review_id).await;
-    let Some(loaded) = load_live(ctx, data, review_id).await? else {
+    let Some(mut loaded) = load_live(ctx, data, review_id).await? else {
         return Ok(());
     };
     let Some(thread_id) = loaded.review.thread_id else {
@@ -343,6 +350,7 @@ pub async fn try_rerender_post(ctx: &Context, data: &Data, review_id: i64) -> Re
     let media = message_media(&ctx.http, channel_id, message_id).await?;
     let matched = match_media(&loaded.evidence, &media, &[]);
     let urls = media_urls(&matched, &media, &loaded.review.player_uuid);
+    loaded.evidence.retain(|e| !matched.absent.contains(&e.id));
     let components = render::public_post(
         &loaded,
         &PostState {

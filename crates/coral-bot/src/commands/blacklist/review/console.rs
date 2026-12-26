@@ -4,7 +4,7 @@ use anyhow::Result;
 use blacklist::{format_timestamps, parse_replay, parse_timestamps};
 use serenity::all::*;
 
-use database::{EvidenceKind, ReviewRepository, ReviewStatus};
+use database::{EvidenceKind, ReviewError, ReviewRepository, ReviewStatus};
 
 use super::render::{self, ConsoleMode};
 use super::{
@@ -22,6 +22,8 @@ const UNREADABLE_REPLAY: &str =
 const UNREADABLE_TIMESTAMPS: &str =
     "Could not read timestamps. Enter them as comma-separated minutes:seconds.";
 const EXPIRED_DRAFT: &str = "This draft expired. Run /tag add again to start a new one.";
+const TOO_LATE: &str = "The review was posted before this was added, so it is not included. \
+     Press Edit on the post to add it.";
 const PREVIEW_MAX_BYTES: usize = 8 * 1024 * 1024;
 const NOT_YOURS: &str = "Only the submitter can use this.";
 const MODAL_ACTIONS: &[&str] = &["replay", "media", "evnote", "evreplay", "reason"];
@@ -147,19 +149,24 @@ pub async fn handle_modal(ctx: &Context, modal: &ModalInteraction, data: &Data) 
                 (_, None) => Some(UNREADABLE_TIMESTAMPS),
                 (Some(replay), _) if already_added(&replay.id) => Some(ALREADY_ADDED),
                 (Some(replay), Some(timestamps)) => {
+                    let timestamps = optional(format_timestamps(&timestamps));
+                    let added = repo
+                        .add_replay(
+                            review_id,
+                            revision,
+                            &replay.id,
+                            timestamps.as_deref(),
+                            note.as_deref(),
+                            modal.user.id.get() as i64,
+                        )
+                        .await;
+                    if !in_time(added)? {
+                        return present_modal(ctx, modal, data, render::simple(TOO_LATE), None)
+                            .await;
+                    }
                     if let Some(existing) = existing {
                         repo.remove_evidence(existing.id).await?;
                     }
-                    let timestamps = optional(format_timestamps(&timestamps));
-                    repo.add_replay(
-                        review_id,
-                        revision,
-                        &replay.id,
-                        timestamps.as_deref(),
-                        note.as_deref(),
-                        modal.user.id.get() as i64,
-                    )
-                    .await?;
                     None
                 }
             }
@@ -517,12 +524,33 @@ async fn receive_media(
         &modal.data.components,
         "note",
     ));
-    let notice = stage_uploads(ctx, modal, data, loaded, note.as_deref()).await?;
+    let notice = match stage_uploads(ctx, modal, data, loaded, note.as_deref()).await? {
+        Staged::Done => None,
+        Staged::Refused(notice) => Some(notice),
+        Staged::TooLate => {
+            return present_modal(ctx, modal, data, render::simple(TOO_LATE), None).await;
+        }
+    };
     let repo = ReviewRepository::new(data.db.pool());
     repo.touch(loaded.review.id, loaded.revision.revision)
         .await?;
     let view = console_view(ctx, data, loaded.review.id, notice.as_deref()).await?;
     present_modal(ctx, modal, data, view, Some(&loaded.review.player_uuid)).await
+}
+
+enum Staged {
+    Done,
+    Refused(String),
+    TooLate,
+}
+
+/// False when the review was posted, or its edit saved, before this evidence was added.
+fn in_time(added: Result<database::Evidence, ReviewError>) -> Result<bool> {
+    match added {
+        Ok(_) => Ok(true),
+        Err(ReviewError::NoEditSession) => Ok(false),
+        Err(e) => Err(anyhow::anyhow!("{e:?}")),
+    }
 }
 
 async fn stage_uploads(
@@ -531,7 +559,7 @@ async fn stage_uploads(
     data: &Data,
     loaded: &Loaded,
     note: Option<&str>,
-) -> Result<Option<String>> {
+) -> Result<Staged> {
     let uploads: Vec<&Attachment> = modal
         .data
         .components
@@ -548,7 +576,7 @@ async fn stage_uploads(
         .collect();
     let room = room_left(data, loaded).await?;
     if uploads.len() as i64 > room {
-        return Ok(Some(format!(
+        return Ok(Staged::Refused(format!(
             "That upload has {} files but only {room} more fit on this review.",
             uploads.len()
         )));
@@ -558,12 +586,12 @@ async fn stage_uploads(
     for attachment in &uploads {
         let ext = extension(&attachment.filename);
         if !ALLOWED_MEDIA_EXTENSIONS.contains(&ext.as_str()) {
-            return Ok(Some(
+            return Ok(Staged::Refused(
                 "Only images and videos are accepted (png, jpg, gif, webp, mp4, webm, mov).".into(),
             ));
         }
         if u64::from(attachment.size) > limit {
-            return Ok(Some(format!(
+            return Ok(Staged::Refused(format!(
                 "`{}` is larger than the {} this server allows. Compress the clip and try again.",
                 attachment.filename,
                 format_size(limit)
@@ -584,7 +612,7 @@ async fn stage_uploads(
                     "Failed to download review upload {}: {e}",
                     attachment.filename
                 );
-                return Ok(Some(format!(
+                return Ok(Staged::Refused(format!(
                     "`{}` could not be downloaded, so nothing was added. Try again.",
                     attachment.filename
                 )));
@@ -595,19 +623,23 @@ async fn stage_uploads(
     let mut number = next_media_number(loaded);
     for (ext, content_type, bytes) in accepted {
         let filename = format!("{}_{number}.{ext}", loaded.username);
-        repo.add_staged_media(
-            loaded.review.id,
-            loaded.revision.revision,
-            &filename,
-            content_type.as_deref(),
-            &bytes,
-            note,
-            modal.user.id.get() as i64,
-        )
-        .await?;
+        let added = repo
+            .add_staged_media(
+                loaded.review.id,
+                loaded.revision.revision,
+                &filename,
+                content_type.as_deref(),
+                &bytes,
+                note,
+                modal.user.id.get() as i64,
+            )
+            .await;
+        if !in_time(added)? {
+            return Ok(Staged::TooLate);
+        }
         number += 1;
     }
-    Ok(None)
+    Ok(Staged::Done)
 }
 
 fn next_media_number(loaded: &Loaded) -> usize {

@@ -809,7 +809,9 @@ impl<'a> ReviewRepository<'a> {
         replay_ts: Option<&str>,
         note: Option<&str>,
         added_by: i64,
-    ) -> Result<Evidence, sqlx::Error> {
+    ) -> Result<Evidence, ReviewError> {
+        let mut tx = self.pool.begin().await?;
+        lock_editable(&mut tx, review_id, revision).await?;
         let row: EvidenceRow = sqlx::query_as(&format!(
             "INSERT INTO review_evidence
                  (review_id, revision, kind, replay_id, replay_ts, note, added_by, position)
@@ -822,8 +824,9 @@ impl<'a> ReviewRepository<'a> {
         .bind(replay_ts)
         .bind(note)
         .bind(added_by)
-        .fetch_one(self.pool)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         self.touch(review_id, revision).await?;
         Ok(row.into())
     }
@@ -838,7 +841,9 @@ impl<'a> ReviewRepository<'a> {
         bytes: &[u8],
         note: Option<&str>,
         added_by: i64,
-    ) -> Result<Evidence, sqlx::Error> {
+    ) -> Result<Evidence, ReviewError> {
+        let mut tx = self.pool.begin().await?;
+        lock_editable(&mut tx, review_id, revision).await?;
         let row: EvidenceRow = sqlx::query_as(&format!(
             "INSERT INTO review_evidence
                  (review_id, revision, kind, filename, content_type, staged_bytes, note,
@@ -853,8 +858,9 @@ impl<'a> ReviewRepository<'a> {
         .bind(bytes)
         .bind(note)
         .bind(added_by)
-        .fetch_one(self.pool)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         self.touch(review_id, revision).await?;
         Ok(row.into())
     }
@@ -1729,6 +1735,30 @@ async fn lock_status(conn: &mut PgConnection, review_id: i64) -> Result<ReviewSt
         .ok_or(ReviewError::NotFound)
 }
 
+/// Holds the review so it can't be published until the transaction ends, and refuses a revision that
+/// is published or being published. Evidence added then would never reach the post.
+async fn lock_editable(
+    conn: &mut PgConnection,
+    review_id: i64,
+    revision: i32,
+) -> Result<(), ReviewError> {
+    let status = lock_status(conn, review_id).await?;
+    // A separate query, so it sees what was published while waiting for the lock.
+    let (unpublished,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM review_revision
+                        WHERE review_id = $1 AND revision = $2 AND published_at IS NULL)",
+    )
+    .bind(review_id)
+    .bind(revision)
+    .fetch_one(&mut *conn)
+    .await?;
+    let publishing = revision == 1 && status != ReviewStatus::Draft;
+    if !unpublished || publishing {
+        return Err(ReviewError::NoEditSession);
+    }
+    Ok(())
+}
+
 async fn live_revision_number(conn: &mut PgConnection, review_id: i64) -> Result<i32, sqlx::Error> {
     let (revision,): (i32,) = sqlx::query_as(
         "SELECT COALESCE(MAX(revision), 1) FROM review_revision
@@ -1984,6 +2014,40 @@ mod tests {
             .await
             .unwrap();
         repo.get(draft.id).await.unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn evidence_is_refused_once_its_revision_is_being_published() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let repo = ReviewRepository::new(&pool);
+        let submitter = unique(1_500);
+        let draft = repo
+            .create_draft(&player(), submitter, false, "closet_cheater", "reach")
+            .await
+            .unwrap();
+        let add = async |revision| {
+            repo.add_staged_media(draft.id, revision, "A_1.mp4", None, b"x", None, submitter)
+                .await
+        };
+        add(1).await.unwrap();
+        repo.claim_open(draft.id).await.unwrap();
+        assert!(matches!(add(1).await, Err(ReviewError::NoEditSession)));
+        repo.finish_publish(draft.id, unique(500_000_000_000_000_000), &[])
+            .await
+            .unwrap();
+        assert!(matches!(add(1).await, Err(ReviewError::NoEditSession)));
+        assert_eq!(repo.evidence(draft.id, 1).await.unwrap().len(), 1);
+
+        let edit = repo.begin_edit(draft.id).await.unwrap();
+        add(edit.revision).await.unwrap();
+        let lock = repo.lock_edit(draft.id).await.unwrap();
+        let (late, _) = tokio::join!(add(edit.revision), async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            lock.save(&[]).await.unwrap();
+        });
+        assert!(matches!(late, Err(ReviewError::NoEditSession)));
     }
 
     #[tokio::test]
