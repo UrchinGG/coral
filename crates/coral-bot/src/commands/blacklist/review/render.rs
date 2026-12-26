@@ -7,8 +7,8 @@ use chrono::{DateTime, Utc};
 use serenity::all::*;
 
 use database::{
-    ConfirmState, Evidence, EvidenceKind, PromptTally, ReviewRules, ReviewStatus, RevisionRequest,
-    Tally, Vote, VoteKind,
+    ConfirmState, Evidence, EvidenceKind, PromptTally, ReviewStatus, RevisionRequest, Vote,
+    VoteKind,
 };
 
 use super::super::channel::{format_ign, format_tag_block};
@@ -26,13 +26,8 @@ const MAX_LISTED_REQUESTS: usize = 4;
 const EVIDENCE_QUESTION: &str = "Add this to the review's evidence?";
 
 pub enum ConsoleMode {
-    Draft {
-        expires_at: DateTime<Utc>,
-    },
-    Edit {
-        save_clears_votes: bool,
-        can_withdraw: bool,
-    },
+    Draft { expires_at: DateTime<Utc> },
+    Edit { can_withdraw: bool },
 }
 
 pub struct MediaUrls {
@@ -126,17 +121,10 @@ fn console_actions(
                 expires_at.timestamp()
             )),
         ],
-        ConsoleMode::Edit {
-            save_clears_votes,
-            can_withdraw,
-            ..
-        } => {
-            let mut parts = Vec::new();
-            if *save_clears_votes {
-                parts.push(text(
-                    "-# Saving will clear accept votes so that reviewers read what changed.",
-                ));
-            }
+        ConsoleMode::Edit { can_withdraw } => {
+            let mut parts = vec![text(
+                "-# Saving will clear any accept votes so that reviewers read what changed.",
+            )];
             parts.push(CreateContainerComponent::ActionRow(
                 CreateActionRow::buttons(vec![
                     CreateButton::new(custom_id("save", review_id))
@@ -255,12 +243,10 @@ pub fn evidence_manager(loaded: &Loaded, selected: Option<i64>) -> Vec<CreateCom
 }
 
 pub struct PostState<'a> {
-    pub tally: Tally,
     pub revise_supporters: i64,
     pub votes: &'a [Vote],
     pub paused: bool,
     pub edited_at: Option<DateTime<Utc>>,
-    pub rules: ReviewRules,
 }
 
 pub fn public_post(
@@ -336,37 +322,19 @@ fn confirm_line(state: ConfirmState) -> Option<String> {
 }
 
 fn vote_sections(review_id: i64, state: &PostState) -> Vec<CreateContainerComponent<'static>> {
-    let tally = state.tally;
-    let contested = tally.accept > 0 && tally.reject > 0;
     let revise_emote = lookup_tag("replays_needed").map_or("", |d| d.emote);
-    let accept_heading = if contested {
-        format!("### {EMOTE_EVIDENCE} Accept [{}]", tally.accept)
-    } else {
-        format!(
-            "### {EMOTE_EVIDENCE} Accept [{}/{}]",
-            tally.accept, state.rules.accept_threshold
-        )
-    };
-    let reject_heading = if contested {
-        format!("### {EMOTE_NO_EVIDENCE} Reject [{}]", tally.reject)
-    } else {
-        format!(
-            "### {EMOTE_NO_EVIDENCE} Reject [{}/{}]",
-            tally.reject, state.rules.reject_threshold
-        )
-    };
     let revise_heading = format!("### {revise_emote} Revise [{}]", state.revise_supporters);
 
     let mut parts = vec![
         vote_section(
-            accept_heading,
+            format!("### {EMOTE_EVIDENCE} Accept"),
             custom_id("accept", review_id),
             "Accept",
             ButtonStyle::Success,
             state.paused,
         ),
         vote_section(
-            reject_heading,
+            format!("### {EMOTE_NO_EVIDENCE} Reject"),
             custom_id("reject", review_id),
             "Reject",
             ButtonStyle::Danger,
@@ -381,15 +349,11 @@ fn vote_sections(review_id: i64, state: &PostState) -> Vec<CreateContainerCompon
         ),
     ];
     let status = if state.paused {
-        Some("Voting is paused while the submitter is editing.")
-    } else if contested {
-        Some("Votes disagree, so a staff member must resolve this.")
+        "Voting is paused while the submitter is editing."
     } else {
-        None
+        "Votes stay hidden until the review is resolved. Only your first vote earns credit."
     };
-    if let Some(status) = status {
-        parts.push(text(format!("-# {status}")));
-    }
+    parts.push(text(format!("-# {status}")));
     parts.push(CreateContainerComponent::ActionRow(
         CreateActionRow::buttons(vec![
             CreateButton::new(custom_id("editpost", review_id))

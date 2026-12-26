@@ -177,6 +177,7 @@ async fn staff_prompt(
         VoteKind::Reject => ("Reject now", ButtonStyle::Danger, "reject the tag now"),
         _ => ("Approve now", ButtonStyle::Success, "approve the tag now"),
     };
+    let has_voted = held.is_some();
     let (question, vote_label, vote_disabled) = match held.map(|v| v.kind) {
         None => (
             format!("Add your vote to the count, or {now} and close this review?"),
@@ -207,6 +208,12 @@ async fn staff_prompt(
         }
     };
     let mut parts = vec![text(question)];
+    if has_voted {
+        let tally = ReviewRepository::new(data.db.pool())
+            .tally(review.id)
+            .await?;
+        parts.push(text(tally_line(tally)));
+    }
     if review.hide_username {
         parts.push(text(format!(
             "-# Submitted anonymously by <@{}>.",
@@ -236,7 +243,14 @@ async fn record_from_prompt(
     kind: VoteKind,
 ) -> Result<()> {
     let message = cast(ctx, data, review, voter, kind).await?;
-    respond(ctx, component, vec![text(message)]).await
+    let mut parts = vec![text(message)];
+    if is_staff(data, voter).await? {
+        let tally = ReviewRepository::new(data.db.pool())
+            .tally(review.id)
+            .await?;
+        parts.push(text(tally_line(tally)));
+    }
+    respond(ctx, component, parts).await
 }
 
 async fn resolve_now(
@@ -269,7 +283,13 @@ async fn resolve_now(
         } else {
             "rejected"
         };
-        format!("You **{action}** the {label} tag on `{player}`.")
+        let tally = ReviewRepository::new(data.db.pool())
+            .tally(review.id)
+            .await?;
+        format!(
+            "You **{action}** the {label} tag on `{player}`.\n{}",
+            tally_line(tally)
+        )
     } else {
         "This review is already resolved.".to_string()
     };
@@ -343,8 +363,16 @@ async fn after_vote(
     Ok(())
 }
 
+/// Posts to the mod channel, not the review thread, so reviewers don't learn that votes disagree.
 async fn ping_dispute(ctx: &Context, data: &Data, review: &Review) {
-    let Some(thread_id) = review.thread_id else {
+    let Some(channel_id) = data.mod_channel_id else {
+        tracing::warn!(
+            "Votes disagree on review {} but no mod channel is configured",
+            review.id
+        );
+        return;
+    };
+    let Some(link) = super::publish::thread_link(data, review.thread_id) else {
         return;
     };
     let (_, dispute_role, _) = database::ReviewGuideRepository::new(data.db.pool())
@@ -356,15 +384,11 @@ async fn ping_dispute(ctx: &Context, data: &Data, review: &Review) {
     };
     let player = player_name(ctx, data, review.id).await.unwrap_or_default();
     let notice = CreateMessage::new().content(format!(
-        "<@&{role_id}> Votes disagree on **{player}** and need a moderator to resolve them."
+        "<@&{role_id}> Votes disagree on **{player}** and need a moderator to resolve them: {link}"
     ));
     if let Err(e) = ctx
         .http
-        .send_message(
-            GenericChannelId::new(thread_id as u64),
-            Vec::<CreateAttachment>::new(),
-            &notice,
-        )
+        .send_message(channel_id.into(), Vec::<CreateAttachment>::new(), &notice)
         .await
     {
         tracing::warn!(
@@ -395,6 +419,13 @@ pub(super) async fn player_name(ctx: &Context, data: &Data, review_id: i64) -> R
         .await?
         .map(|l| l.username)
         .unwrap_or_default())
+}
+
+fn tally_line(tally: database::Tally) -> String {
+    format!(
+        "-# Votes: {} accept, {} reject.",
+        tally.accept, tally.reject
+    )
 }
 
 fn parse_kind(extra: Option<&str>) -> VoteKind {
