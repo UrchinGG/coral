@@ -1,5 +1,6 @@
 pub mod api;
 pub mod audit;
+pub mod collapsible;
 pub mod commands;
 pub mod events;
 pub mod failure_log;

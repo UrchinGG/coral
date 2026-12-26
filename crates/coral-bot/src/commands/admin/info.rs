@@ -9,17 +9,16 @@ use database::{
 };
 
 use crate::{
+    collapsible::{self, Item, View, collapsible},
     framework::Data,
-    utils::{format_number, separator, text},
+    utils::{format_number, text},
 };
 
 const CACHE_TTL: Duration = Duration::from_secs(300);
 
-type Page = Vec<CreateComponent<'static>>;
+pub type InfoCache = Option<(View, Instant)>;
 
-pub type InfoCache = Option<(Page, Instant)>;
-
-async fn statistics_page(ctx: &Context, data: &Data) -> Page {
+async fn statistics_page(ctx: &Context, data: &Data) -> View {
     if let Some((page, at)) = data.info_cache.lock().unwrap().as_ref()
         && at.elapsed() < CACHE_TTL
     {
@@ -32,24 +31,15 @@ async fn statistics_page(ctx: &Context, data: &Data) -> Page {
 
 pub async fn run(ctx: &Context, command: &CommandInteraction, data: &Data) -> Result<()> {
     command.defer(&ctx.http).await?;
-    command
-        .edit_response(&ctx.http, page_response(statistics_page(ctx, data).await))
-        .await?;
-    Ok(())
+    let view = statistics_page(ctx, data).await;
+    collapsible::edit_reply(ctx, command, &view).await
 }
 
 pub fn register() -> CreateCommand<'static> {
     CreateCommand::new("info").description("Urchin statistics")
 }
 
-fn page_response(components: Vec<CreateComponent<'static>>) -> EditInteractionResponse<'static> {
-    EditInteractionResponse::new()
-        .flags(MessageFlags::IS_COMPONENTS_V2)
-        .allowed_mentions(CreateAllowedMentions::new())
-        .components(components)
-}
-
-async fn build_statistics(ctx: &Context, data: &Data) -> Vec<CreateComponent<'static>> {
+async fn build_statistics(ctx: &Context, data: &Data) -> View {
     let pool = data.db.pool();
     let members = MemberRepository::new(pool);
     let blacklist = BlacklistRepository::new(pool);
@@ -122,37 +112,51 @@ async fn build_statistics(ctx: &Context, data: &Data) -> Vec<CreateComponent<'st
         None => text(header),
     };
 
-    let parts = vec![
-        header,
-        separator(),
-        text(format!(
-            "### Members\n**{}** registered\n**{}** trusted\n**{}** lifetime requests",
-            format_number(registered.unwrap_or(0) as u64),
-            format_number(trusted.unwrap_or(0) as u64),
-            format_number(requests.unwrap_or(0) as u64),
-        )),
-        separator(),
-        text(format!(
-            "### Blacklist\n**{}** active tags\n{tag_display}",
-            format_number(tags.unwrap_or(0) as u64),
-        )),
-        separator(),
-        text(format!(
-            "### Guild Cache | `{}`\n**{}** guilds tracked\n**{}** snapshots",
-            bytes(guild_storage.unwrap_or(0)),
-            format_number(guilds_tracked.unwrap_or(0) as u64),
-            format_number(guild_snapshots.unwrap_or(0) as u64),
-        )),
-        separator(),
-        text(format!(
-            "### Player Cache | `{}`\n**{}** players tracked\n**{}** snapshots",
-            bytes(storage.unwrap_or(0)),
-            format_number(tracked.unwrap_or(0) as u64),
-            format_number(snapshots.unwrap_or(0) as u64),
-        )),
-    ];
-
-    vec![CreateComponent::Container(CreateContainer::new(parts))]
+    vec![
+        CreateComponent::Container(CreateContainer::new(vec![header])).into(),
+        collapsible(vec![
+            Item::new(
+                "Members",
+                vec![text(format!(
+                    "**{}** trusted\n**{}** lifetime requests",
+                    format_number(trusted.unwrap_or(0) as u64),
+                    format_number(requests.unwrap_or(0) as u64),
+                ))],
+            )
+            .description(format!(
+                "{} registered",
+                format_number(registered.unwrap_or(0) as u64)
+            )),
+            Item::new("Blacklist", vec![text(tag_display)]).description(format!(
+                "{} active tags",
+                format_number(tags.unwrap_or(0) as u64)
+            )),
+            Item::new(
+                "Guild Cache",
+                vec![text(format!(
+                    "**{}** snapshots\n**{}** stored",
+                    format_number(guild_snapshots.unwrap_or(0) as u64),
+                    bytes(guild_storage.unwrap_or(0)),
+                ))],
+            )
+            .description(format!(
+                "{} guilds tracked",
+                format_number(guilds_tracked.unwrap_or(0) as u64)
+            )),
+            Item::new(
+                "Player Cache",
+                vec![text(format!(
+                    "**{}** snapshots\n**{}** stored",
+                    format_number(snapshots.unwrap_or(0) as u64),
+                    bytes(storage.unwrap_or(0)),
+                ))],
+            )
+            .description(format!(
+                "{} players tracked",
+                format_number(tracked.unwrap_or(0) as u64)
+            )),
+        ]),
+    ]
 }
 
 async fn bot_stats(ctx: &Context, data: &Data) -> (u64, u64, u64, Option<String>) {

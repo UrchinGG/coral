@@ -2,8 +2,9 @@ use anyhow::Result;
 use serenity::all::*;
 
 use crate::{
+    collapsible::{self, Item, View, collapsible},
     framework::Data,
-    utils::{separator, text},
+    utils::text,
 };
 
 const CUBELIFY_GIF: &[u8] = include_bytes!("../../../assets/urchin_instructions.gif");
@@ -16,19 +17,8 @@ pub fn register() -> CreateCommand<'static> {
 pub async fn run(ctx: &Context, command: &CommandInteraction, data: &Data) -> Result<()> {
     let member =
         super::dashboard::ensure_member_with_key(data, command.user.id.get() as i64).await?;
-    let components = build_help_view(member.api_key.as_deref().unwrap_or_default(), false);
-    command
-        .create_response(
-            &ctx.http,
-            CreateInteractionResponse::Message(
-                CreateInteractionResponseMessage::new()
-                    .flags(MessageFlags::IS_COMPONENTS_V2 | MessageFlags::EPHEMERAL)
-                    .add_file(CreateAttachment::bytes(CUBELIFY_GIF, CUBELIFY_GIF_NAME))
-                    .components(components),
-            ),
-        )
-        .await?;
-    Ok(())
+    let view = build_help_view(member.api_key.as_deref().unwrap_or_default(), false);
+    collapsible::reply_privately(ctx, command, &view, vec![cubelify_gif()]).await
 }
 
 pub async fn handle_help_button(
@@ -38,19 +28,12 @@ pub async fn handle_help_button(
 ) -> Result<()> {
     let member =
         super::dashboard::ensure_member_with_key(data, component.user.id.get() as i64).await?;
-    let components = build_help_view(member.api_key.as_deref().unwrap_or_default(), true);
-    component
-        .create_response(
-            &ctx.http,
-            CreateInteractionResponse::UpdateMessage(
-                CreateInteractionResponseMessage::new()
-                    .flags(MessageFlags::IS_COMPONENTS_V2)
-                    .add_file(CreateAttachment::bytes(CUBELIFY_GIF, CUBELIFY_GIF_NAME))
-                    .components(components),
-            ),
-        )
-        .await?;
-    Ok(())
+    let view = build_help_view(member.api_key.as_deref().unwrap_or_default(), true);
+    collapsible::update_message(ctx, component, &view, vec![cubelify_gif()]).await
+}
+
+fn cubelify_gif() -> CreateAttachment<'static> {
+    CreateAttachment::bytes(CUBELIFY_GIF, CUBELIFY_GIF_NAME)
 }
 
 pub async fn handle_help_back(
@@ -63,36 +46,28 @@ pub async fn handle_help_back(
     let Some(member) = repo.get_by_discord_id(discord_id).await? else {
         return Ok(());
     };
-    let components = super::dashboard::build_dashboard_view(&member, data).await;
-    crate::interact::update_message(ctx, component, components).await
+    let view = super::dashboard::build_dashboard_view(&member, data).await;
+    collapsible::update_message(ctx, component, &view, Vec::new()).await
 }
 
-fn build_help_view(api_key: &str, from_dashboard: bool) -> Vec<CreateComponent<'static>> {
-    let mut parts: Vec<CreateContainerComponent> = vec![text("## Help")];
-    parts.push(separator());
-    parts.push(text(
-        "### How to add Urchin to Cubelify\n\
-         1. Open the **Settings** menu in Cubelify and navigate to **Integrations**\n\
-         2. Under **Custom**, paste the URL below\n\
-         3. Go to the **Columns** page\n\
-         4. Add the **Custom Anti-Sniper Tags** column to your overlay",
-    ));
-    parts.push(text(format!(
-        "Your URL (click to reveal):\n||```\nhttps://api.urchin.gg/v3/cubelify?uuid={{{{id}}}}&key={api_key}\n```||"
-    )));
-
-    parts.push(CreateContainerComponent::MediaGallery(
-        CreateMediaGallery::new(vec![CreateMediaGalleryItem::new(
-            CreateUnfurledMediaItem::new(format!("attachment://{CUBELIFY_GIF_NAME}")),
-        )]),
-    ));
-    parts.push(separator());
-    parts.push(text(
-        "### Tags\n\
-         These are the tags you'll see in your Cubelify overlay:",
-    ));
-
-    parts.push(text(
+fn build_help_view(api_key: &str, from_dashboard: bool) -> View {
+    let setup = vec![
+        text(
+            "1. Open the **Settings** menu in Cubelify and navigate to **Integrations**\n\
+             2. Under **Custom**, paste the URL below\n\
+             3. Go to the **Columns** page\n\
+             4. Add the **Custom Anti-Sniper Tags** column to your overlay",
+        ),
+        text(format!(
+            "Your URL (click to reveal):\n||```\nhttps://api.urchin.gg/v3/cubelify?uuid={{{{id}}}}&key={api_key}\n```||"
+        )),
+        CreateContainerComponent::MediaGallery(CreateMediaGallery::new(vec![
+            CreateMediaGalleryItem::new(CreateUnfurledMediaItem::new(format!(
+                "attachment://{CUBELIFY_GIF_NAME}"
+            ))),
+        ])),
+    ];
+    let tags = text(
         "<:sniper:1332971069694279690> **Sniper**\n\
          -# Used for cheating snipers. Check the tooltip date; if it's old, they may no longer be active.\n\
          <:blatantcheater:1332971082507882576> **Blatant Cheater**\n\
@@ -104,29 +79,58 @@ fn build_help_view(api_key: &str, from_dashboard: bool) -> Vec<CreateComponent<'
          <:replaysneeded:1529042313773322320> **Replays Needed**\n\
          -# Used whenever staff require replays of a player for any reason. Remember to submit replays to staff, it helps us prove players legit and clear their tags.\n\
          <:caution:1332971137851850833> **Caution**\n\
-         -# Special tag used for things that don't fit into any of the above categories. Only staff can apply this."
-    ));
-    parts.push(separator());
-    parts.push(text(
-        "### FAQ\n\
-         **How do I find my API key?**\n\
-         -# It's part of your URL above. You can also see it or regenerate it in `/dashboard`.\n\
-         **What's a developer key?**\n\
-         -# A separate key that can be granted access to private endpoints, for development purposes. Open a ticket in our server to request one.\n\
-         **How do I report a cheater?**\n\
-         -# Use the `/tag add` command with their username and the appropriate tag type. Make sure you read the rules before attempting to report or tag any account."
-    ));
+         -# Special tag used for things that don't fit into any of the above categories. Only staff can apply this.",
+    );
 
+    let mut view: View = vec![
+        CreateComponent::TextDisplay(CreateTextDisplay::new("## Help")).into(),
+        collapsible(vec![
+            Item::new("Add Urchin to Cubelify", setup)
+                .description("Set up your overlay")
+                .expanded(),
+            Item::new("What do the tags mean?", vec![tags])
+                .description("The tags you'll see in your Cubelify overlay"),
+            Item::new(
+                "How do I find my API key?",
+                vec![text(
+                    "It's part of your URL in the Cubelify steps above. You can also see it or regenerate it in `/dashboard`.",
+                )],
+            ),
+            Item::new(
+                "What's a developer key?",
+                vec![text(
+                    "A separate key that can be granted access to private endpoints, for development purposes. Open a ticket in our server to request one.",
+                )],
+            ),
+            Item::new(
+                "How do I report a cheater?",
+                vec![text(
+                    "Use the `/tag add` command with their username and the appropriate tag type. Make sure you read the rules before attempting to report or tag any account.",
+                )],
+            ),
+        ]),
+    ];
     if from_dashboard {
-        parts.push(separator());
-        parts.push(CreateContainerComponent::ActionRow(
-            CreateActionRow::buttons(vec![
+        view.push(
+            CreateComponent::ActionRow(CreateActionRow::buttons(vec![
                 CreateButton::new("help_back")
                     .label("Back")
                     .style(ButtonStyle::Secondary),
-            ]),
-        ));
+            ]))
+            .into(),
+        );
     }
+    view
+}
 
-    vec![CreateComponent::Container(CreateContainer::new(parts))]
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collapsible::assert_sendable;
+
+    #[test]
+    fn help_fits_discords_limits() {
+        assert_sendable(&build_help_view("key", false));
+        assert_sendable(&build_help_view("key", true));
+    }
 }

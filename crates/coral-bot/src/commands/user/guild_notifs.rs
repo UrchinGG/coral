@@ -238,6 +238,6 @@ pub async fn handle_back(
     let Some(member) = member_of(component, data).await else {
         return Ok(());
     };
-    let components = super::dashboard::build_dashboard_view(&member, data).await;
-    interact::update_message(ctx, component, components).await
+    let view = super::dashboard::build_dashboard_view(&member, data).await;
+    crate::collapsible::update_message(ctx, component, &view, Vec::new()).await
 }
