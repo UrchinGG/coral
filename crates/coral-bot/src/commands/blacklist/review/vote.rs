@@ -177,7 +177,6 @@ async fn staff_prompt(
         VoteKind::Reject => ("Reject now", ButtonStyle::Danger, "reject the tag now"),
         _ => ("Approve now", ButtonStyle::Success, "approve the tag now"),
     };
-    let has_voted = held.is_some();
     let (question, vote_label, vote_disabled) = match held.map(|v| v.kind) {
         None => (
             format!("Add your vote to the count, or {now} and close this review?"),
@@ -208,10 +207,10 @@ async fn staff_prompt(
         }
     };
     let mut parts = vec![text(question)];
-    if has_voted {
-        let tally = ReviewRepository::new(data.db.pool())
-            .tally(review.id)
-            .await?;
+    if let Some(tally) = ReviewRepository::new(data.db.pool())
+        .tally_after_voting(review.id, voter as i64)
+        .await?
+    {
         parts.push(text(tally_line(tally)));
     }
     if review.hide_username {
@@ -244,10 +243,11 @@ async fn record_from_prompt(
 ) -> Result<()> {
     let message = cast(ctx, data, review, voter, kind).await?;
     let mut parts = vec![text(message)];
-    if is_staff(data, voter).await? {
-        let tally = ReviewRepository::new(data.db.pool())
-            .tally(review.id)
-            .await?;
+    if is_staff(data, voter).await?
+        && let Some(tally) = ReviewRepository::new(data.db.pool())
+            .tally_after_voting(review.id, voter as i64)
+            .await?
+    {
         parts.push(text(tally_line(tally)));
     }
     respond(ctx, component, parts).await
