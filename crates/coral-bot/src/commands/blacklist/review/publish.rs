@@ -384,7 +384,8 @@ pub async fn try_rerender_post(ctx: &Context, data: &Data, review_id: i64) -> Re
             .attachments(keep),
         Vec::new(),
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 pub async fn set_forum_tags(

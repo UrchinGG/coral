@@ -388,7 +388,8 @@ async fn edit_request_message(
             .components(render::revision_request(review.id, request, votable)),
         Vec::new(),
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 fn refusal(error: ReviewError) -> Result<String> {

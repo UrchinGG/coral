@@ -187,6 +187,7 @@ pub async fn ping_late_recording(ctx: &Context, data: &Data, review_id: i64) {
 }
 
 async fn try_ping_late_recording(ctx: &Context, data: &Data, review_id: i64) -> Result<()> {
+    let _closing = super::post::lock_closing(review_id).await;
     let Some(review) = ReviewRepository::new(data.db.pool()).get(review_id).await? else {
         return Ok(());
     };

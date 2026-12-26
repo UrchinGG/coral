@@ -32,11 +32,14 @@ const REPEAT_WINDOW: Duration = Duration::from_secs(10 * 60);
 const MAX_PER_MESSAGE: usize = 5;
 const MAX_CHARS: usize = 600;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Failures with the same `message` are one failure repeating, so what differs each time is kept in
+/// the other fields.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Failure {
     message: String,
     user: Option<u64>,
     channel: Option<u64>,
+    seconds: Option<f64>,
 }
 
 pub struct FailureLayer {
@@ -75,6 +78,13 @@ impl Visit for Failure {
         match field.name() {
             "user" => self.user = Some(value),
             "channel" => self.channel = Some(value),
+            _ => self.record_debug(field, &value),
+        }
+    }
+
+    fn record_f64(&mut self, field: &Field, value: f64) {
+        match field.name() {
+            "seconds" => self.seconds = Some(value),
             _ => self.record_debug(field, &value),
         }
     }
@@ -171,6 +181,7 @@ fn describe(failure: &Failure, repeats: usize, review: Option<&str>) -> String {
     let details: Vec<String> = [
         failure.user.map(|id| format!("User: <@{id}>")),
         failure.channel.map(|id| format!("In: <#{id}>")),
+        failure.seconds.map(|s| format!("After {s:.1}s")),
         review.map(|link| format!("[Open review]({link})")),
         (repeats > 0).then(|| format!("Repeated {repeats} more times")),
     ]
@@ -249,7 +260,7 @@ mod tests {
         let (layer, mut failures) = channel();
         let layer = layer.with_filter(tracing_subscriber::filter::filter_fn(is_reported));
         tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
-            tracing::warn!(target: "coral_bot::framework", user = 7u64, channel = 8u64, "broke {}", 1);
+            tracing::warn!(target: "coral_bot::framework", user = 7u64, channel = 8u64, seconds = 0.3, "broke {}", 1);
             tracing::info!(target: "coral_bot::framework", "fine");
             tracing::error!(target: "coral_bot::failure_log", "own failure");
             tracing::error!(target: "coral_bot::commands::stats", "elsewhere");
@@ -260,6 +271,7 @@ mod tests {
                 message: "broke 1".into(),
                 user: Some(7),
                 channel: Some(8),
+                seconds: Some(0.3),
             }
         );
         assert!(failures.try_recv().is_err());
@@ -285,7 +297,12 @@ mod tests {
             recent.keep_new(vec![failure("a"), failure("a"), failure("b")], start),
             vec![(failure("a"), 1), (failure("b"), 0)]
         );
-        assert!(recent.keep_new(vec![failure("a")], start).is_empty());
+        let slower = Failure {
+            seconds: Some(3.1),
+            user: Some(2),
+            ..failure("a")
+        };
+        assert!(recent.keep_new(vec![slower], start).is_empty());
         assert_eq!(
             recent.keep_new(vec![failure("a")], start + REPEAT_WINDOW),
             vec![(failure("a"), 1)]

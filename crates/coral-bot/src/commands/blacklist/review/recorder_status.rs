@@ -64,8 +64,9 @@ async fn watch(ctx: &Context, data: &Data) -> Result<()> {
             .with_recorder_status_citing(change.payload())
             .await?;
         for review_id in reviews {
-            sync(ctx, data, review_id).await;
+            // First, because it may reopen a closed thread, where this message can't be edited.
             super::staff_ping::ping_late_recording(ctx, data, review_id).await;
+            sync(ctx, data, review_id).await;
         }
     }
 }
@@ -113,7 +114,8 @@ async fn edit(ctx: &Context, message_id: i64, review: &Review, status: &Status) 
             .components(components(status, &review.player_uuid)),
         Vec::new(),
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 async fn load(data: &Data, review: &Review) -> Result<Status> {

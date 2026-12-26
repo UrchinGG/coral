@@ -13,30 +13,46 @@ use database::{Review, ReviewStatus};
 
 use super::super::evidence_post::reopen_if_idle;
 
-type PostLocks = HashMap<i64, Arc<tokio::sync::Mutex<()>>>;
+static POSTS: LazyLock<ReviewLocks> = LazyLock::new(ReviewLocks::default);
+static CLOSINGS: LazyLock<ReviewLocks> = LazyLock::new(ReviewLocks::default);
 
-static POST_LOCKS: LazyLock<Mutex<PostLocks>> = LazyLock::new(Mutex::default);
+/// One lock per review, kept only while somebody holds or waits for it.
+#[derive(Default)]
+struct ReviewLocks(Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>);
+
+impl ReviewLocks {
+    async fn hold(&self, review_id: i64) -> OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.0.lock().unwrap();
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+            locks.entry(review_id).or_default().clone()
+        };
+        lock.lock_owned().await
+    }
+}
 
 /// Held from reading a review's state until its post shows that state. Without it a slow update
 /// overwrites a newer one, leaving old votes or no Confirm button on the post.
 pub async fn lock(review_id: i64) -> OwnedMutexGuard<()> {
-    let lock = {
-        let mut locks = POST_LOCKS.lock().unwrap();
-        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
-        locks.entry(review_id).or_default().clone()
-    };
-    lock.lock_owned().await
+    POSTS.hold(review_id).await
+}
+
+/// Held while a review is resolved and its thread closed, and while a late confirmation reopens the
+/// thread, so the thread is never locked with a confirmation still waiting. Take it before [`lock`].
+pub async fn lock_closing(review_id: i64) -> OwnedMutexGuard<()> {
+    CLOSINGS.hold(review_id).await
 }
 
 /// Edits a message in the review's thread. Discord refuses edits in an archived thread, so an open
-/// review's thread is reopened first. A closed review was archived on purpose and stays as it is.
+/// review's thread is reopened first. A closed review was archived on purpose, so its message stays
+/// as it is and this returns false.
 pub async fn edit_message(
     ctx: &Context,
     review: &Review,
     message_id: i64,
     edit: &EditMessage<'_>,
     uploads: Vec<CreateAttachment<'static>>,
-) -> Result<()> {
+) -> Result<bool> {
     let thread_id = review
         .thread_id
         .ok_or_else(|| anyhow!("review {} has no thread", review.id))?;
@@ -47,17 +63,17 @@ pub async fn edit_message(
         .edit_message(channel, message, edit, uploads.clone())
         .await
     {
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(true),
         Err(e) if is_archived(&e) && review.status == ReviewStatus::Open => {
             reopen_if_idle(ctx, thread_id).await;
             ctx.http
                 .edit_message(channel, message, edit, uploads)
                 .await?;
-            Ok(())
+            Ok(true)
         }
         Err(e) if is_archived(&e) => {
             tracing::debug!("Left closed review {} as it was: {e}", review.id);
-            Ok(())
+            Ok(false)
         }
         Err(e) => Err(e.into()),
     }

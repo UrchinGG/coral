@@ -1,5 +1,5 @@
 use chrono::{DateTime, Duration, Utc};
-use sqlx::{FromRow, PgConnection, PgPool};
+use sqlx::{FromRow, PgConnection, PgPool, Postgres, Transaction};
 
 const REVIEW_COLUMNS: &str = "id, player_uuid, submitter_id, hide_username, thread_id, status, \
     staff_resolved, resolved_by, resolved_at, voided_by, voided_at, created_at, player_star, \
@@ -509,6 +509,39 @@ pub enum ReviewError {
 impl From<sqlx::Error> for ReviewError {
     fn from(e: sqlx::Error) -> Self {
         Self::Database(e)
+    }
+}
+
+/// An edit being saved. Dropping it leaves the edit open and the review unchanged.
+pub struct EditLock {
+    tx: Transaction<'static, Postgres>,
+    session: Revision,
+}
+
+impl EditLock {
+    pub async fn save(
+        mut self,
+        attachments: &[PublishedAttachment],
+    ) -> Result<Revision, ReviewError> {
+        let review_id = self.session.review_id;
+        publish_revision(&mut self.tx, review_id, self.session.revision, attachments).await?;
+        sqlx::query(
+            "UPDATE review_vote SET disposition = 'superseded'
+             WHERE review_id = $1 AND disposition = 'active' AND kind IN ('accept', 'revise')",
+        )
+        .bind(review_id)
+        .execute(&mut *self.tx)
+        .await?;
+        // Only rejects are left, so any earlier dispute is over.
+        sqlx::query(
+            "UPDATE review_vote SET after_dispute = FALSE
+             WHERE review_id = $1 AND disposition = 'active'",
+        )
+        .bind(review_id)
+        .execute(&mut *self.tx)
+        .await?;
+        self.tx.commit().await?;
+        Ok(self.session)
     }
 }
 
@@ -1032,11 +1065,9 @@ impl<'a> ReviewRepository<'a> {
         Ok(removed.rows_affected() > 0)
     }
 
-    pub async fn save_edit(
-        &self,
-        review_id: i64,
-        attachments: &[PublishedAttachment],
-    ) -> Result<Revision, ReviewError> {
+    /// Locks an edit for saving. Until the returned lock is saved or dropped, nobody can resolve or
+    /// void the review, and the edit cannot expire.
+    pub async fn lock_edit(&self, review_id: i64) -> Result<EditLock, ReviewError> {
         let mut tx = self.pool.begin().await?;
         let status = lock_status(&mut tx, review_id).await?;
         if status != ReviewStatus::Open {
@@ -1044,32 +1075,15 @@ impl<'a> ReviewRepository<'a> {
         }
         let session: Option<Revision> = sqlx::query_as(&format!(
             "SELECT {REVISION_COLUMNS} FROM review_revision
-             WHERE review_id = $1 AND published_at IS NULL"
+             WHERE review_id = $1 AND published_at IS NULL FOR UPDATE"
         ))
         .bind(review_id)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some(session) = session else {
-            return Err(ReviewError::NoEditSession);
-        };
-        publish_revision(&mut tx, review_id, session.revision, attachments).await?;
-        sqlx::query(
-            "UPDATE review_vote SET disposition = 'superseded'
-             WHERE review_id = $1 AND disposition = 'active' AND kind IN ('accept', 'revise')",
-        )
-        .bind(review_id)
-        .execute(&mut *tx)
-        .await?;
-        // Only rejects are left, so any earlier dispute is over.
-        sqlx::query(
-            "UPDATE review_vote SET after_dispute = FALSE
-             WHERE review_id = $1 AND disposition = 'active'",
-        )
-        .bind(review_id)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(session)
+        Ok(EditLock {
+            tx,
+            session: session.ok_or(ReviewError::NoEditSession)?,
+        })
     }
 
     pub async fn add_contributed_media(
@@ -1158,14 +1172,7 @@ impl<'a> ReviewRepository<'a> {
     }
 
     pub async fn active_votes(&self, review_id: i64) -> Result<Vec<Vote>, sqlx::Error> {
-        let rows: Vec<VoteRow> = sqlx::query_as(&format!(
-            "SELECT {VOTE_COLUMNS} FROM review_vote
-             WHERE review_id = $1 AND disposition = 'active' ORDER BY cast_at, id"
-        ))
-        .bind(review_id)
-        .fetch_all(self.pool)
-        .await?;
-        Ok(rows.into_iter().map(Vote::from).collect())
+        active_votes(self.pool, review_id).await
     }
 
     pub async fn active_vote(
@@ -1613,13 +1620,16 @@ impl<'a> ReviewRepository<'a> {
         Ok(rows.into_iter().map(EvidencePrompt::from).collect())
     }
 
+    /// Closes the review and returns the votes that decided it. Both happen together, so a failure
+    /// leaves the review open to resolve again.
     pub async fn resolve(
         &self,
         review_id: i64,
         outcome: ReviewStatus,
         staff_resolved: bool,
         resolved_by: Option<i64>,
-    ) -> Result<Review, ReviewError> {
+    ) -> Result<(Review, Vec<Vote>), ReviewError> {
+        let mut tx = self.pool.begin().await?;
         let row: Option<ReviewRow> = sqlx::query_as(&format!(
             "UPDATE review SET status = $2, staff_resolved = $3, resolved_by = $4,
                  resolved_at = NOW()
@@ -1630,12 +1640,15 @@ impl<'a> ReviewRepository<'a> {
         .bind(outcome.as_str())
         .bind(staff_resolved)
         .bind(resolved_by)
-        .fetch_optional(self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
-        match row {
-            Some(row) => Ok(row.into()),
-            None => Err(self.status_error(review_id).await),
-        }
+        let Some(row) = row else {
+            drop(tx);
+            return Err(self.status_error(review_id).await);
+        };
+        let votes = active_votes(&mut *tx, review_id).await?;
+        tx.commit().await?;
+        Ok((row.into(), votes))
     }
 
     pub async fn void(&self, review_id: i64, voided_by: i64) -> Result<Review, ReviewError> {
@@ -1690,6 +1703,20 @@ const NEXT_POSITION: &str = "(SELECT COALESCE(MAX(position), 0) + 1 FROM review_
 
 fn interval(duration: Duration) -> String {
     format!("{} seconds", duration.num_seconds())
+}
+
+async fn active_votes<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    review_id: i64,
+) -> Result<Vec<Vote>, sqlx::Error> {
+    let rows: Vec<VoteRow> = sqlx::query_as(&format!(
+        "SELECT {VOTE_COLUMNS} FROM review_vote
+         WHERE review_id = $1 AND disposition = 'active' ORDER BY cast_at, id"
+    ))
+    .bind(review_id)
+    .fetch_all(executor)
+    .await?;
+    Ok(rows.into_iter().map(Vote::from).collect())
 }
 
 async fn lock_status(conn: &mut PgConnection, review_id: i64) -> Result<ReviewStatus, ReviewError> {
@@ -1932,6 +1959,11 @@ mod tests {
         format!("{:032x}", Utc::now().timestamp_nanos_opt().unwrap())
     }
 
+    async fn save_edit(repo: &ReviewRepository<'_>, review_id: i64) {
+        let edit = repo.lock_edit(review_id).await.unwrap();
+        edit.save(&[]).await.unwrap();
+    }
+
     async fn published_review(repo: &ReviewRepository<'_>, submitter: i64) -> Review {
         let draft = repo
             .create_draft(&player(), submitter, false, "blatant_cheater", "scaffold")
@@ -2054,7 +2086,7 @@ mod tests {
         assert_eq!(repo.begin_edit(review.id).await.unwrap().revision, 2);
         assert!(repo.edit_session(review.id).await.unwrap().is_some());
 
-        repo.save_edit(review.id, &[]).await.unwrap();
+        save_edit(&repo, review.id).await;
         assert!(repo.edit_session(review.id).await.unwrap().is_none());
         assert_eq!(
             repo.tally(review.id).await.unwrap(),
@@ -2113,7 +2145,7 @@ mod tests {
         assert_eq!(cast(a, Reject).await, (Reject, Accept, false));
 
         repo.begin_edit(review.id).await.unwrap();
-        repo.save_edit(review.id, &[]).await.unwrap();
+        save_edit(&repo, review.id).await;
         assert_eq!(cast(b, Accept).await, (Accept, Accept, false));
     }
 
@@ -2147,7 +2179,7 @@ mod tests {
         );
 
         repo.begin_edit(review.id).await.unwrap();
-        repo.save_edit(review.id, &[]).await.unwrap();
+        save_edit(&repo, review.id).await;
         assert!(!held().await.after_dispute);
         assert_eq!(
             repo.tally_after_voting(review.id, late).await.unwrap(),
@@ -2162,6 +2194,56 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn a_locked_edit_cannot_be_closed_or_expired_until_released() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let repo = ReviewRepository::new(&pool);
+        let review = published_review(&repo, unique(3_700_000_000_000)).await;
+        repo.begin_edit(review.id).await.unwrap();
+        let wait = std::time::Duration::from_millis(200);
+
+        let edit = repo.lock_edit(review.id).await.unwrap();
+        let resolving = repo.resolve(review.id, ReviewStatus::Accepted, true, Some(1));
+        assert!(tokio::time::timeout(wait, resolving).await.is_err());
+        let expiring = repo.cancel_idle_edit(review.id, Duration::seconds(-60));
+        assert!(tokio::time::timeout(wait, expiring).await.is_err());
+        drop(edit);
+        assert!(repo.edit_session(review.id).await.unwrap().is_some());
+
+        assert!(repo.cancel_edit(review.id).await.unwrap());
+        assert!(matches!(
+            repo.lock_edit(review.id).await,
+            Err(ReviewError::NoEditSession)
+        ));
+    }
+
+    #[tokio::test]
+    async fn resolving_returns_the_votes_that_decided_it() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let repo = ReviewRepository::new(&pool);
+        let review = published_review(&repo, unique(3_800_000_000_000)).await;
+        let voter = unique(110);
+        repo.cast_vote(review.id, voter, VoteKind::Accept, None)
+            .await
+            .unwrap();
+        let (resolved, votes) = repo
+            .resolve(review.id, ReviewStatus::Accepted, false, None)
+            .await
+            .unwrap();
+        assert_eq!(resolved.status, ReviewStatus::Accepted);
+        assert_eq!(votes.len(), 1);
+        assert_eq!(votes[0].voter_id, voter);
+        assert!(matches!(
+            repo.resolve(review.id, ReviewStatus::Rejected, false, None)
+                .await,
+            Err(ReviewError::WrongStatus(ReviewStatus::Accepted))
+        ));
     }
 
     #[tokio::test]

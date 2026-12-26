@@ -144,8 +144,8 @@ fn log_failure(interaction: &Interaction, error: &anyhow::Error) {
     tracing::error!(
         user = user.get(),
         channel = channel.get(),
-        "{kind} {name} failed after {:.1}s: {error:#}",
-        age.max(0) as f64 / 1000.0
+        seconds = age.max(0) as f64 / 1000.0,
+        "{kind} {name} failed: {error:#}"
     );
 }
 

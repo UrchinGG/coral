@@ -441,7 +441,7 @@ async fn attach_to_post(
     for upload in &uploads {
         attachments = attachments.add(upload.clone());
     }
-    super::post::edit_message(
+    let posted = super::post::edit_message(
         ctx,
         &loaded.review,
         thread_id,
@@ -452,6 +452,7 @@ async fn attach_to_post(
         uploads,
     )
     .await?;
+    anyhow::ensure!(posted, "the review closed before the media was added");
     let media = message_media(&ctx.http, channel_id, message_id).await?;
     let refs: Vec<(String, i64)> = downloads
         .iter()

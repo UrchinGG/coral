@@ -70,7 +70,8 @@ pub async fn resolve(
     staff: Option<u64>,
 ) -> Result<bool> {
     let repo = ReviewRepository::new(data.db.pool());
-    let review = match repo
+    let _closing = super::post::lock_closing(review_id).await;
+    let (review, votes) = match repo
         .resolve(
             review_id,
             outcome.status(),
@@ -79,12 +80,10 @@ pub async fn resolve(
         )
         .await
     {
-        Ok(review) => review,
+        Ok(resolved) => resolved,
         Err(ReviewError::WrongStatus(_)) => return Ok(false),
         Err(e) => return Err(anyhow::anyhow!("{e:?}")),
     };
-    // Read after closing the review, so a vote cast at the last moment is scored too.
-    let votes = repo.active_votes(review_id).await?;
     score(data, &review, &votes, outcome).await;
     announce(ctx, data, &review, outcome.verb(), staff).await;
     let mut awaiting_confirmation = false;
