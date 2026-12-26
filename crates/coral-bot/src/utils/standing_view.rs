@@ -6,7 +6,7 @@ use database::{
 };
 
 use crate::framework::AccessRank;
-use crate::utils::{sanitize_reason, text};
+use crate::utils::{item_text, sanitize_reason, text};
 
 const TICKET_URL: &str =
     "https://discord.com/channels/1339318572069158962/1342235914746986556/1409941039824769034";
@@ -55,13 +55,38 @@ pub fn standing_section(
     rules: &ReviewRules,
 ) -> CreateContainerComponent<'static> {
     let tier = Tier::of(member, rank, rules);
-    let mut lines = vec![format!("### Standing: {}", tier.label())];
-    lines.extend(capability_lines(member, rules, tier));
+    text(format!(
+        "### Standing: {}\n{}",
+        tier.label(),
+        standing_body(member, rules, tier)
+    ))
+}
+
+/// A member's own standing and record, for their dashboard.
+pub fn standing_item(
+    member: &Member,
+    active_tags: i64,
+    rank: AccessRank,
+    rules: &ReviewRules,
+) -> CreateCollapsibleItem<'static> {
+    let tier = Tier::of(member, rank, rules);
+    CreateCollapsibleItem::new(
+        format!("Standing: {}", tier.label()),
+        vec![
+            item_text(standing_body(member, rules, tier)),
+            item_text(record(member, active_tags, "")),
+        ],
+    )
+    .description("What you can do, and your record")
+}
+
+fn standing_body(member: &Member, rules: &ReviewRules, tier: Tier) -> String {
+    let mut lines = capability_lines(member, rules, tier);
     if member.tagging_disabled {
         lines.push("-# `/tag add` is disabled for your account.".to_string());
     }
     lines.extend(next_lines(member, rules, tier));
-    text(lines.join("\n"))
+    lines.join("\n")
 }
 
 pub fn record_section(member: &Member, active_tags: i64) -> CreateContainerComponent<'static> {
@@ -70,18 +95,11 @@ pub fn record_section(member: &Member, active_tags: i64) -> CreateContainerCompo
         1 => " (1 on a review staff resolved)".to_string(),
         n => format!(" ({n} on reviews staff resolved)"),
     };
-    record(member, active_tags, &resolved)
+    text(record(member, active_tags, &resolved))
 }
 
-pub fn public_record_section(
-    member: &Member,
-    active_tags: i64,
-) -> CreateContainerComponent<'static> {
-    record(member, active_tags, "")
-}
-
-fn record(member: &Member, active_tags: i64, resolved: &str) -> CreateContainerComponent<'static> {
-    text(format!(
+fn record(member: &Member, active_tags: i64, resolved: &str) -> String {
+    format!(
         "-# Active tags: {active_tags}\n\
          -# Submissions: {} accepted, {} rejected\n\
          -# Votes: {} correct{resolved}, {} incorrect",
@@ -89,18 +107,20 @@ fn record(member: &Member, active_tags: i64, resolved: &str) -> CreateContainerC
         member.rejected_tags,
         member.accurate_verdicts,
         member.incorrect_verdicts,
-    ))
+    )
 }
 
-pub fn active_strikes_section(
+/// Starts open, so a member can't miss a strike.
+pub fn active_strikes_item(
     strikes: &[Strike],
     rules: &ReviewRules,
-) -> Option<CreateContainerComponent<'static>> {
+) -> Option<CreateCollapsibleItem<'static>> {
     let active: Vec<&Strike> = strikes.iter().filter(|s| s.is_active()).collect();
     if active.is_empty() {
         return None;
     }
-    let mut lines = vec!["### Active Strikes".to_string()];
+    let label = format!("Active Strikes: {}", active.len());
+    let mut lines = Vec::new();
     for strike in active {
         lines.push(format!(
             "> {}\n> -# **\\-** {}",
@@ -115,7 +135,7 @@ pub fn active_strikes_section(
          [open a ticket]({TICKET_URL}).",
         rules.revoke_strikes
     ));
-    Some(text(lines.join("\n")))
+    Some(CreateCollapsibleItem::new(label, vec![item_text(lines.join("\n"))]).expanded(true))
 }
 
 pub fn expiry_phrase(strike: &Strike) -> String {

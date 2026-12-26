@@ -4336,7 +4336,7 @@ dependencies = [
 [[package]]
 name = "serenity"
 version = "0.12.4"
-source = "git+https://github.com/serenity-rs/serenity.git?branch=next#520413df569ca02317a46590e4565e5003ab2091"
+source = "git+https://github.com/UrchinGG/serenity.git?rev=5021ce5d48629951d5309d2b92cf3028fb9298a5#5021ce5d48629951d5309d2b92cf3028fb9298a5"
 dependencies = [
  "aformat",
  "arrayvec",

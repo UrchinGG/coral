@@ -4,6 +4,8 @@ use database::CacheRepository;
 
 use crate::framework::Data;
 
+#[cfg(test)]
+pub mod component_limits;
 pub mod discord_media;
 pub mod face;
 mod minecraft;
@@ -40,4 +42,15 @@ pub fn text(s: impl Into<String>) -> CreateContainerComponent<'static> {
 
 pub fn separator() -> CreateContainerComponent<'static> {
     CreateContainerComponent::Separator(CreateSeparator::new(true))
+}
+
+pub fn item_text(s: impl Into<String>) -> CreateCollapsibleItemComponent<'static> {
+    CreateCollapsibleItemComponent::TextDisplay(CreateTextDisplay::new(s.into()))
+}
+
+/// Discord draws a line above and below each item, so this needs no separators around it.
+pub fn collapsible(
+    items: Vec<CreateCollapsibleItem<'static>>,
+) -> CreateContainerComponent<'static> {
+    CreateContainerComponent::Collapsible(CreateCollapsible::new(items))
 }
