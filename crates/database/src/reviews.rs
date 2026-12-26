@@ -1060,6 +1060,14 @@ impl<'a> ReviewRepository<'a> {
         .bind(review_id)
         .execute(&mut *tx)
         .await?;
+        // Only rejects are left, so any earlier dispute is over.
+        sqlx::query(
+            "UPDATE review_vote SET after_dispute = FALSE
+             WHERE review_id = $1 AND disposition = 'active'",
+        )
+        .bind(review_id)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(session)
     }
@@ -1186,6 +1194,23 @@ impl<'a> ReviewRepository<'a> {
         .fetch_one(self.pool)
         .await?;
         Ok(Tally { accept, reject })
+    }
+
+    /// The tally, once this voter has voted on the live revision. A vote kept from an earlier
+    /// revision doesn't count, since switching it is scored as a first vote.
+    pub async fn tally_after_voting(
+        &self,
+        review_id: i64,
+        voter_id: i64,
+    ) -> Result<Option<Tally>, sqlx::Error> {
+        let voted = self.active_vote(review_id, voter_id).await?;
+        let live = self.live_revision(review_id).await?;
+        match (voted, live) {
+            (Some(vote), Some(live)) if vote.revision == live.revision => {
+                self.tally(review_id).await.map(Some)
+            }
+            _ => Ok(None),
+        }
     }
 
     pub async fn ever_voted(&self, review_id: i64) -> Result<bool, sqlx::Error> {
@@ -2090,6 +2115,53 @@ mod tests {
         repo.begin_edit(review.id).await.unwrap();
         repo.save_edit(review.id, &[]).await.unwrap();
         assert_eq!(cast(b, Accept).await, (Accept, Accept, false));
+    }
+
+    #[tokio::test]
+    async fn an_edit_ends_the_dispute_and_hides_the_tally_from_earlier_voters() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let repo = ReviewRepository::new(&pool);
+        let review = published_review(&repo, unique(3_600_000_000_000)).await;
+        let (a, b, late) = (unique(80), unique(90), unique(100));
+        for (voter, kind) in [
+            (a, VoteKind::Accept),
+            (b, VoteKind::Reject),
+            (late, VoteKind::Reject),
+        ] {
+            assert_eq!(
+                repo.tally_after_voting(review.id, voter).await.unwrap(),
+                None
+            );
+            repo.cast_vote(review.id, voter, kind, None).await.unwrap();
+        }
+        let held = async || repo.active_vote(review.id, late).await.unwrap().unwrap();
+        assert!(held().await.after_dispute);
+        assert_eq!(
+            repo.tally_after_voting(review.id, late).await.unwrap(),
+            Some(Tally {
+                accept: 1,
+                reject: 2
+            })
+        );
+
+        repo.begin_edit(review.id).await.unwrap();
+        repo.save_edit(review.id, &[]).await.unwrap();
+        assert!(!held().await.after_dispute);
+        assert_eq!(
+            repo.tally_after_voting(review.id, late).await.unwrap(),
+            None
+        );
+        repo.cast_vote(review.id, late, VoteKind::Accept, None)
+            .await
+            .unwrap();
+        assert!(
+            repo.tally_after_voting(review.id, late)
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test]
