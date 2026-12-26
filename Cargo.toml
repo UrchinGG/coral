@@ -50,8 +50,8 @@ utoipa-axum = "0.2"
 sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "json", "chrono", "uuid", "migrate"] }
 
 # Discord
-# Our serenity plus Collapsible. Go back to upstream once serenity-rs/serenity#3666 is released.
-serenity = { git = "https://github.com/UrchinGG/serenity.git", rev = "5021ce5d48629951d5309d2b92cf3028fb9298a5", features = ["gateway", "model", "cache", "framework", "builder", "http", "unstable"] }
+# Our serenity plus Collapsible and Overflow Menu. Go back to upstream once serenity-rs/serenity#3666 is released.
+serenity = { git = "https://github.com/UrchinGG/serenity.git", rev = "9ef1a2dac75047ffe02c19f447007c4e8f4f33f9", features = ["gateway", "model", "cache", "framework", "builder", "http", "unstable"] }
 
 # Image rendering
 image = "0.25"

@@ -18,7 +18,7 @@ use crate::{
     utils::{separator, text},
 };
 
-use super::manage::{build_main_view, fetch_context};
+use super::manage::{Section, build_main_view, fetch_context};
 
 /// The corrections an admin can apply, as (id, label, description).
 const CORRECTIONS: &[(&str, &str, &str)] = &[
@@ -273,7 +273,14 @@ pub async fn handle_back(
     interact::update_message(
         ctx,
         component,
-        build_main_view(data, invoker_id, invoker_rank, target_id).await,
+        build_main_view(
+            data,
+            invoker_id,
+            invoker_rank,
+            target_id,
+            Some(Section::Standing),
+        )
+        .await,
     )
     .await
 }

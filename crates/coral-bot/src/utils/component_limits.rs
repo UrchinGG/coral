@@ -2,6 +2,7 @@ use serde_json::Value;
 use serenity::all::*;
 
 const COLLAPSIBLE: u8 = 24;
+const OVERFLOW_MENU: u8 = 25;
 
 /// Checks a view against Discord's limits, and that the bot can read the message back. If it can't,
 /// clicks on the message's buttons never reach the bot.
@@ -26,6 +27,12 @@ fn count(component: &Value) -> usize {
             assert!(!children(item).is_empty());
             total += children(item).iter().map(count).sum::<usize>();
         }
+    }
+    if component["type"] == OVERFLOW_MENU {
+        let groups = component["groups"].as_array().unwrap();
+        let items: usize = groups.iter().map(|group| children(group).len()).sum();
+        assert!((1..=8).contains(&items) && groups.iter().all(|g| !children(g).is_empty()));
+        total += items;
     }
     total + children(component).iter().map(count).sum::<usize>()
 }

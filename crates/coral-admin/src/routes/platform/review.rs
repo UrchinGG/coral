@@ -11,8 +11,9 @@ use database::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use serenity::all::{
-    ButtonStyle, ChannelFlags, ChannelId, CreateActionRow, CreateButton, CreateComponent,
-    CreateContainer, CreateContainerComponent, CreateForumPost, CreateMessage, EditMessage,
+    ButtonStyle, ChannelFlags, ChannelId, CreateActionRow, CreateButton, CreateCollapsible,
+    CreateCollapsibleItem, CreateCollapsibleItemComponent, CreateComponent, CreateContainer,
+    CreateContainerComponent, CreateForumPost, CreateMessage, CreateTextDisplay, EditMessage,
     EditThread, GenericChannelId, Http, MessageFlags, MessageId, ThreadId,
 };
 
@@ -31,6 +32,9 @@ const GUIDE_THREAD_TITLE: &str = "Tag Review Guide";
 const PING_BUTTON_ID: &str = "guide_ping_toggle";
 const PING_BUTTON_LABEL: &str = "Ping Me For Reviews";
 const DIVIDER_MIN_DASHES: usize = 3;
+const SECTION_HEADING: &str = "### ";
+const MAX_LABEL_CHARS: usize = 100;
+const MAX_COLLAPSIBLE_ITEMS: usize = 10;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -370,23 +374,25 @@ async fn reopen_thread(http: &Http, thread_id: i64) {
     }
 }
 
+/// Sections that start with a heading are folded under it. Everything else stays visible.
 fn guide_message(content: &GuideContent) -> Vec<CreateComponent<'static>> {
     let mut parts = Vec::new();
-    let mut segment: Vec<&str> = Vec::new();
-    for line in content.body.lines() {
-        if !is_divider(line) {
-            segment.push(line);
+    let mut folded = Vec::new();
+    let mut after_text = false;
+    for section in sections(&content.body) {
+        if let Some(item) = folded_section(&section) {
+            folded.push(item);
             continue;
         }
-        if !segment.is_empty() {
-            parts.push(discord::text(segment.join("\n")));
-            segment.clear();
+        if !folded.is_empty() {
+            parts.extend(collapsibles(std::mem::take(&mut folded)));
+        } else if after_text {
+            parts.push(discord::separator());
         }
-        parts.push(discord::separator());
+        parts.push(discord::text(section));
+        after_text = true;
     }
-    if !segment.is_empty() {
-        parts.push(discord::text(segment.join("\n")));
-    }
+    parts.extend(collapsibles(folded));
     parts.push(CreateContainerComponent::ActionRow(
         CreateActionRow::buttons(vec![
             CreateButton::new(PING_BUTTON_ID)
@@ -395,6 +401,44 @@ fn guide_message(content: &GuideContent) -> Vec<CreateComponent<'static>> {
         ]),
     ));
     vec![CreateComponent::Container(CreateContainer::new(parts))]
+}
+
+fn sections(body: &str) -> Vec<String> {
+    let lines: Vec<&str> = body.lines().collect();
+    lines
+        .split(|line| is_divider(line))
+        .map(|section| section.join("\n").trim().to_owned())
+        .filter(|section| !section.is_empty())
+        .collect()
+}
+
+fn folded_section(section: &str) -> Option<CreateCollapsibleItem<'static>> {
+    let (heading, body) = section.strip_prefix(SECTION_HEADING)?.split_once('\n')?;
+    // Discord shows the label as plain text.
+    let label: String = heading
+        .replace(['*', '`'], "")
+        .trim()
+        .chars()
+        .take(MAX_LABEL_CHARS)
+        .collect();
+    let body = body.trim();
+    if label.is_empty() || body.is_empty() {
+        return None;
+    }
+    let text = CreateTextDisplay::new(body.to_owned());
+    Some(CreateCollapsibleItem::new(
+        label,
+        vec![CreateCollapsibleItemComponent::TextDisplay(text)],
+    ))
+}
+
+fn collapsibles(
+    items: Vec<CreateCollapsibleItem<'static>>,
+) -> Vec<CreateContainerComponent<'static>> {
+    items
+        .chunks(MAX_COLLAPSIBLE_ITEMS)
+        .map(|items| CreateContainerComponent::Collapsible(CreateCollapsible::new(items.to_vec())))
+        .collect()
 }
 
 fn is_divider(line: &str) -> bool {
@@ -475,5 +519,44 @@ mod tests {
         assert!(is_divider("-----"));
         assert!(!is_divider("--"));
         assert!(!is_divider("-# small"));
+    }
+
+    fn posted(body: &str) -> Vec<Value> {
+        let content = GuideContent { body: body.into() };
+        let message = serde_json::to_value(guide_message(&content)).unwrap();
+        message[0]["components"].as_array().unwrap().clone()
+    }
+
+    fn kinds(parts: &[Value]) -> Vec<u64> {
+        parts.iter().map(|p| p["type"].as_u64().unwrap()).collect()
+    }
+
+    #[test]
+    fn sections_with_headings_are_folded_and_the_rest_stays_visible() {
+        let parts = posted(
+            "## Guide\n---\n### **Tag** Types\nSniper\nCheater\n---\n### Voting\nAccept\n---\nPress below.",
+        );
+        assert_eq!(kinds(&parts), [10, 24, 10, 1]);
+        assert_eq!(
+            parts[1]["items"],
+            json!([
+                { "label": "Tag Types", "components": [{ "type": 10, "content": "Sniper\nCheater" }] },
+                { "label": "Voting", "components": [{ "type": 10, "content": "Accept" }] },
+            ])
+        );
+        assert_eq!(parts[2]["content"], "Press below.");
+    }
+
+    #[test]
+    fn visible_sections_keep_a_divider_between_them() {
+        let parts = posted("## Guide\n---\n### Heading only\n---\nText");
+        assert_eq!(kinds(&parts), [10, 14, 10, 14, 10, 1]);
+    }
+
+    #[test]
+    fn more_than_ten_folded_sections_are_split() {
+        let parts = posted(&["### Section\nText"; 11].join("\n---\n"));
+        assert_eq!(kinds(&parts), [24, 24, 1]);
+        assert_eq!(parts[0]["items"].as_array().unwrap().len(), 10);
     }
 }

@@ -6,7 +6,7 @@ use database::{
 };
 
 use crate::framework::AccessRank;
-use crate::utils::{item_text, sanitize_reason, text};
+use crate::utils::{item_row, item_text, sanitize_reason};
 
 const TICKET_URL: &str =
     "https://discord.com/channels/1339318572069158962/1342235914746986556/1409941039824769034";
@@ -49,16 +49,35 @@ impl Tier {
     }
 }
 
-pub fn standing_section(
+/// A member's standing and record for staff, with what staff can do about it.
+pub fn managed_standing_item(
     member: &Member,
+    active_tags: i64,
     rank: AccessRank,
     rules: &ReviewRules,
-) -> CreateContainerComponent<'static> {
+    buttons: Vec<CreateButton<'static>>,
+) -> CreateCollapsibleItem<'static> {
     let tier = Tier::of(member, rank, rules);
-    text(format!(
-        "### Standing: {}\n{}",
-        tier.label(),
-        standing_body(member, rules, tier)
+    let resolved = match member.bonus_verdicts {
+        0 => String::new(),
+        1 => " (1 on a review staff resolved)".to_string(),
+        n => format!(" ({n} on reviews staff resolved)"),
+    };
+    let mut parts = vec![
+        item_text(standing_body(member, rules, tier)),
+        item_text(record(member, active_tags, &resolved)),
+    ];
+    if !buttons.is_empty() {
+        parts.push(item_row(CreateActionRow::buttons(buttons)));
+    }
+    let tagging = if member.tagging_disabled {
+        "Tagging disabled, "
+    } else {
+        ""
+    };
+    CreateCollapsibleItem::new(format!("Standing: {}", tier.label()), parts).description(format!(
+        "{tagging}{active_tags} active tags, {} correct votes",
+        member.accurate_verdicts
     ))
 }
 
@@ -87,15 +106,6 @@ fn standing_body(member: &Member, rules: &ReviewRules, tier: Tier) -> String {
     }
     lines.extend(next_lines(member, rules, tier));
     lines.join("\n")
-}
-
-pub fn record_section(member: &Member, active_tags: i64) -> CreateContainerComponent<'static> {
-    let resolved = match member.bonus_verdicts {
-        0 => String::new(),
-        1 => " (1 on a review staff resolved)".to_string(),
-        n => format!(" ({n} on reviews staff resolved)"),
-    };
-    text(record(member, active_tags, &resolved))
 }
 
 fn record(member: &Member, active_tags: i64, resolved: &str) -> String {

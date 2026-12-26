@@ -7,10 +7,10 @@ use database::{Strike, StrikeRepository, StrikeStatus};
 use crate::{
     framework::{AccessRank, Data},
     interact,
-    utils::{sanitize_reason, separator, text},
+    utils::{item_row, item_text, sanitize_reason, separator, text},
 };
 
-use super::manage::{build_main_view, fetch_context, require_mod_over};
+use super::manage::{Section, build_main_view, fetch_context, require_mod_over};
 
 const ACTIVE_PAGE_SIZE: usize = 3;
 const PAST_PAGE_SIZE: usize = 5;
@@ -21,22 +21,21 @@ struct Pages {
     past: usize,
 }
 
-pub fn summary_section(target_id: u64, strikes: &[Strike]) -> CreateContainerComponent<'static> {
+pub fn summary_item(target_id: u64, strikes: &[Strike]) -> CreateCollapsibleItem<'static> {
     if strikes.is_empty() {
-        return text("### Strikes\n-# No strike history");
+        return CreateCollapsibleItem::new("Strikes", vec![item_text("-# No strike history")])
+            .description("None");
     }
     let active = strikes.iter().filter(|s| s.is_active()).count();
     let past = strikes.len() - active;
-    CreateContainerComponent::Section(CreateSection::new(
-        vec![interact::section_text(&format!(
-            "### Strikes\n-# {active} active, {past} past"
-        ))],
-        CreateSectionAccessory::Button(
-            CreateButton::new(list_id(target_id, Pages::default()))
-                .label("View")
-                .style(ButtonStyle::Secondary),
-        ),
-    ))
+    let view = CreateButton::new(list_id(target_id, Pages::default()))
+        .label("View Strikes")
+        .style(ButtonStyle::Secondary);
+    CreateCollapsibleItem::new(
+        "Strikes",
+        vec![item_row(CreateActionRow::buttons(vec![view]))],
+    )
+    .description(format!("{active} active, {past} past"))
 }
 
 pub async fn handle_list(
@@ -74,7 +73,14 @@ pub async fn handle_back(
     interact::update_message(
         ctx,
         component,
-        build_main_view(data, component.user.id.get(), invoker_rank, target_id).await,
+        build_main_view(
+            data,
+            component.user.id.get(),
+            invoker_rank,
+            target_id,
+            Some(Section::Strikes),
+        )
+        .await,
     )
     .await
 }

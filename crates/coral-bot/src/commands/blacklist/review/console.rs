@@ -1,8 +1,10 @@
+use std::collections::HashMap;
+
 use anyhow::Result;
 use blacklist::{format_timestamps, parse_replay, parse_timestamps};
 use serenity::all::*;
 
-use database::{ReviewRepository, ReviewStatus};
+use database::{EvidenceKind, ReviewRepository, ReviewStatus};
 
 use super::render::{self, ConsoleMode};
 use super::{
@@ -12,6 +14,7 @@ use super::{
 };
 use crate::framework::Data;
 use crate::interact;
+use crate::utils::discord_media::message_media;
 
 const ALREADY_ADDED: &str = "You already added this replay";
 const UNREADABLE_REPLAY: &str =
@@ -19,6 +22,7 @@ const UNREADABLE_REPLAY: &str =
 const UNREADABLE_TIMESTAMPS: &str =
     "Could not read timestamps. Enter them as comma-separated minutes:seconds.";
 const EXPIRED_DRAFT: &str = "This draft expired. Run /tag add again to start a new one.";
+const PREVIEW_MAX_BYTES: usize = 8 * 1024 * 1024;
 const NOT_YOURS: &str = "Only the submitter can use this.";
 const MODAL_ACTIONS: &[&str] = &["replay", "media", "evnote", "evreplay", "reason"];
 
@@ -55,10 +59,10 @@ pub async fn handle_component(
         "start" | "done" => show_console(ctx, component, data, loaded.review.id, None).await,
         "replay" => open_replay_modal(ctx, component, loaded.review.id, None).await,
         "media" => open_media_modal(ctx, component, data, &loaded).await,
-        "manage" => show_manager(ctx, component, data, loaded.review.id, None).await,
-        "evsel" => {
-            let selected = selected_value(component).and_then(|v| v.parse().ok());
-            show_manager(ctx, component, data, loaded.review.id, selected).await
+        // Editors opened before the evidence was folded still send evsel and type.
+        "manage" | "evsel" | "type" => {
+            let page = id.extra.and_then(|page| page.parse().ok()).unwrap_or(0);
+            show_manager(ctx, &component.token, data, loaded.review.id, page, None).await
         }
         "evnote" => {
             let piece = piece_of(&loaded, id.extra);
@@ -69,26 +73,13 @@ pub async fn handle_component(
             open_replay_modal(ctx, component, loaded.review.id, piece).await
         }
         "evdel" => {
+            let page = piece_of(&loaded, id.extra).map_or(0, |p| render::page_of(&loaded, p.id));
             if let Some(piece) = piece_of(&loaded, id.extra) {
                 repo.remove_evidence(piece.id).await?;
             }
-            show_manager(ctx, component, data, loaded.review.id, None).await
+            show_manager(ctx, &component.token, data, loaded.review.id, page, None).await
         }
-        "type" => {
-            if let Some(tag_type) =
-                selected_value(component).filter(|t| REVIEW_TAGS.contains(&t.as_str()))
-            {
-                repo.set_content(
-                    loaded.review.id,
-                    loaded.revision.revision,
-                    &tag_type,
-                    &loaded.revision.reason,
-                )
-                .await?;
-            }
-            show_manager(ctx, component, data, loaded.review.id, None).await
-        }
-        "reason" => open_reason_modal(ctx, component, &loaded).await,
+        "reason" => open_content_modal(ctx, component, &loaded).await,
         "discard" => discard(ctx, component, data, &loaded).await,
         "submit" => super::publish::submit(ctx, component, data, loaded).await,
         "save" => super::edit::save(ctx, component, data, loaded).await,
@@ -186,8 +177,12 @@ pub async fn handle_modal(ctx: &Context, modal: &ModalInteraction, data: &Data) 
         "reason_m" => {
             let reason = interact::extract_modal_value(&modal.data.components, "reason");
             let reason = reason.trim();
+            let current = loaded.revision.tag_type.as_str();
+            let tag_type = interact::extract_modal_choice(&modal.data.components, "type")
+                .filter(|chosen| content_types(current).any(|def| def.name == chosen))
+                .unwrap_or_else(|| current.to_string());
             if !reason.is_empty() {
-                repo.set_content(review_id, revision, &loaded.revision.tag_type, reason)
+                repo.set_content(review_id, revision, &tag_type, reason)
                     .await?;
             }
             None
@@ -196,6 +191,17 @@ pub async fn handle_modal(ctx: &Context, modal: &ModalInteraction, data: &Data) 
         _ => return Ok(()),
     };
     repo.touch(review_id, revision).await?;
+    // Everything but adding a replay was opened from the evidence editor, so it goes back there.
+    let edited = piece_of(&loaded, id.extra);
+    if id.action != "replay_m" || edited.is_some() {
+        let page = if id.action == "replay_m" && notice.is_none() {
+            // A changed replay is added again, after everything else.
+            usize::MAX
+        } else {
+            edited.map_or(0, |piece| render::page_of(&loaded, piece.id))
+        };
+        return show_manager(ctx, &modal.token, data, review_id, page, notice).await;
+    }
     let view = console_view(ctx, data, review_id, notice).await?;
     present_modal(ctx, modal, data, view, Some(&loaded.review.player_uuid)).await
 }
@@ -262,18 +268,105 @@ pub async fn show_console(
     Ok(())
 }
 
+/// Shows the evidence editor, without the pictures if Discord won't take them.
 async fn show_manager(
     ctx: &Context,
-    component: &ComponentInteraction,
+    token: &str,
     data: &Data,
     review_id: i64,
-    selected: Option<i64>,
+    page: usize,
+    notice: Option<&str>,
 ) -> Result<()> {
-    let view = match load_working(ctx, data, review_id).await? {
-        Some(loaded) => render::evidence_manager(&loaded, selected),
-        None => render::simple(EXPIRED_DRAFT),
+    let message = |view| {
+        EditInteractionResponse::new()
+            .flags(MessageFlags::IS_COMPONENTS_V2)
+            .components(view)
     };
-    interact::edit_component(ctx, component, view).await
+    let Some(loaded) = load_working(ctx, data, review_id).await? else {
+        let expired = message(render::simple(EXPIRED_DRAFT));
+        expired.execute(&ctx.http, token).await?;
+        return Ok(());
+    };
+    // Removing the last piece on a page leaves that page empty.
+    let page = page.min(render::last_page(&loaded));
+    let (previews, uploads) = media_previews(ctx, data, &loaded, page).await;
+    if !previews.is_empty() {
+        let view = render::evidence_manager(&loaded, page, &previews, notice);
+        let mut illustrated = message(view);
+        for upload in uploads {
+            illustrated = illustrated.new_attachment(upload);
+        }
+        match illustrated.execute(&ctx.http, token).await {
+            Ok(_) => return Ok(()),
+            Err(e) => tracing::warn!("Showing review {review_id}'s evidence without media: {e}"),
+        }
+    }
+    let view = render::evidence_manager(&loaded, page, &HashMap::new(), notice);
+    message(view).execute(&ctx.http, token).await?;
+    Ok(())
+}
+
+/// Files already on the post are linked. New ones only exist here, so images are uploaded again;
+/// videos are left out because every button press would send them once more.
+async fn media_previews(
+    ctx: &Context,
+    data: &Data,
+    loaded: &Loaded,
+    page: usize,
+) -> (HashMap<i64, String>, Vec<CreateAttachment<'static>>) {
+    let mut previews = HashMap::new();
+    let mut uploads = Vec::new();
+    let media: Vec<&database::Evidence> = render::evidence_page(loaded, page)
+        .iter()
+        .filter(|e| e.kind == EvidenceKind::Media)
+        .collect();
+
+    if let Some(thread_id) = loaded.review.thread_id
+        && media.iter().any(|e| e.attachment_id.is_some())
+    {
+        let (channel_id, message_id) = (
+            GenericChannelId::new(thread_id as u64),
+            MessageId::new(thread_id as u64),
+        );
+        match message_media(&ctx.http, channel_id, message_id).await {
+            Ok(posted) => previews.extend(media.iter().filter_map(|piece| {
+                let id = piece.attachment_id? as u64;
+                let file = posted.iter().find(|m| m.attachment_id.get() == id)?;
+                Some((piece.id, file.url.clone()))
+            })),
+            Err(e) => tracing::warn!("Could not read review {}'s media: {e}", loaded.review.id),
+        }
+    }
+
+    let new_image = |e: &&database::Evidence| e.attachment_id.is_none() && !render::is_video(e);
+    let wanted: Vec<i64> = media
+        .iter()
+        .copied()
+        .filter(new_image)
+        .map(|e| e.id)
+        .collect();
+    if wanted.is_empty() {
+        return (previews, uploads);
+    }
+    let staged = ReviewRepository::new(data.db.pool())
+        .staged_media(loaded.review.id, loaded.revision.revision)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(
+                "Could not load review {}'s new media: {e}",
+                loaded.review.id
+            );
+            Vec::new()
+        });
+    let mut room = PREVIEW_MAX_BYTES;
+    for file in staged {
+        if wanted.contains(&file.evidence_id) && file.bytes.len() <= room {
+            room -= file.bytes.len();
+            previews.insert(file.evidence_id, format!("attachment://{}", file.filename));
+            uploads.push(CreateAttachment::bytes(file.bytes, file.filename));
+        }
+    }
+    (previews, uploads)
 }
 
 async fn open_replay_modal(
@@ -345,24 +438,34 @@ async fn open_note_modal(
     Ok(())
 }
 
-async fn open_reason_modal(
+async fn open_content_modal(
     ctx: &Context,
     component: &ComponentInteraction,
     loaded: &Loaded,
 ) -> Result<()> {
+    let current = loaded.revision.tag_type.as_str();
     let reason = CreateInputText::new(InputTextStyle::Paragraph, "reason")
         .placeholder("Reason for this tag")
         .value(loaded.revision.reason.clone())
         .max_length(REASON_MAX_CHARS)
         .required(true);
-    let modal = CreateModal::new(custom_id("reason_m", loaded.review.id), "Edit Reason")
-        .components(vec![CreateModalComponent::Label(CreateLabel::input_text(
-            "Reason", reason,
-        ))]);
+    let modal =
+        CreateModal::new(custom_id("reason_m", loaded.review.id), "Edit Tag").components(vec![
+            interact::tag_type_field("type", content_types(current), Some(current)),
+            CreateModalComponent::Label(CreateLabel::input_text("Reason", reason)),
+        ]);
     component
         .create_response(&ctx.http, CreateInteractionResponse::Modal(modal))
         .await?;
     Ok(())
+}
+
+/// A revision can have moved the review to a type submitters can't pick themselves.
+fn content_types(current: &str) -> impl Iterator<Item = &'static blacklist::TagDefinition> {
+    blacklist::all()
+        .iter()
+        .copied()
+        .filter(move |def| def.name == current || REVIEW_TAGS.contains(&def.name))
 }
 
 async fn open_media_modal(
@@ -625,15 +728,6 @@ async fn acknowledge(ctx: &Context, component: &ComponentInteraction) -> Result<
 fn piece_of<'a>(loaded: &'a Loaded, extra: Option<&str>) -> Option<&'a database::Evidence> {
     let id: i64 = extra?.parse().ok()?;
     loaded.evidence.iter().find(|e| e.id == id)
-}
-
-fn selected_value(component: &ComponentInteraction) -> Option<String> {
-    match &component.data.kind {
-        ComponentInteractionDataKind::StringSelect { values } => {
-            values.first().map(|v| v.to_string())
-        }
-        _ => None,
-    }
 }
 
 fn optional(value: String) -> Option<String> {

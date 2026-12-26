@@ -48,6 +48,10 @@ pub fn item_text(s: impl Into<String>) -> CreateCollapsibleItemComponent<'static
     CreateCollapsibleItemComponent::TextDisplay(CreateTextDisplay::new(s.into()))
 }
 
+pub fn item_row(row: CreateActionRow<'static>) -> CreateCollapsibleItemComponent<'static> {
+    CreateCollapsibleItemComponent::ActionRow(row)
+}
+
 /// Discord draws a line above and below each item, so this needs no separators around it.
 pub fn collapsible(
     items: Vec<CreateCollapsibleItem<'static>>,
