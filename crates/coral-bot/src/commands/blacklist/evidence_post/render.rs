@@ -220,7 +220,16 @@ pub fn watch_row(
     suspect_uuid: &str,
     timestamps: Option<&str>,
 ) -> CreateContainerComponent<'static> {
-    CreateContainerComponent::Section(CreateSection::new(
+    CreateContainerComponent::Section(watch_section(line, replay_id, suspect_uuid, timestamps))
+}
+
+pub fn watch_section(
+    line: String,
+    replay_id: &str,
+    suspect_uuid: &str,
+    timestamps: Option<&str>,
+) -> CreateSection<'static> {
+    CreateSection::new(
         vec![CreateSectionComponent::TextDisplay(CreateTextDisplay::new(
             line,
         ))],
@@ -228,7 +237,7 @@ pub fn watch_row(
             CreateButton::new_link(suspect_watch_url(replay_id, suspect_uuid, timestamps))
                 .label(WATCH_LABEL),
         ),
-    ))
+    )
 }
 
 pub fn notice(

@@ -10,6 +10,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use database::{AccessRank, Database, MemberRepository};
 use url::Url;
 
+use crate::error::AdminError;
 use crate::perimeter::MOUNT;
 use crate::security::json_error;
 use crate::session::{self, SESSION_COOKIE, SessionStore};
@@ -33,24 +34,18 @@ pub struct AuthConfig {
 /// Where a signed-in Discord account's Urchin access rank is read from.
 #[async_trait]
 pub trait StaffRanks: Send + Sync {
-    async fn rank(&self, discord_id: i64) -> AccessRank;
+    async fn rank(&self, discord_id: i64) -> Result<AccessRank, AdminError>;
 }
 
 #[async_trait]
 impl StaffRanks for Database {
-    async fn rank(&self, discord_id: i64) -> AccessRank {
-        match MemberRepository::new(self.pool())
+    async fn rank(&self, discord_id: i64) -> Result<AccessRank, AdminError> {
+        let member = MemberRepository::new(self.pool())
             .get_by_discord_id(discord_id)
-            .await
-        {
-            Ok(member) => member.map_or(AccessRank::Default, |member| {
-                AccessRank::from_level(member.access_level)
-            }),
-            Err(error) => {
-                tracing::error!("could not read the access rank of {discord_id}: {error}");
-                AccessRank::Default
-            }
-        }
+            .await?;
+        Ok(member.map_or(AccessRank::Default, |member| {
+            AccessRank::from_level(member.access_level)
+        }))
     }
 }
 
@@ -66,9 +61,17 @@ impl AuthConfig {
         Some(AdminActor { discord_id, rank })
     }
 
+    /// The account's rank, or no rank at all while it cannot be read.
     pub async fn rank(&self, discord_id: i64) -> AccessRank {
+        self.try_rank(discord_id).await.unwrap_or_else(|error| {
+            tracing::error!("could not read the access rank of {discord_id}: {error}");
+            AccessRank::Default
+        })
+    }
+
+    pub async fn try_rank(&self, discord_id: i64) -> Result<AccessRank, AdminError> {
         if self.owner_ids.contains(&discord_id) {
-            return AccessRank::Owner;
+            return Ok(AccessRank::Owner);
         }
         self.ranks.rank(discord_id).await
     }

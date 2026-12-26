@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use serenity::all::*;
 use serenity::async_trait;
+use tokio::sync::mpsc;
 
 use clients::SkinProvider;
 use coral_redis::{EventPublisher, RedisPool, SyncEventPublisher};
@@ -16,6 +17,7 @@ use crate::{
         blacklist::tag::PendingOverwrite,
         stats::{OverallCache, SessionCacheEntry, bedwars::Bedwars, duels::Duels},
     },
+    failure_log::Failure,
     interact::custom_id_name,
 };
 
@@ -116,20 +118,56 @@ fn subcommand_of(option: &CommandDataOption) -> Option<(&str, &[CommandDataOptio
     }
 }
 
+/// Discord drops an interaction that is not answered within three seconds, so its age tells a slow
+/// reply from a refused one.
+fn log_failure(interaction: &Interaction, error: &anyhow::Error) {
+    let (id, kind, name, user, channel) = match interaction {
+        Interaction::Command(i) => {
+            let name = format!("/{}", command_name(&i.data));
+            (i.id, "Command", name, i.user.id, i.channel_id)
+        }
+        Interaction::Autocomplete(i) => {
+            let name = format!("/{}", command_name(&i.data));
+            (i.id, "Autocomplete", name, i.user.id, i.channel_id)
+        }
+        Interaction::Component(i) => {
+            let name = custom_id_name(&i.data.custom_id).to_owned();
+            (i.id, "Button", name, i.user.id, i.channel_id)
+        }
+        Interaction::Modal(i) => {
+            let name = custom_id_name(&i.data.custom_id).to_owned();
+            (i.id, "Form", name, i.user.id, i.channel_id)
+        }
+        _ => return,
+    };
+    let age = Timestamp::now().timestamp_millis() - id.created_at().timestamp_millis();
+    tracing::error!(
+        user = user.get(),
+        channel = channel.get(),
+        seconds = age.max(0) as f64 / 1000.0,
+        "{kind} {name} failed: {error:#}"
+    );
+}
+
 pub struct Handler {
     data: Data,
     background_started: Once,
+    failures: Mutex<Option<mpsc::Receiver<Failure>>>,
 }
 
 impl Handler {
-    pub fn new(data: Data) -> Self {
+    pub fn new(data: Data, failures: mpsc::Receiver<Failure>) -> Self {
         Self {
             data,
             background_started: Once::new(),
+            failures: Mutex::new(Some(failures)),
         }
     }
 
     fn start_background_tasks(&self, ctx: &Context) {
+        if let Some(failures) = self.failures.lock().unwrap().take() {
+            crate::failure_log::spawn(ctx.clone(), self.data.clone(), failures);
+        }
         crate::events::spawn_subscriber(ctx.clone(), self.data.clone());
         crate::events::spawn_sync_subscriber(ctx.clone(), self.data.clone());
         commands::blacklist::review::guide::spawn_guide_watcher(ctx.clone(), self.data.clone());
@@ -167,6 +205,7 @@ impl Handler {
             commands::user::unlink::register(),
             commands::user::dashboard::register(),
             commands::user::help::register(),
+            commands::user::bug::register(),
             commands::admin::info::register(),
             commands::user::leaderboard::register(),
             commands::user::wrapped::register(),
@@ -247,6 +286,7 @@ impl Handler {
             "unlink" => commands::user::unlink::run(ctx, command, &self.data).await,
             "dashboard" => commands::user::dashboard::run(ctx, command, &self.data).await,
             "help" => commands::user::help::run(ctx, command, &self.data).await,
+            "bug" => commands::user::bug::run(ctx, command).await,
             "info" => commands::admin::info::run(ctx, command, &self.data).await,
             "leaderboard" => commands::user::leaderboard::run(ctx, command, &self.data).await,
             "wrapped" => commands::user::wrapped::run(ctx, command, &self.data).await,
@@ -483,34 +523,14 @@ impl Handler {
                 commands::blacklist::tag::handle_manage_confirm(ctx, component, &self.data).await
             }
             _ if id.starts_with("mt_addbtn:") => {
-                commands::blacklist::tag::handle_manage_add_button(ctx, component, &self.data).await
-            }
-            _ if id.starts_with("mt_add:") => {
-                commands::blacklist::tag::handle_manage_add_select(ctx, component, &self.data).await
-            }
-            _ if id.starts_with("mt_hide:") => {
-                commands::blacklist::tag::handle_manage_hide(ctx, component, &self.data).await
+                commands::blacklist::tag::handle_manage_add_button(ctx, component).await
             }
             _ if id.starts_with("mt_edit:") => {
                 commands::blacklist::tag::handle_manage_edit_button(ctx, component, &self.data)
                     .await
             }
-            _ if id.starts_with("mt_ereason:") => {
-                commands::blacklist::tag::handle_manage_edit_reason_button(
-                    ctx, component, &self.data,
-                )
-                .await
-            }
-            _ if id.starts_with("mt_etype:") => {
-                commands::blacklist::tag::handle_manage_edit_type_button(ctx, component, &self.data)
-                    .await
-            }
             _ if id.starts_with("mt_etypego:") => {
                 commands::blacklist::tag::handle_manage_edit_type_go(ctx, component, &self.data)
-                    .await
-            }
-            _ if id.starts_with("mt_etypesel:") => {
-                commands::blacklist::tag::handle_manage_edit_type_select(ctx, component, &self.data)
                     .await
             }
             _ if id.starts_with("mt_back:") => {
@@ -729,19 +749,11 @@ impl Handler {
                 commands::blacklist::evidence_attach::handle_search_modal(ctx, modal, &self.data)
                     .await
             }
-            _ if id.starts_with("mt_reason:") => {
-                commands::blacklist::tag::handle_manage_reason_modal(ctx, modal, &self.data).await
+            _ if id.starts_with("mt_addform:") => {
+                commands::blacklist::tag::handle_manage_add_form(ctx, modal, &self.data).await
             }
-            _ if id.starts_with("mt_expiry:") => {
-                commands::blacklist::tag::handle_manage_expiry_modal(ctx, modal, &self.data).await
-            }
-            _ if id.starts_with("mt_ereason_m:") => {
-                commands::blacklist::tag::handle_manage_edit_reason_modal(ctx, modal, &self.data)
-                    .await
-            }
-            _ if id.starts_with("mt_etyper:") => {
-                commands::blacklist::tag::handle_manage_edit_type_modal(ctx, modal, &self.data)
-                    .await
+            _ if id.starts_with("mt_editform:") => {
+                commands::blacklist::tag::handle_manage_edit_form(ctx, modal, &self.data).await
             }
             _ if id.starts_with("manage_register_modal:") => {
                 commands::admin::manage::handle_register_modal(ctx, modal, &self.data).await
@@ -776,7 +788,7 @@ impl Handler {
         };
 
         if let Err(e) = result {
-            tracing::error!("Interaction error: {e}");
+            log_failure(&interaction, &e);
 
             let container = CreateComponent::Container(
                 CreateContainer::new(vec![crate::utils::text(

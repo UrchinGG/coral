@@ -91,7 +91,7 @@ pub async fn reopen_if_idle(ctx: &Context, thread_id: i64) -> ThreadState {
             .edit(&ctx.http, EditThread::new().archived(false))
             .await
     {
-        tracing::warn!("Could not reopen idle evidence thread {thread_id}: {e}");
+        tracing::warn!("Could not reopen idle thread {thread_id}: {e}");
     }
     ThreadState::Open
 }

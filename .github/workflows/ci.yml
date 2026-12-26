@@ -99,7 +99,8 @@ jobs:
   test:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: [self-hosted, linux, coral]
+    # .github/fast-runner.sh sets TEST_RUNNER while the optional fast runner is on.
+    runs-on: ${{ fromJSON(vars.TEST_RUNNER || '["self-hosted","linux","coral"]') }}
     # Tests that need a datastore return early without these, so they would pass without running.
     services:
       postgres:
@@ -119,6 +120,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - run: echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+      - name: Update Rust here too, since the changes job may have run on another host
+        run: .github/rust-toolchain.sh
       - run: echo "CARGO_TARGET_DIR=$BUILDS/$RUNNER_NAME/test" >> "$GITHUB_ENV"
       - name: Point the tests at the datastores and apply the migrations
         env:

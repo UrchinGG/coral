@@ -467,7 +467,7 @@ impl Viewer {
         match event.type_().as_str() {
             "pointerdown" => self.controls.touch_down(id, at, pick),
             "pointermove" => self.controls.touch_move(id, at),
-            "pointerup" | "pointercancel" => self.controls.touch_up(id),
+            "pointerup" | "pointercancel" => self.controls.touch_up(id, pick),
             _ => {}
         }
     }

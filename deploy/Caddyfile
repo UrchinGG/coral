@@ -76,6 +76,11 @@
 }
 
 http://urchin.gg {
+    # Staff connect AI apps to the dashboard here. Only on the live site: previews share its sign-in cookie.
+    @mcp path /mcp /oauth/* /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/mcp /.well-known/oauth-authorization-server
+    handle @mcp {
+        reverse_proxy coral-admin:8080
+    }
     import urchin /srv/web/live/urchin /srv/web/live/starfish
 }
 

@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use blacklist::lookup as lookup_tag;
 use coral_redis::BlacklistEvent;
 use serenity::all::*;
@@ -8,6 +8,7 @@ use database::{
     ReviewRules, ReviewStatus, Tally, Vote, VoteKind,
 };
 
+use super::super::evidence_post::reopen_if_idle;
 use super::publish::{rerender_post, set_forum_tags, thread_link};
 use crate::framework::Data;
 
@@ -79,11 +80,11 @@ pub async fn resolve(
     staff: Option<u64>,
 ) -> Result<Resolution> {
     let repo = ReviewRepository::new(data.db.pool());
+    let _closing = super::post::lock_closing(review_id).await;
     if outcome == Outcome::Accept && lacks_valid_replay(data, review_id).await? {
         return Ok(Resolution::NeedsValidReplay);
     }
-    let votes = repo.active_votes(review_id).await?;
-    let review = match repo
+    let (review, votes) = match repo
         .resolve(
             review_id,
             outcome.status(),
@@ -92,18 +93,23 @@ pub async fn resolve(
         )
         .await
     {
-        Ok(review) => review,
+        Ok(resolved) => resolved,
         Err(ReviewError::WrongStatus(_)) => return Ok(Resolution::AlreadyResolved),
         Err(e) => return Err(anyhow::anyhow!("{e:?}")),
     };
     score(data, &review, &votes, outcome).await;
     announce(ctx, data, &review, outcome.verb(), staff).await;
     let mut awaiting_confirmation = false;
+    let mut applied = Ok(());
     if outcome == Outcome::Accept {
-        apply_tag(data, &review, &votes, staff).await?;
-        awaiting_confirmation = super::staff_ping::ping_if_evidence(ctx, data, &review).await;
+        applied = apply_tag(data, &review, &votes, staff).await;
+        if applied.is_ok() {
+            awaiting_confirmation = super::staff_ping::ping_if_evidence(ctx, data, &review).await;
+        }
     }
     finish(ctx, data, &review, !awaiting_confirmation).await;
+    applied
+        .with_context(|| format!("review {review_id} was accepted but its tag was not added"))?;
     Ok(Resolution::Resolved)
 }
 
@@ -177,6 +183,9 @@ pub async fn close_out(ctx: &Context, data: &Data, review: &Review) {
 }
 
 async fn finish(ctx: &Context, data: &Data, review: &Review, close_thread: bool) {
+    if let Some(thread_id) = review.thread_id {
+        reopen_if_idle(ctx, thread_id).await;
+    }
     rerender_post(ctx, data, review.id).await;
     super::revision::close_requests(ctx, data, review).await;
     super::community::close_prompts(ctx, data, review).await;
@@ -195,6 +204,31 @@ async fn finish(ctx: &Context, data: &Data, review: &Review, close_thread: bool)
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Credits {
+    accurate: Vec<i64>,
+    incorrect: Vec<i64>,
+    bonus: Vec<i64>,
+}
+
+/// Who a resolved review scores. Switching to the winning side counts towards the outcome but earns
+/// nothing, and the staff-settled dispute bonus is only for votes cast before the dispute began.
+fn credits(votes: &[Vote], outcome: Outcome, staff_resolved: bool) -> Credits {
+    let on = |kind: VoteKind| votes.iter().filter(move |v| v.kind == kind);
+    let winners = || on(outcome.winning_kind());
+    let earned = || winners().filter(|v| v.first_kind == v.kind);
+    let incorrect: Vec<i64> = on(outcome.losing_kind()).map(|v| v.voter_id).collect();
+    let settled_dispute = staff_resolved && !incorrect.is_empty();
+    Credits {
+        accurate: earned().map(|v| v.voter_id).collect(),
+        bonus: earned()
+            .filter(|v| settled_dispute && !v.after_dispute)
+            .map(|v| v.voter_id)
+            .collect(),
+        incorrect,
+    }
+}
+
 async fn score(data: &Data, review: &Review, votes: &[Vote], outcome: Outcome) {
     let repo = MemberRepository::new(data.db.pool());
     let submitter = review.submitter_id;
@@ -209,31 +243,25 @@ async fn score(data: &Data, review: &Review, votes: &[Vote], outcome: Outcome) {
         );
     }
 
-    let voters = |kind: VoteKind| -> Vec<i64> {
-        votes
-            .iter()
-            .filter(|v| v.kind == kind)
-            .map(|v| v.voter_id)
-            .collect()
-    };
-    let winners = voters(outcome.winning_kind());
-    let losers = voters(outcome.losing_kind());
-    if let Err(e) = repo.increment_accurate_verdicts(&winners).await {
+    let Credits {
+        accurate,
+        incorrect,
+        bonus,
+    } = credits(votes, outcome, review.staff_resolved);
+    if let Err(e) = repo.increment_accurate_verdicts(&accurate).await {
         tracing::error!(
             "Failed to score accurate verdicts on review {}: {e}",
             review.id
         );
     }
-    if let Err(e) = repo.increment_incorrect_verdicts(&losers).await {
+    if let Err(e) = repo.increment_incorrect_verdicts(&incorrect).await {
         tracing::error!(
             "Failed to score incorrect verdicts on review {}: {e}",
             review.id
         );
     }
-    if review.staff_resolved
-        && !winners.is_empty()
-        && !losers.is_empty()
-        && let Err(e) = repo.increment_bonus_verdicts(&winners).await
+    if !bonus.is_empty()
+        && let Err(e) = repo.increment_bonus_verdicts(&bonus).await
     {
         tracing::error!(
             "Failed to score bonus verdicts on review {}: {e}",
@@ -241,7 +269,7 @@ async fn score(data: &Data, review: &Review, votes: &[Vote], outcome: Outcome) {
         );
     }
 
-    for id in std::iter::once(submitter).chain(winners).chain(losers) {
+    for id in std::iter::once(submitter).chain(accurate).chain(incorrect) {
         crate::utils::standing::refresh_and_sync(data, id as u64).await;
     }
 }
@@ -362,5 +390,57 @@ mod tests {
         assert_eq!(outcome(0, 2), None);
         assert_eq!(outcome(0, 3), Some(Outcome::Reject));
         assert_eq!(outcome(1, 3), None);
+    }
+
+    fn vote(voter_id: i64, first_kind: VoteKind, kind: VoteKind, after_dispute: bool) -> Vote {
+        Vote {
+            id: voter_id,
+            review_id: 1,
+            voter_id,
+            revision: 1,
+            kind,
+            reason: None,
+            disposition: "active".into(),
+            cast_at: Default::default(),
+            first_kind,
+            after_dispute,
+        }
+    }
+
+    #[test]
+    fn switchers_and_late_voters_miss_the_dispute_bonus() {
+        use VoteKind::{Accept, Reject};
+        let votes = [
+            vote(1, Accept, Accept, false),
+            vote(2, Reject, Reject, false),
+            vote(3, Accept, Accept, true),
+            vote(4, Reject, Accept, false),
+        ];
+        assert_eq!(
+            credits(&votes, Outcome::Accept, true),
+            Credits {
+                accurate: vec![1, 3],
+                incorrect: vec![2],
+                bonus: vec![1],
+            }
+        );
+    }
+
+    #[test]
+    fn switching_to_the_losing_side_is_incorrect() {
+        use VoteKind::{Accept, Reject};
+        let votes = [
+            vote(1, Accept, Accept, false),
+            vote(2, Accept, Reject, false),
+        ];
+        assert_eq!(credits(&votes, Outcome::Accept, true).incorrect, vec![2]);
+    }
+
+    #[test]
+    fn agreement_earns_no_bonus() {
+        let votes = [vote(1, VoteKind::Accept, VoteKind::Accept, false)];
+        let scored = credits(&votes, Outcome::Accept, true);
+        assert_eq!(scored.accurate, vec![1]);
+        assert!(scored.bonus.is_empty());
     }
 }

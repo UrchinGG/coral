@@ -2094,6 +2094,21 @@ button.table-row:hover:not(.head),
   border-top: 1px solid #3f4147;
 }
 
+.dg-fold {
+  padding: 8px 0;
+  border-block: 1px solid #3f4147;
+
+  & + & {
+    border-top: 0;
+  }
+
+  & summary {
+    color: #f2f3f5;
+    font-weight: 600;
+    cursor: pointer;
+  }
+}
+
 .dmsg-button {
   align-self: flex-start;
   margin-top: 10px;

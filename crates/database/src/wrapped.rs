@@ -110,20 +110,22 @@ fn scored_votes_sql(bonus_weight: i64) -> String {
     format!(
         "WITH v AS (
              SELECT rv.voter_id, r.id AS review_id, r.resolved_at, r.staff_resolved,
-                    rv.kind = CASE r.status WHEN 'accepted' THEN 'accept' ELSE 'reject' END AS correct,
-                    rv.kind = CASE r.status WHEN 'accepted' THEN 'reject' ELSE 'accept' END AS wrong
+                    rv.kind = CASE r.status WHEN 'accepted' THEN 'accept' ELSE 'reject' END
+                        AND COALESCE(rv.first_kind, rv.kind) = rv.kind AS correct,
+                    rv.kind = CASE r.status WHEN 'accepted' THEN 'reject' ELSE 'accept' END AS wrong,
+                    rv.after_dispute
              FROM review_vote rv JOIN review r ON r.id = rv.review_id
              WHERE rv.disposition = 'active' AND r.status IN ('accepted', 'rejected')
                AND r.resolved_at IS NOT NULL
          ),
          split AS (
-             SELECT review_id, bool_or(correct) AND bool_or(wrong) AS split
+             SELECT review_id, bool_or(wrong) AS split
              FROM v GROUP BY review_id
          ),
          scored AS (
              SELECT v.voter_id, v.resolved_at, v.correct, v.wrong, v.review_id,
                     CASE WHEN NOT v.correct THEN 0
-                         WHEN v.staff_resolved AND s.split THEN 1 + {bonus_weight}
+                         WHEN v.staff_resolved AND s.split AND NOT v.after_dispute THEN 1 + {bonus_weight}
                          ELSE 1 END AS points
              FROM v JOIN split s USING (review_id)
          )"
@@ -1073,6 +1075,77 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reached.trusted_at, Some(at("2026-06-02T12:00:00Z")));
+    }
+
+    #[tokio::test]
+    async fn switched_and_late_votes_score_as_the_bot_scores_them() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let base = unique(965_000_000_000_000_000);
+        let (steady, wrong, switched, late) = (base, base + 1, base + 2, base + 3);
+        let resolved = "2026-06-02T12:00:00Z";
+        let id = review(
+            &pool,
+            base + 9,
+            "accepted",
+            "2026-06-01T00:00:00Z",
+            Some(resolved),
+        )
+        .await;
+        sqlx::query("UPDATE review SET staff_resolved = TRUE WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (voter, kind, first, after_dispute) in [
+            (steady, "accept", "accept", false),
+            (wrong, "reject", "reject", false),
+            (switched, "accept", "reject", false),
+            (late, "accept", "accept", true),
+        ] {
+            vote(&pool, id, voter, kind, "active", "2026-06-01T10:00:00Z").await;
+            sqlx::query(
+                "UPDATE review_vote SET first_kind = $3, after_dispute = $4
+                 WHERE review_id = $1 AND voter_id = $2",
+            )
+            .bind(id)
+            .bind(voter)
+            .bind(first)
+            .bind(after_dispute)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let repo = WrappedRepository::new(&pool);
+        let year = YearWindow::year(2026);
+        let counts = async |voter| {
+            let stats = repo
+                .reviews(voter, year, &ReviewRules::DEFAULT)
+                .await
+                .unwrap();
+            (stats.correct, stats.incorrect)
+        };
+        assert_eq!(counts(steady).await, (1, 0));
+        assert_eq!(counts(wrong).await, (0, 1));
+        assert_eq!(counts(switched).await, (0, 0));
+        assert_eq!(counts(late).await, (1, 0));
+
+        // Two correct votes' worth is only reachable from this one review with the dispute bonus.
+        let rules = ReviewRules {
+            tag_grant_correct: 2,
+            ..ReviewRules::DEFAULT
+        };
+        let trusted = async |voter| {
+            repo.standing_reached(voter, year, &rules)
+                .await
+                .unwrap()
+                .trusted_at
+        };
+        assert_eq!(trusted(steady).await, Some(at(resolved)));
+        assert_eq!(trusted(switched).await, None);
+        assert_eq!(trusted(late).await, None);
     }
 
     #[tokio::test]

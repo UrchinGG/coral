@@ -9,7 +9,7 @@ use serenity::all::*;
 use crate::framework::Data;
 use crate::utils::format_uuid_dashed;
 
-const TICKET_URL: &str = "https://discord.com/channels/1339318572069158962/1563910345532113027";
+pub const TICKET_URL: &str = "https://discord.com/channels/1339318572069158962/1563910345532113027";
 
 /// Grace period so a tag removed shortly after being added never reaches the player.
 const NOTICE_DELAY: Duration = Duration::from_secs(5 * 60);
@@ -263,7 +263,7 @@ pub(crate) async fn send_dm(ctx: &Context, user_id: UserId, content: &str) -> bo
     let channel = match user_id.create_dm_channel(&ctx.http).await {
         Ok(channel) => channel,
         Err(e) => {
-            tracing::warn!("Could not open DM channel with {user_id}: {e}");
+            tracing::info!("Could not open DM channel with {user_id}: {e}");
             return false;
         }
     };
@@ -278,7 +278,7 @@ pub(crate) async fn send_dm(ctx: &Context, user_id: UserId, content: &str) -> bo
     {
         Ok(_) => true,
         Err(e) => {
-            tracing::warn!("Could not send DM to {user_id}: {e}");
+            tracing::info!("Could not send DM to {user_id}: {e}");
             false
         }
     }

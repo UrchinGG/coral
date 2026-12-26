@@ -2,7 +2,10 @@ use anyhow::{Result, anyhow};
 use serde_json::json;
 use serenity::all::*;
 
-use database::{DeveloperKeyRepository, MemberRepository, StrikeRepository, permissions};
+use database::{
+    DeveloperKey, DeveloperKeyRepository, Member, MemberRepository, ReviewRules, Strike,
+    StrikeRepository, permissions,
+};
 
 use crate::api::{ApiError, LinkProof, LinkRefusal};
 use crate::{
@@ -10,7 +13,10 @@ use crate::{
     commands::blacklist::channel,
     framework::{AccessRank, AccessRankExt, Data},
     interact,
-    utils::{format_number, generate_api_key, resolve_username, separator, standing_view, text},
+    utils::{
+        collapsible, format_number, generate_api_key, item_row, item_text, resolve_username,
+        separator, standing_view, text,
+    },
 };
 
 const NEW_DEV_KEY_LABEL: &str = "Developer Key";
@@ -56,7 +62,7 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, data: &Data) -> Re
         })
         .ok_or_else(|| anyhow!("Missing user"))?;
 
-    let components = build_main_view(data, invoker_id, invoker_rank, target_id).await;
+    let components = build_main_view(data, invoker_id, invoker_rank, target_id, None).await;
     command
         .create_response(
             &ctx.http,
@@ -70,366 +76,414 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, data: &Data) -> Re
     Ok(())
 }
 
+/// The folded sections, so a redraw can keep the one whose button was pressed open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Section {
+    PersonalKey,
+    DeveloperKey,
+    Standing,
+    Strikes,
+    License,
+    Sync,
+}
+
+struct Panel {
+    target_id: u64,
+    invoker_id: u64,
+    invoker_rank: AccessRank,
+    target_rank: AccessRank,
+    member: Option<MemberPanel>,
+    license_status: Option<String>,
+}
+
+struct MemberPanel {
+    member: Member,
+    username: Option<String>,
+    dev_key: Option<DeveloperKey>,
+    active_tags: i64,
+    rules: ReviewRules,
+    strikes: Vec<Strike>,
+}
+
 pub(crate) async fn build_main_view(
     data: &Data,
     invoker_id: u64,
     invoker_rank: AccessRank,
     target_id: u64,
+    open: Option<Section>,
 ) -> Vec<CreateComponent<'static>> {
-    let repo = MemberRepository::new(data.db.pool());
-    let target = repo
+    load_panel(data, invoker_id, invoker_rank, target_id)
+        .await
+        .view(open)
+}
+
+async fn load_panel(
+    data: &Data,
+    invoker_id: u64,
+    invoker_rank: AccessRank,
+    target_id: u64,
+) -> Panel {
+    let pool = data.db.pool();
+    let target = MemberRepository::new(pool)
         .get_by_discord_id(target_id as i64)
         .await
         .ok()
         .flatten();
     let target_rank = AccessRank::of(data, target_id, target.as_ref());
-    let can_modify = invoker_rank > target_rank || invoker_rank >= AccessRank::Owner;
+    let owner = invoker_rank >= AccessRank::Owner;
+    let member = match target {
+        Some(member) => Some(MemberPanel {
+            username: match &member.uuid {
+                Some(uuid) => resolve_username(uuid, data).await,
+                None => None,
+            },
+            dev_key: if owner {
+                DeveloperKeyRepository::new(pool)
+                    .get_by_member_id(member.id)
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            },
+            active_tags: database::BlacklistRepository::new(pool)
+                .tag_outcomes(member.discord_id, None)
+                .await
+                .map(|o| o.active)
+                .unwrap_or(0),
+            rules: crate::utils::standing::display_rules(data).await,
+            strikes: StrikeRepository::new(pool)
+                .list_for_member(member.discord_id)
+                .await
+                .unwrap_or_default(),
+            member,
+        }),
+        None => None,
+    };
+    let license_status = if owner {
+        database::starfish::StarfishRepository::new(pool)
+            .get_user_by_discord_id(target_id as i64)
+            .await
+            .ok()
+            .flatten()
+            .map(|user| user.license_status)
+    } else {
+        None
+    };
+    Panel {
+        target_id,
+        invoker_id,
+        invoker_rank,
+        target_rank,
+        member,
+        license_status,
+    }
+}
 
-    let mut parts: Vec<CreateContainerComponent> =
-        vec![text(format!("## User Management — <@{target_id}>"))];
-    match &target {
-        Some(m) => {
-            parts.push(separator());
-            match &m.uuid {
-                Some(uuid) => {
-                    let username = resolve_username(uuid, data).await;
-                    let name = username.as_deref().unwrap_or(uuid);
-                    parts.push(text(format!("### Account\n**{name}**\n-# {uuid}")));
-                }
-                None => parts.push(text("### Account\nNo account linked")),
-            }
-            let mut account_buttons = vec![
-                CreateButton::new(format!("manage_accounts:{target_id}"))
-                    .label("Accounts")
-                    .style(ButtonStyle::Secondary)
-                    .disabled(!can_modify),
-            ];
-            if invoker_rank >= AccessRank::Owner {
-                account_buttons.push(transfer_button(target_id));
-            }
-            parts.push(CreateContainerComponent::ActionRow(
-                CreateActionRow::buttons(account_buttons),
-            ));
-        }
-        None => {
-            parts.push(separator());
-            parts.push(CreateContainerComponent::Section(CreateSection::new(
-                vec![interact::section_text("### Account\nNot registered")],
-                CreateSectionAccessory::Button(
-                    CreateButton::new(format!("manage_register:{target_id}"))
-                        .label("Register")
-                        .style(ButtonStyle::Primary)
-                        .disabled(!can_modify),
-                ),
-            )));
-            if invoker_rank >= AccessRank::Owner {
-                parts.push(CreateContainerComponent::ActionRow(
-                    CreateActionRow::buttons(vec![transfer_button(target_id)]),
-                ));
-            }
-        }
+impl Panel {
+    fn owner(&self) -> bool {
+        self.invoker_rank >= AccessRank::Owner
     }
 
-    if let Some(m) = &target {
-        parts.push(separator());
+    fn can_modify(&self) -> bool {
+        self.owner() || self.invoker_rank > self.target_rank
+    }
 
-        let options = access_level_options(invoker_rank, target_rank);
-        let disabled = !can_modify || options.is_empty();
-        let menu_options = if options.is_empty() {
-            vec![CreateSelectMenuOption::new(target_rank.label(), "noop")]
+    fn button(
+        &self,
+        action: &str,
+        label: &'static str,
+        style: ButtonStyle,
+    ) -> CreateButton<'static> {
+        CreateButton::new(self.id(action)).label(label).style(style)
+    }
+
+    fn id(&self, action: &str) -> String {
+        format!("manage_{action}:{}", self.target_id)
+    }
+
+    fn view(&self, open: Option<Section>) -> Vec<CreateComponent<'static>> {
+        let mut parts = vec![
+            text(format!("## User Management — <@{}>", self.target_id)),
+            self.account_section(),
+        ];
+        if self.owner() {
+            parts.push(CreateContainerComponent::ActionRow(
+                CreateActionRow::buttons(vec![self.button(
+                    "transfer",
+                    "Transfer Data",
+                    ButtonStyle::Secondary,
+                )]),
+            ));
+        }
+        if self.member.is_some() {
+            parts.push(CreateContainerComponent::ActionRow(
+                CreateActionRow::SelectMenu(self.access_select()),
+            ));
+        }
+        let items: Vec<CreateCollapsibleItem> = self
+            .sections()
+            .into_iter()
+            .map(|(section, item)| item.expanded(open == Some(section)))
+            .collect();
+        if !items.is_empty() {
+            parts.push(collapsible(items));
+        }
+        vec![CreateComponent::Container(CreateContainer::new(parts))]
+    }
+
+    fn account_section(&self) -> CreateContainerComponent<'static> {
+        let (body, button) = match &self.member {
+            Some(MemberPanel {
+                member, username, ..
+            }) => {
+                let account = match &member.uuid {
+                    Some(uuid) => {
+                        format!("**{}**\n-# {uuid}", username.as_deref().unwrap_or(uuid))
+                    }
+                    None => "No account linked".to_string(),
+                };
+                let body = format!(
+                    "### Account\n{account}\n-# {} · Registered <t:{}:D>",
+                    self.target_rank.label(),
+                    member.join_date.timestamp()
+                );
+                let button = self.button("accounts", "Accounts", ButtonStyle::Secondary);
+                (body, button)
+            }
+            None => (
+                "### Account\nNot registered".to_string(),
+                self.button("register", "Register", ButtonStyle::Primary),
+            ),
+        };
+        CreateContainerComponent::Section(CreateSection::new(
+            vec![interact::section_text(&body)],
+            CreateSectionAccessory::Button(button.disabled(!self.can_modify())),
+        ))
+    }
+
+    fn access_select(&self) -> CreateSelectMenu<'static> {
+        let options = access_level_options(self.invoker_rank, self.target_rank);
+        let disabled = !self.can_modify() || options.is_empty();
+        let options = if options.is_empty() {
+            vec![CreateSelectMenuOption::new(
+                self.target_rank.label(),
+                "noop",
+            )]
         } else {
             options
         };
-        parts.push(CreateContainerComponent::ActionRow(
-            CreateActionRow::SelectMenu(
-                CreateSelectMenu::new(
-                    format!("manage_access_select:{target_id}"),
-                    CreateSelectMenuKind::String {
-                        options: menu_options.into(),
-                    },
-                )
-                .placeholder(target_rank.label())
-                .disabled(disabled),
-            ),
-        ));
+        CreateSelectMenu::new(
+            self.id("access_select"),
+            CreateSelectMenuKind::String {
+                options: options.into(),
+            },
+        )
+        .placeholder(self.target_rank.label())
+        .disabled(disabled)
+    }
 
-        parts.push(separator());
+    fn sections(&self) -> Vec<(Section, CreateCollapsibleItem<'static>)> {
+        let mut items = Vec::new();
+        if let Some(panel) = &self.member {
+            items.push((Section::PersonalKey, self.personal_key(&panel.member)));
+            if self.owner() {
+                items.push((
+                    Section::DeveloperKey,
+                    self.developer_key(panel.dev_key.as_ref()),
+                ));
+            }
+            items.push((Section::Standing, self.standing(panel)));
+            items.push((
+                Section::Strikes,
+                super::strike_list::summary_item(self.target_id, &panel.strikes),
+            ));
+        }
+        if self.owner() {
+            items.push((Section::License, self.license()));
+            if let Some(panel) = &self.member {
+                items.push((Section::Sync, self.sync_settings(&panel.member)));
+            }
+        }
+        items
+    }
 
-        let status = if m.key_locked {
+    fn personal_key(&self, member: &Member) -> CreateCollapsibleItem<'static> {
+        let status = if member.key_locked {
             "Locked"
-        } else if m.api_key.is_some() {
+        } else if member.api_key.is_some() {
             "Active"
         } else {
             "None"
         };
-        parts.push(text(format!(
-            "### Personal Key\n{status}\n-# {} requests · Registered since <t:{}:D>",
-            format_number(m.request_count as u64),
-            m.join_date.timestamp()
-        )));
-
-        let mut key_buttons = vec![];
-
-        if invoker_rank >= AccessRank::Owner && m.api_key.is_some() {
-            key_buttons.push(
-                CreateButton::new(format!("manage_show_key:{target_id}"))
-                    .label("Show Key")
-                    .style(ButtonStyle::Secondary),
-            );
+        let mut buttons = Vec::new();
+        if self.owner() && member.api_key.is_some() {
+            buttons.push(self.button("show_key", "Show Key", ButtonStyle::Secondary));
         }
-
-        key_buttons.push(if m.key_locked {
-            CreateButton::new(format!("manage_unlock:{target_id}"))
-                .label("Unlock")
-                .style(ButtonStyle::Success)
-                .disabled(!can_modify)
+        let lock = if member.key_locked {
+            self.button("unlock", "Unlock", ButtonStyle::Success)
         } else {
-            CreateButton::new(format!("manage_lock:{target_id}"))
-                .label("Lock")
-                .style(ButtonStyle::Danger)
-                .disabled(!can_modify)
-        });
-
-        if invoker_rank >= AccessRank::Helper && can_modify {
-            let (label, style) = if m.tagging_disabled {
-                ("Enable Tagging", ButtonStyle::Success)
-            } else {
-                ("Disable Tagging", ButtonStyle::Danger)
-            };
-            key_buttons.push(
-                CreateButton::new(format!("manage_toggle_tagging:{target_id}"))
-                    .label(label)
-                    .style(style),
-            );
-        }
-
-        parts.push(CreateContainerComponent::ActionRow(
-            CreateActionRow::buttons(key_buttons),
-        ));
-        parts.push(separator());
-
-        let dev_key = if invoker_rank >= AccessRank::Owner {
-            DeveloperKeyRepository::new(data.db.pool())
-                .get_by_member_id(m.id)
-                .await
-                .ok()
-                .flatten()
-        } else {
-            None
+            self.button("lock", "Lock", ButtonStyle::Danger)
         };
-
-        match dev_key {
-            Some(dk) => {
-                let status = if dk.locked { "Locked" } else { "Active" };
-                let perm_labels: Vec<&str> = permissions::ALL
-                    .iter()
-                    .filter(|&&p| dk.permissions & p != 0)
-                    .map(|&p| permissions::label(p))
-                    .collect();
-                let perm_display = if perm_labels.is_empty() {
-                    "None".into()
-                } else {
-                    perm_labels.join(", ")
-                };
-
-                parts.push(text(format!(
-                    "### Developer Key\n{status}\n-# {} requests · {} req/5min · {perm_display}",
-                    format_number(dk.request_count as u64),
-                    format_number(dk.rate_limit as u64),
-                )));
-
-                let mut dev_buttons = vec![
-                    CreateButton::new(format!("manage_show_dev_key:{target_id}"))
-                        .label("Show Key")
-                        .style(ButtonStyle::Secondary),
-                ];
-
-                if can_modify {
-                    let lock_button = if dk.locked {
-                        CreateButton::new(format!("manage_unlock_dev:{target_id}"))
-                            .label("Unlock")
-                            .style(ButtonStyle::Success)
-                    } else {
-                        CreateButton::new(format!("manage_lock_dev:{target_id}"))
-                            .label("Lock")
-                            .style(ButtonStyle::Danger)
-                    };
-                    dev_buttons.push(lock_button);
-                    dev_buttons.push(
-                        CreateButton::new(format!("manage_delete_dev:{target_id}"))
-                            .label("Delete")
-                            .style(ButtonStyle::Danger),
-                    );
-                    dev_buttons.push(
-                        CreateButton::new(format!("manage_dev_rate_limit:{target_id}"))
-                            .label("Rate Limit")
-                            .style(ButtonStyle::Secondary),
-                    );
-                }
-                parts.push(CreateContainerComponent::ActionRow(
-                    CreateActionRow::buttons(dev_buttons),
-                ));
-
-                let perm_options: Vec<_> = permissions::ALL
-                    .iter()
-                    .map(|&p| {
-                        CreateSelectMenuOption::new(permissions::label(p), p.to_string())
-                            .default_selection(dk.permissions & p != 0)
-                    })
-                    .collect();
-
-                parts.push(CreateContainerComponent::ActionRow(
-                    CreateActionRow::SelectMenu(
-                        CreateSelectMenu::new(
-                            format!("manage_dev_perms:{target_id}"),
-                            CreateSelectMenuKind::String {
-                                options: perm_options.into(),
-                            },
-                        )
-                        .placeholder("Permissions")
-                        .max_values(permissions::ALL.len() as u8)
-                        .min_values(0)
-                        .disabled(!can_modify),
-                    ),
-                ));
-            }
-            None => {
-                parts.push(text("### Developer Key\nNone"));
-                parts.push(CreateContainerComponent::ActionRow(
-                    CreateActionRow::buttons(vec![
-                        CreateButton::new(format!("manage_create_dev:{target_id}"))
-                            .label("Create Dev Key")
-                            .style(ButtonStyle::Primary)
-                            .disabled(invoker_rank < AccessRank::Owner),
-                    ]),
-                ));
-            }
-        }
-        parts.push(separator());
-
-        let active_tags = database::BlacklistRepository::new(data.db.pool())
-            .tag_outcomes(m.discord_id, None)
-            .await
-            .map(|o| o.active)
-            .unwrap_or(0);
-        let rules = crate::utils::standing::display_rules(data).await;
-        parts.push(standing_view::standing_section(m, target_rank, &rules));
-        parts.push(standing_view::record_section(m, active_tags));
-
-        if invoker_rank >= AccessRank::Admin {
-            parts.push(CreateContainerComponent::ActionRow(
-                CreateActionRow::buttons(vec![
-                    CreateButton::new(format!("manage_reviews:{target_id}"))
-                        .label("Tag Reviews")
-                        .style(ButtonStyle::Secondary)
-                        .disabled(!super::review_scores::can_correct(
-                            invoker_id,
-                            invoker_rank,
-                            target_id,
-                            target_rank,
-                        )),
-                ]),
-            ));
-        }
-
-        parts.push(separator());
-        let strikes = StrikeRepository::new(data.db.pool())
-            .list_for_member(m.discord_id)
-            .await
-            .unwrap_or_default();
-        parts.push(super::strike_list::summary_section(target_id, &strikes));
-
-        if invoker_rank >= AccessRank::Owner {
-            let pause_name_updates = m
-                .config
-                .get("pause_name_updates")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-
-            parts.push(separator());
-            parts.push(text(format!(
-                "### Sync Settings\nDisplay name updates: **{}**",
-                if pause_name_updates {
-                    "Paused"
-                } else {
-                    "Active"
-                }
-            )));
-            parts.push(CreateContainerComponent::ActionRow(
-                CreateActionRow::buttons(vec![
-                    CreateButton::new(format!("manage_toggle_name_updates:{target_id}"))
-                        .label(if pause_name_updates {
-                            "Resume Updates"
-                        } else {
-                            "Pause Updates"
-                        })
-                        .style(if pause_name_updates {
-                            ButtonStyle::Success
-                        } else {
-                            ButtonStyle::Danger
-                        }),
-                ]),
-            ));
-        }
+        buttons.push(lock.disabled(!self.can_modify()));
+        CreateCollapsibleItem::new(
+            "Personal Key",
+            vec![
+                item_text(format!(
+                    "-# {} requests",
+                    format_number(member.request_count as u64)
+                )),
+                item_row(CreateActionRow::buttons(buttons)),
+            ],
+        )
+        .description(status)
     }
 
-    if invoker_rank >= AccessRank::Owner {
-        let sf_repo = database::starfish::StarfishRepository::new(data.db.pool());
-        let sf_user = sf_repo
-            .get_user_by_discord_id(target_id as i64)
-            .await
-            .ok()
-            .flatten();
-
-        parts.push(separator());
-        match &sf_user {
-            Some(u) => {
-                let status_label = match u.license_status.as_str() {
-                    LICENSE_ACTIVE => "Active",
-                    _ => "Inactive",
-                };
-                parts.push(text(format!(
-                    "### Starfish License\nStatus: **{status_label}**"
-                )));
-
-                let mut buttons = Vec::new();
-                if u.license_status == LICENSE_ACTIVE {
-                    buttons.push(
-                        CreateButton::new(format!("manage_sf_revoke:{target_id}"))
-                            .label("Revoke License")
-                            .style(ButtonStyle::Danger),
-                    );
-                } else {
-                    buttons.push(
-                        CreateButton::new(format!("manage_sf_grant:{target_id}"))
-                            .label("Grant License")
-                            .style(ButtonStyle::Success),
-                    );
-                }
-                parts.push(CreateContainerComponent::ActionRow(
-                    CreateActionRow::buttons(buttons),
-                ));
-            }
-            None => {
-                parts.push(text("### Starfish License\n-# No Starfish account"));
-                parts.push(CreateContainerComponent::ActionRow(
-                    CreateActionRow::buttons(vec![
-                        CreateButton::new(format!("manage_sf_grant:{target_id}"))
-                            .label("Grant License")
-                            .style(ButtonStyle::Success),
-                    ]),
-                ));
-            }
-        }
+    fn developer_key(&self, key: Option<&DeveloperKey>) -> CreateCollapsibleItem<'static> {
+        let Some(key) = key else {
+            let create = self.button("create_dev", "Create Dev Key", ButtonStyle::Primary);
+            return CreateCollapsibleItem::new(
+                "Developer Key",
+                vec![item_row(CreateActionRow::buttons(vec![create]))],
+            )
+            .description("None");
+        };
+        let granted: Vec<&str> = permissions::ALL
+            .iter()
+            .filter(|&&p| key.permissions & p != 0)
+            .map(|&p| permissions::label(p))
+            .collect();
+        let granted = if granted.is_empty() {
+            "None".to_string()
+        } else {
+            granted.join(", ")
+        };
+        let lock = if key.locked {
+            CreateMenuActionItem::new("Unlock key", self.id("unlock_dev"))
+        } else {
+            CreateMenuActionItem::new("Lock key", self.id("lock_dev"))
+                .style(MenuActionItemStyle::Danger)
+        };
+        let delete = CreateMenuActionItem::new("Delete key", self.id("delete_dev"))
+            .style(MenuActionItemStyle::Danger);
+        let options: Vec<CreateSelectMenuOption> = permissions::ALL
+            .iter()
+            .map(|&p| {
+                CreateSelectMenuOption::new(permissions::label(p), p.to_string())
+                    .default_selection(key.permissions & p != 0)
+            })
+            .collect();
+        CreateCollapsibleItem::new(
+            "Developer Key",
+            vec![
+                item_text(format!(
+                    "-# {} requests · {} req/5min · {granted}",
+                    format_number(key.request_count as u64),
+                    format_number(key.rate_limit as u64),
+                )),
+                item_row(CreateActionRow::buttons_with_overflow(
+                    vec![
+                        self.button("show_dev_key", "Show Key", ButtonStyle::Secondary),
+                        self.button("dev_rate_limit", "Rate Limit", ButtonStyle::Secondary),
+                    ],
+                    careful(vec![lock, delete]),
+                )),
+                item_row(CreateActionRow::SelectMenu(
+                    CreateSelectMenu::new(
+                        self.id("dev_perms"),
+                        CreateSelectMenuKind::String {
+                            options: options.into(),
+                        },
+                    )
+                    .placeholder("Permissions")
+                    .max_values(permissions::ALL.len() as u8)
+                    .min_values(0),
+                )),
+            ],
+        )
+        .description(if key.locked { "Locked" } else { "Active" })
     }
 
-    vec![CreateComponent::Container(CreateContainer::new(parts))]
+    fn standing(&self, panel: &MemberPanel) -> CreateCollapsibleItem<'static> {
+        let mut buttons = Vec::new();
+        if self.invoker_rank >= AccessRank::Admin {
+            buttons.push(
+                self.button("reviews", "Tag Reviews", ButtonStyle::Secondary)
+                    .disabled(!super::review_scores::can_correct(
+                        self.invoker_id,
+                        self.invoker_rank,
+                        self.target_id,
+                        self.target_rank,
+                    )),
+            );
+        }
+        if self.invoker_rank >= AccessRank::Helper && self.can_modify() {
+            buttons.push(if panel.member.tagging_disabled {
+                self.button("toggle_tagging", "Enable Tagging", ButtonStyle::Success)
+            } else {
+                self.button("toggle_tagging", "Disable Tagging", ButtonStyle::Danger)
+            });
+        }
+        standing_view::managed_standing_item(
+            &panel.member,
+            panel.active_tags,
+            self.target_rank,
+            &panel.rules,
+            buttons,
+        )
+    }
+
+    fn license(&self) -> CreateCollapsibleItem<'static> {
+        let status = match self.license_status.as_deref() {
+            Some(LICENSE_ACTIVE) => "Active",
+            Some(_) => "Inactive",
+            None => "No Starfish account",
+        };
+        let row = if status == "Active" {
+            let revoke = CreateMenuActionItem::new("Revoke license", self.id("sf_revoke"))
+                .style(MenuActionItemStyle::Danger);
+            CreateActionRow::buttons_with_overflow(vec![], careful(vec![revoke]))
+        } else {
+            CreateActionRow::buttons(vec![self.button(
+                "sf_grant",
+                "Grant License",
+                ButtonStyle::Success,
+            )])
+        };
+        CreateCollapsibleItem::new("Starfish License", vec![item_row(row)]).description(status)
+    }
+
+    fn sync_settings(&self, member: &Member) -> CreateCollapsibleItem<'static> {
+        let paused = member
+            .config
+            .get("pause_name_updates")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let (status, toggle) = if paused {
+            (
+                "Display name updates paused",
+                self.button(
+                    "toggle_name_updates",
+                    "Resume Updates",
+                    ButtonStyle::Success,
+                ),
+            )
+        } else {
+            (
+                "Display name updates active",
+                self.button("toggle_name_updates", "Pause Updates", ButtonStyle::Danger),
+            )
+        };
+        CreateCollapsibleItem::new(
+            "Sync Settings",
+            vec![item_row(CreateActionRow::buttons(vec![toggle]))],
+        )
+        .description(status)
+    }
 }
 
-fn transfer_button(target_id: u64) -> CreateButton<'static> {
-    CreateButton::new(format!("manage_transfer:{target_id}"))
-        .label("Transfer Data")
-        .style(ButtonStyle::Secondary)
+fn careful(items: Vec<CreateMenuActionItem<'static>>) -> CreateOverflowMenu<'static> {
+    CreateOverflowMenu::new(vec![CreateOverflowMenuGroup::new(items).label("Careful")])
 }
 
 fn access_level_options(
@@ -476,11 +530,12 @@ async fn refresh_main(
     data: &Data,
     invoker_rank: AccessRank,
     target_id: u64,
+    open: Option<Section>,
 ) -> Result<()> {
     interact::update_message(
         ctx,
         component,
-        build_main_view(data, component.user.id.get(), invoker_rank, target_id).await,
+        build_main_view(data, component.user.id.get(), invoker_rank, target_id, open).await,
     )
     .await
 }
@@ -495,7 +550,7 @@ async fn refresh_main_from_modal(
     interact::update_modal(
         ctx,
         modal,
-        build_main_view(data, modal.user.id.get(), invoker_rank, target_id).await,
+        build_main_view(data, modal.user.id.get(), invoker_rank, target_id, None).await,
     )
     .await
 }
@@ -589,7 +644,7 @@ pub async fn handle_access_select(
     )
     .await;
     channel::post_access_changed(ctx, data, target_id, target_rank, new_rank, invoker_id).await;
-    refresh_main(ctx, component, data, invoker_rank, target_id).await
+    refresh_main(ctx, component, data, invoker_rank, target_id, None).await
 }
 
 pub async fn handle_lock_button(
@@ -612,7 +667,15 @@ pub async fn handle_lock_button(
         .await?;
     audit::record(data, invoker_id, "lock_member", target_id, json!({})).await;
     channel::post_key_locked(ctx, data, target_id, invoker_id).await;
-    refresh_main(ctx, component, data, invoker_rank, target_id).await
+    refresh_main(
+        ctx,
+        component,
+        data,
+        invoker_rank,
+        target_id,
+        Some(Section::PersonalKey),
+    )
+    .await
 }
 
 pub async fn handle_unlock_button(
@@ -635,7 +698,15 @@ pub async fn handle_unlock_button(
         .await?;
     audit::record(data, invoker_id, "unlock_member", target_id, json!({})).await;
     channel::post_key_unlocked(ctx, data, target_id, invoker_id).await;
-    refresh_main(ctx, component, data, invoker_rank, target_id).await
+    refresh_main(
+        ctx,
+        component,
+        data,
+        invoker_rank,
+        target_id,
+        Some(Section::PersonalKey),
+    )
+    .await
 }
 
 pub async fn handle_register_button(
@@ -760,7 +831,7 @@ pub async fn handle_force_link(
         Err(error) if error.link_refusal() == Some(LinkRefusal::AlreadyLinked) => {}
         Err(error) => return Err(error.into()),
     }
-    refresh_main(ctx, component, data, invoker_rank, target_id).await
+    refresh_main(ctx, component, data, invoker_rank, target_id, None).await
 }
 
 pub async fn handle_toggle_tagging(
@@ -798,7 +869,15 @@ pub async fn handle_toggle_tagging(
     )
     .await;
     channel::post_tagging_toggled(ctx, data, target_id, new_state, invoker_id).await;
-    refresh_main(ctx, component, data, invoker_rank, target_id).await
+    refresh_main(
+        ctx,
+        component,
+        data,
+        invoker_rank,
+        target_id,
+        Some(Section::Standing),
+    )
+    .await
 }
 
 pub async fn handle_create_dev_key(
@@ -840,7 +919,15 @@ pub async fn handle_create_dev_key(
         }),
     )
     .await;
-    refresh_main(ctx, component, data, invoker_rank, target_id).await
+    refresh_main(
+        ctx,
+        component,
+        data,
+        invoker_rank,
+        target_id,
+        Some(Section::DeveloperKey),
+    )
+    .await
 }
 
 pub async fn handle_lock_dev_key(
@@ -870,7 +957,15 @@ pub async fn handle_lock_dev_key(
         json!({"locked": true}),
     )
     .await;
-    refresh_main(ctx, component, data, invoker_rank, target_id).await
+    refresh_main(
+        ctx,
+        component,
+        data,
+        invoker_rank,
+        target_id,
+        Some(Section::DeveloperKey),
+    )
+    .await
 }
 
 pub async fn handle_unlock_dev_key(
@@ -900,7 +995,15 @@ pub async fn handle_unlock_dev_key(
         json!({"locked": false}),
     )
     .await;
-    refresh_main(ctx, component, data, invoker_rank, target_id).await
+    refresh_main(
+        ctx,
+        component,
+        data,
+        invoker_rank,
+        target_id,
+        Some(Section::DeveloperKey),
+    )
+    .await
 }
 
 pub async fn handle_delete_dev_key(
@@ -923,7 +1026,15 @@ pub async fn handle_delete_dev_key(
         .delete(m.id)
         .await?;
     audit::record(data, invoker_id, "delete_dev_key", target_id, json!({})).await;
-    refresh_main(ctx, component, data, invoker_rank, target_id).await
+    refresh_main(
+        ctx,
+        component,
+        data,
+        invoker_rank,
+        target_id,
+        Some(Section::DeveloperKey),
+    )
+    .await
 }
 
 pub async fn handle_dev_rate_limit_button(
@@ -1005,7 +1116,14 @@ pub async fn handle_dev_rate_limit_modal(
     )
     .await;
 
-    let components = build_main_view(data, invoker_id, invoker_rank, target_id).await;
+    let components = build_main_view(
+        data,
+        invoker_id,
+        invoker_rank,
+        target_id,
+        Some(Section::DeveloperKey),
+    )
+    .await;
     modal
         .create_response(
             &ctx.http,
@@ -1054,7 +1172,15 @@ pub async fn handle_dev_perms_select(
         json!({"permissions": permissions}),
     )
     .await;
-    refresh_main(ctx, component, data, invoker_rank, target_id).await
+    refresh_main(
+        ctx,
+        component,
+        data,
+        invoker_rank,
+        target_id,
+        Some(Section::DeveloperKey),
+    )
+    .await
 }
 
 pub async fn handle_sf_grant(
@@ -1085,7 +1211,15 @@ pub async fn handle_sf_grant(
     )
     .await;
 
-    refresh_main(ctx, component, data, invoker_rank, target_id).await
+    refresh_main(
+        ctx,
+        component,
+        data,
+        invoker_rank,
+        target_id,
+        Some(Section::License),
+    )
+    .await
 }
 
 pub async fn handle_sf_revoke(
@@ -1131,7 +1265,15 @@ pub async fn handle_sf_revoke(
     )
     .await;
 
-    refresh_main(ctx, component, data, invoker_rank, target_id).await
+    refresh_main(
+        ctx,
+        component,
+        data,
+        invoker_rank,
+        target_id,
+        Some(Section::License),
+    )
+    .await
 }
 
 pub async fn handle_show_key(
@@ -1254,11 +1396,185 @@ pub async fn handle_toggle_name_updates(
     new_config["pause_name_updates"] = serde_json::Value::Bool(!pause_name_updates);
 
     repo.update_config(member.discord_id, &new_config).await?;
-    refresh_main(ctx, component, data, invoker_rank, target_id).await
+    refresh_main(
+        ctx,
+        component,
+        data,
+        invoker_rank,
+        target_id,
+        Some(Section::Sync),
+    )
+    .await
 }
 
 async fn resync_member(data: &Data, discord_id: u64) {
     data.sync_event_publisher
         .publish(&coral_redis::SyncEvent::SyncUser { discord_id })
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+    use serde_json::Value;
+
+    use super::*;
+    use crate::utils::component_limits::assert_sendable;
+
+    fn panel(invoker_rank: AccessRank, target_rank: AccessRank) -> Panel {
+        Panel {
+            target_id: 2,
+            invoker_id: 1,
+            invoker_rank,
+            target_rank,
+            member: Some(MemberPanel {
+                member: Member {
+                    id: 1,
+                    discord_id: 2,
+                    uuid: Some("0".repeat(32)),
+                    api_key: Some("key".into()),
+                    join_date: Utc::now(),
+                    request_count: 5,
+                    access_level: 0,
+                    key_locked: false,
+                    tagging_disabled: false,
+                    accepted_tags: 3,
+                    rejected_tags: 0,
+                    accurate_verdicts: 1,
+                    incorrect_verdicts: 0,
+                    bonus_verdicts: 0,
+                    vote_granted: false,
+                    tag_granted: false,
+                    config: json!({}),
+                    strikes: json!([]),
+                    active_strikes: 0,
+                },
+                username: Some("Hexze".into()),
+                dev_key: Some(DeveloperKey {
+                    id: 1,
+                    member_id: 1,
+                    api_key: "secret".into(),
+                    label: "Developer Key".into(),
+                    permissions: permissions::ALL.iter().fold(0, |all, p| all | p),
+                    rate_limit: 600,
+                    request_count: 12,
+                    locked: false,
+                    created_at: Utc::now(),
+                }),
+                active_tags: 2,
+                rules: ReviewRules::DEFAULT,
+                strikes: vec![Strike {
+                    id: 1,
+                    member_id: 1,
+                    discord_id: 2,
+                    reason: "spam".into(),
+                    struck_by: 1,
+                    issued_at: Utc::now(),
+                    expires_at: None,
+                    revoked_at: None,
+                    revoked_by: None,
+                    source_ref: None,
+                }],
+            }),
+            license_status: Some(LICENSE_ACTIVE.into()),
+        }
+    }
+
+    /// Every control's action, with whether it can be pressed.
+    fn controls(panel: &Panel, open: Option<Section>) -> Vec<(String, bool)> {
+        fn walk(value: &Value, found: &mut Vec<(String, bool)>) {
+            if let Some(id) = value.get("custom_id").and_then(Value::as_str) {
+                let action = id.split(':').next().unwrap().replace("manage_", "");
+                found.push((action, value["disabled"] != true));
+            }
+            match value {
+                Value::Array(values) => values.iter().for_each(|v| walk(v, found)),
+                Value::Object(fields) => fields.values().for_each(|v| walk(v, found)),
+                _ => {}
+            }
+        }
+        let view = panel.view(open);
+        assert_sendable(&view);
+        let mut found = Vec::new();
+        walk(&serde_json::to_value(view).unwrap(), &mut found);
+        found.sort();
+        found
+    }
+
+    fn names(controls: &[(String, bool)]) -> Vec<&str> {
+        controls.iter().map(|(name, _)| name.as_str()).collect()
+    }
+
+    #[test]
+    fn an_owner_gets_every_control() {
+        let mut owner = panel(AccessRank::Owner, AccessRank::Default);
+        let shown = controls(&owner, None);
+        assert!(shown.iter().all(|(_, enabled)| *enabled), "{shown:?}");
+        assert_eq!(
+            names(&shown),
+            [
+                "access_select",
+                "accounts",
+                "delete_dev",
+                "dev_perms",
+                "dev_rate_limit",
+                "lock",
+                "lock_dev",
+                "reviews",
+                "sf_revoke",
+                "show_dev_key",
+                "show_key",
+                "strikes",
+                "toggle_name_updates",
+                "toggle_tagging",
+                "transfer",
+            ]
+        );
+        owner.license_status = None;
+        let member = owner.member.as_mut().unwrap();
+        member.dev_key = None;
+        member.member.key_locked = true;
+        let shown = controls(&owner, None);
+        for expected in ["create_dev", "sf_grant", "unlock"] {
+            assert!(names(&shown).contains(&expected), "{expected}");
+        }
+        owner.member = None;
+        assert_eq!(
+            names(&controls(&owner, None)),
+            ["register", "sf_grant", "transfer"]
+        );
+    }
+
+    #[test]
+    fn a_moderator_gets_no_owner_or_admin_controls() {
+        let shown = controls(&panel(AccessRank::Moderator, AccessRank::Default), None);
+        assert_eq!(
+            names(&shown),
+            [
+                "access_select",
+                "accounts",
+                "lock",
+                "strikes",
+                "toggle_tagging"
+            ]
+        );
+    }
+
+    #[test]
+    fn staff_cannot_change_someone_of_their_own_rank() {
+        let shown = controls(&panel(AccessRank::Admin, AccessRank::Admin), None);
+        let enabled: Vec<&str> = shown
+            .iter()
+            .filter(|(_, enabled)| *enabled)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(enabled, ["strikes"]);
+    }
+
+    #[test]
+    fn a_redraw_opens_only_the_section_that_was_used() {
+        let view = panel(AccessRank::Owner, AccessRank::Default).view(Some(Section::DeveloperKey));
+        let json = serde_json::to_string(&view).unwrap();
+        assert_eq!(json.matches("\"expanded\":true").count(), 1);
+    }
 }

@@ -19,6 +19,8 @@ clients.workspace = true
 hypixel.workspace = true
 
 axum.workspace = true
+tower = { workspace = true, features = ["util"] }
+rmcp = { version = "3.17", default-features = false, features = ["server", "transport-streamable-http-server"] }
 tower-http = { workspace = true, features = ["compression-br", "compression-gzip"] }
 tokio.workspace = true
 futures-util = "0.3"
@@ -38,6 +40,8 @@ anyhow.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
 
+rand.workspace = true
+sha2 = "0.10"
 hex.workspace = true
 base64.workspace = true
 uuid.workspace = true
@@ -48,5 +52,4 @@ moka = { version = "0.12", features = ["future"] }
 
 [dev-dependencies]
 rust-embed = { version = "8", features = ["debug-embed"] }
-tower = { workspace = true, features = ["util"] }
 tokio = { workspace = true, features = ["test-util"] }

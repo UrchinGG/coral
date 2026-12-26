@@ -2,6 +2,7 @@ pub mod api;
 pub mod audit;
 pub mod commands;
 pub mod events;
+pub mod failure_log;
 pub mod framework;
 pub mod interact;
 pub mod preview;

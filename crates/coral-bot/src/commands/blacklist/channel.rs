@@ -16,7 +16,8 @@ use super::evidence_post::evidence_thread_url;
 
 use crate::framework::{AccessRank, Data};
 use crate::utils::{
-    format_tag_detail, format_uuid_dashed, resolve_username_or_fetch, sanitize_reason,
+    format_tag_detail, format_uuid_dashed, item_row, item_text, resolve_username_or_fetch,
+    sanitize_reason,
 };
 
 const FACE_SIZE: u32 = 128;
@@ -122,6 +123,8 @@ pub fn evidence_indicator(tag_type: &str, has_evidence: bool) -> String {
 }
 
 const HISTORY_PER_PAGE: usize = 8;
+const RECENT_HISTORY: usize = 5;
+const RECENT_HISTORY_MAX_CHARS: usize = 2000;
 
 fn reason_for_event(event: &PlayerEvent, all_events: &[PlayerEvent]) -> String {
     let reason = if event.kind == "tag_set" {
@@ -182,29 +185,22 @@ fn render_history_entry(
     lines.join("\n")
 }
 
-async fn render_tag_history(
-    ctx: &Context,
-    username: &str,
-    events: &[PlayerEvent],
-    page: usize,
-    reveal_hidden: bool,
-) -> (String, usize) {
-    let header = format!("## Tag History — `{username}`");
-    let mut tag_events: Vec<&PlayerEvent> = events
+fn tag_changes(events: &[PlayerEvent]) -> Vec<&PlayerEvent> {
+    let mut changes: Vec<&PlayerEvent> = events
         .iter()
         .filter(|e| e.kind == "tag_set" || e.kind == "tag_clear")
         .collect();
-    tag_events.sort_by(|a, b| b.ts.cmp(&a.ts).then(b.id.cmp(&a.id)));
+    changes.sort_by(|a, b| b.ts.cmp(&a.ts).then(b.id.cmp(&a.id)));
+    changes
+}
 
-    let total = tag_events.len();
-    if total == 0 {
-        return (format!("{header}\n-# No tag history yet"), 1);
-    }
-    let total_pages = total.div_ceil(HISTORY_PER_PAGE);
-    let page = page.min(total_pages - 1);
-    let slice = &tag_events[page * HISTORY_PER_PAGE..((page + 1) * HISTORY_PER_PAGE).min(total)];
-
-    let authors: std::collections::HashSet<i64> = slice.iter().filter_map(|e| e.author).collect();
+async fn render_changes(
+    ctx: &Context,
+    changes: &[&PlayerEvent],
+    events: &[PlayerEvent],
+    reveal_hidden: bool,
+) -> Vec<String> {
+    let authors: std::collections::HashSet<i64> = changes.iter().filter_map(|e| e.author).collect();
     let names: std::collections::HashMap<i64, String> = futures::future::join_all(
         authors
             .into_iter()
@@ -213,11 +209,72 @@ async fn render_tag_history(
     .await
     .into_iter()
     .collect();
+    changes
+        .iter()
+        .map(|event| render_history_entry(event, events, &names, reveal_hidden))
+        .collect()
+}
 
-    let mut out = vec![header];
-    for event in slice {
-        out.push(render_history_entry(event, events, &names, reveal_hidden));
+/// The latest changes for the staff tag menu, with hidden names shown.
+pub async fn recent_history_item(
+    ctx: &Context,
+    uuid: &str,
+    events: &[PlayerEvent],
+) -> Option<CreateCollapsibleItem<'static>> {
+    let changes = tag_changes(events);
+    let recent = &changes[..changes.len().min(RECENT_HISTORY)];
+    let entries = render_changes(ctx, recent, events, true).await;
+    history_item(uuid, entries, changes.len())
+}
+
+fn history_item(
+    uuid: &str,
+    entries: Vec<String>,
+    total: usize,
+) -> Option<CreateCollapsibleItem<'static>> {
+    let mut chars = 0;
+    let shown: Vec<String> = entries
+        .into_iter()
+        .take_while(|entry| {
+            chars += entry.chars().count();
+            chars <= RECENT_HISTORY_MAX_CHARS
+        })
+        .collect();
+    let mut parts = Vec::new();
+    if !shown.is_empty() {
+        parts.push(item_text(shown.join("\n\n")));
     }
+    if shown.len() < total {
+        parts.push(item_row(CreateActionRow::buttons(vec![
+            CreateButton::new(format!("tag_history:{uuid}"))
+                .label("Full History")
+                .style(ButtonStyle::Secondary),
+        ])));
+    }
+    let changes = if total == 1 { "change" } else { "changes" };
+    (!parts.is_empty()).then(|| {
+        CreateCollapsibleItem::new("Tag History", parts).description(format!("{total} {changes}"))
+    })
+}
+
+async fn render_tag_history(
+    ctx: &Context,
+    username: &str,
+    events: &[PlayerEvent],
+    page: usize,
+    reveal_hidden: bool,
+) -> (String, usize) {
+    let header = format!("## Tag History — `{username}`");
+    let changes = tag_changes(events);
+    let total = changes.len();
+    if total == 0 {
+        return (format!("{header}\n-# No tag history yet"), 1);
+    }
+    let total_pages = total.div_ceil(HISTORY_PER_PAGE);
+    let page = page.min(total_pages - 1);
+    let slice = &changes[page * HISTORY_PER_PAGE..((page + 1) * HISTORY_PER_PAGE).min(total)];
+    let mut out = vec![header];
+    out.extend(render_changes(ctx, slice, events, reveal_hidden).await);
     (out.join("\n\n"), total_pages)
 }
 
@@ -1089,5 +1146,19 @@ mod tests {
         let expected = "> -# \\- Added by **`@aiden`** <t:1700000000:R>";
         assert_eq!(last_line(&tag_event(false), true), expected);
         assert_eq!(last_line(&tag_event(false), false), expected);
+    }
+
+    #[test]
+    fn recent_history_offers_the_rest_only_when_it_is_cut() {
+        let item = |entries: Vec<String>, total| {
+            serde_json::to_string(&history_item("uuid", entries, total)).unwrap()
+        };
+        assert_eq!(item(vec![], 0), "null");
+        assert!(!item(vec!["a".into()], 1).contains("Full History"));
+        assert!(item(vec!["a".into()], 9).contains("Full History"));
+        let long = item(vec!["a".repeat(1500), "b".repeat(1500)], 2);
+        assert!(
+            long.contains("Full History") && !long.contains('b'.to_string().repeat(9).as_str())
+        );
     }
 }

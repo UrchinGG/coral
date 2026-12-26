@@ -1,0 +1,23 @@
+name: Close account help issues
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  issues: write
+
+jobs:
+  close:
+    # The checkbox label in .github/ISSUE_TEMPLATE/account-help.yml.
+    if: contains(github.event.issue.body, 'I understand that nobody can help with my key or account here')
+    # Anyone can open an issue, so this stays off the self-hosted runners.
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      ISSUE: ${{ github.event.issue.number }}
+    steps:
+      - run: |
+          gh issue close "$ISSUE" --reason "not planned" --comment "We can't help with API keys or accounts here. Open a ticket in the [Urchin Discord server](https://discord.gg/urchin) instead."
+          gh issue lock "$ISSUE"

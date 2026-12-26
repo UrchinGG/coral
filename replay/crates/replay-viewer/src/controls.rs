@@ -25,6 +25,13 @@ const MIN_ZOOM_STEP: f32 = 0.8;
 const ZOOM_RANGE: [f32; 2] = [12.0, 400.0];
 const MAX_PAN: f32 = 400.0;
 const TWIST_START: f32 = 0.14;
+const TOUCH_TURN_SPEED: f32 = 0.9 * TAU;
+const TOUCH_SLOP: f32 = 8.0;
+const COAST_TRACK: f32 = 25.0;
+const COAST_DRAG: f32 = 7.0;
+const COAST_END: f32 = 0.02;
+const SHALLOW: f32 = 0.4;
+const PIVOT_PROBE: f32 = 0.12;
 const PINCH_RANGE: [f32; 2] = [2.0, 600.0];
 const NEAREST_ANCHOR: f32 = 8.0;
 const FALLBACK_DEPTH: f32 = 60.0;
@@ -90,6 +97,23 @@ enum Gesture {
     Orbit(Vec3),
     Pan(Vec3),
     Pinch(Pinch),
+    Swipe(Swipe),
+}
+
+/// One finger turning the camera. `start` is set until it has moved far enough not to be a tap.
+#[derive(Clone, Copy)]
+struct Swipe {
+    pivot: Vec3,
+    start: Option<Vec2>,
+    turned: Vec2,
+    speed: Vec2,
+}
+
+/// The turn that carries on after the finger lifts.
+#[derive(Clone, Copy)]
+struct Coast {
+    pivot: Vec3,
+    speed: Vec2,
 }
 
 #[derive(Clone, Copy)]
@@ -113,6 +137,7 @@ pub struct Controls {
     gesture: Option<Gesture>,
     touches: Vec<(i32, Vec2)>,
     fingers_moved: bool,
+    coast: Option<Coast>,
     zooming: Vec3,
     follow: Follow,
     pov: View,
@@ -154,6 +179,7 @@ impl Controls {
             gesture: None,
             touches: Vec::new(),
             fingers_moved: false,
+            coast: None,
             zooming: Vec3::ZERO,
             follow: Follow::new(Orbit::holding(view.camera(FOV)), 0.0),
             pov: view,
@@ -219,6 +245,7 @@ impl Controls {
         self.mode = Mode::Map;
         self.glide = None;
         self.gesture = None;
+        self.coast = None;
         self.zooming = Vec3::ZERO;
         self.shown = self.camera();
     }
@@ -232,6 +259,7 @@ impl Controls {
     }
 
     pub fn set_mode(&mut self, mode: Mode, subject: Option<&PlayerFrame>) {
+        self.coast = None;
         match mode {
             Mode::Map if self.mode == Mode::Map => self.map = self.home(),
             Mode::Follow => {
@@ -320,12 +348,22 @@ impl Controls {
             self.settle();
         }
         self.touches.push((id, at));
+        self.grip(pick);
+    }
+
+    fn grip(&mut self, pick: impl Fn(&Ray) -> Option<Vec3>) {
+        self.coast = None;
         let anchor = |point: Vec2| {
             let ray = self.ray(point.x, point.y);
             self.anchor(&ray, pick(&ray))
         };
         self.gesture = match self.touches[..] {
-            [_] => Some(Gesture::Orbit(anchor(self.center()))),
+            [(_, at)] => Some(Gesture::Swipe(Swipe {
+                pivot: self.pivot(&pick),
+                start: Some(at),
+                turned: Vec2::ZERO,
+                speed: Vec2::ZERO,
+            })),
             [(_, a), (_, b)] => Some(Gesture::Pinch(Pinch {
                 spot: anchor((a + b) / 2.0),
                 spread: a.distance(b).max(1.0),
@@ -342,18 +380,79 @@ impl Controls {
             return;
         };
         let delta = at - std::mem::replace(last, at);
-        match self.touches.len() {
-            1 => self.drag(delta.x, delta.y, &self.ray(at.x, at.y)),
-            2 => self.fingers_moved = true,
+        match self.gesture {
+            Some(Gesture::Swipe(swipe)) => self.swipe(swipe, delta, at),
+            Some(Gesture::Pinch(_)) => self.fingers_moved = true,
             _ => {}
         }
     }
 
-    pub fn touch_up(&mut self, id: i32) {
+    pub fn touch_up(&mut self, id: i32, pick: impl Fn(&Ray) -> Option<Vec3>) {
         let count = self.touches.len();
         self.touches.retain(|(known, _)| *known != id);
-        if self.touches.len() < count {
-            self.gesture = None;
+        if self.touches.len() == count {
+            return;
+        }
+        let lifted = self.gesture;
+        self.grip(pick);
+        if let Some(Gesture::Swipe(Swipe { pivot, speed, .. })) = lifted
+            && !self.reduced_motion
+        {
+            self.coast = Some(Coast { pivot, speed });
+        }
+    }
+
+    fn swipe(&mut self, mut swipe: Swipe, mut delta: Vec2, at: Vec2) {
+        if let Some(start) = swipe.start {
+            let moved = at - start;
+            if moved.length() <= TOUCH_SLOP {
+                return;
+            }
+            swipe.start = None;
+            delta = moved - moved.clamp_length_max(TOUCH_SLOP);
+        }
+        // By the longer side, so turning the phone does not change the speed.
+        let turn = delta * TOUCH_TURN_SPEED / self.viewport.max_element();
+        swipe.turned += turn;
+        self.gesture = Some(Gesture::Swipe(swipe));
+        self.turn(swipe.pivot, turn);
+    }
+
+    fn turn(&mut self, pivot: Vec3, by: Vec2) {
+        match self.mode {
+            Mode::Map => {
+                self.map.orbit(pivot, by.x, by.y);
+                self.limit();
+            }
+            Mode::Follow => {
+                self.take_over();
+                self.follow.spin = Vec2::ZERO;
+                let orbit = &mut self.follow.orbit;
+                orbit.yaw += by.x;
+                orbit.pitch = (orbit.pitch + by.y).clamp(FOLLOW_PITCH[0], FOLLOW_PITCH[1]);
+            }
+            Mode::Fly => {
+                self.fly.yaw += by.x;
+                self.fly.pitch = (self.fly.pitch + by.y).clamp(0.01 - FRAC_PI_2, FRAC_PI_2 - 0.01);
+            }
+            Mode::Pov => {}
+        }
+    }
+
+    fn update_swipe(&mut self, dt: f32) {
+        if dt <= 0.0 {
+            return;
+        }
+        if let Some(Gesture::Swipe(swipe)) = &mut self.gesture {
+            let speed = std::mem::take(&mut swipe.turned) / dt;
+            swipe.speed += (speed - swipe.speed) * (1.0 - (-COAST_TRACK * dt).exp());
+        }
+        if let Some(Coast { pivot, speed }) = self.coast.take()
+            && speed.length() > COAST_END
+        {
+            self.turn(pivot, speed * dt);
+            let speed = speed * (-COAST_DRAG * dt).exp();
+            self.coast = Some(Coast { pivot, speed });
         }
     }
 
@@ -443,6 +542,7 @@ impl Controls {
         self.held.clear();
         self.touches.clear();
         self.gesture = None;
+        self.coast = None;
     }
 
     pub fn update(
@@ -457,6 +557,7 @@ impl Controls {
         {
             self.pinch(pinch, a, b);
         }
+        self.update_swipe(dt);
         match self.mode {
             Mode::Map => self.update_map(dt),
             Mode::Fly => self.update_fly(dt),
@@ -601,7 +702,7 @@ impl Controls {
             Mode::Map => {
                 let spot = pinch.spot;
                 let middle = (a + b) / 2.0;
-                if let Some(hit) = self.ray(middle.x, middle.y).plane(spot.y) {
+                if let Some(hit) = self.slide(&self.ray(middle.x, middle.y), spot) {
                     let most = 0.5 * self.map.position.distance(spot);
                     self.map.position += (spot - hit).clamp_length_max(most);
                 }
@@ -611,7 +712,7 @@ impl Controls {
                 pinch.twisted += twist;
                 pinch.turning |= pinch.twisted.abs() > TWIST_START;
                 if pinch.turning {
-                    self.map.orbit(spot, twist, 0.0);
+                    self.map.orbit(spot, -twist, 0.0);
                 }
                 let offset = self.map.position - spot;
                 let length = offset.length();
@@ -629,6 +730,17 @@ impl Controls {
         self.gesture = Some(Gesture::Pinch(pinch));
     }
 
+    /// Where a finger's ray meets the surface the map slides along: level ground, or a plane facing
+    /// the camera when the ground is seen too edge-on to slide along steadily.
+    fn slide(&self, ray: &Ray, spot: Vec3) -> Option<Vec3> {
+        if ray.direction.y.abs() >= SHALLOW {
+            return ray.plane(spot.y);
+        }
+        let facing = self.map.forward();
+        let distance = (spot - ray.origin).dot(facing) / ray.direction.dot(facing);
+        (distance.is_finite() && distance >= 0.0).then(|| ray.at(distance))
+    }
+
     fn settle(&mut self) {
         if self.glide.take().is_some() {
             self.map = View::of(self.shown);
@@ -638,6 +750,7 @@ impl Controls {
 
     fn glide_for(&mut self, duration: f32) {
         self.gesture = None;
+        self.coast = None;
         self.zooming = Vec3::ZERO;
         self.glide = (!self.reduced_motion).then_some(Glide {
             from: self.shown,
@@ -682,6 +795,26 @@ impl Controls {
 
     fn center(&self) -> Vec2 {
         (self.viewport - self.inset).max(Vec2::ZERO) / 2.0
+    }
+
+    /// What a swipe turns around: the block in the middle of the view, or as far away as the nearest
+    /// block around the middle when that is a gap between islands.
+    fn pivot(&self, pick: impl Fn(&Ray) -> Option<Vec3>) -> Vec3 {
+        let center = self.center();
+        let ray = self.ray(center.x, center.y);
+        let step = self.viewport.min_element() * PIVOT_PROBE;
+        let block = pick(&ray).or_else(|| {
+            [Vec2::X, Vec2::NEG_X, Vec2::Y, Vec2::NEG_Y]
+                .into_iter()
+                .filter_map(|side| {
+                    let point = center + side * step;
+                    pick(&self.ray(point.x, point.y))
+                })
+                .map(|hit| hit.distance(ray.origin))
+                .min_by(f32::total_cmp)
+                .map(|distance| ray.at(distance))
+        });
+        self.anchor(&ray, block)
     }
 
     fn anchor(&self, ray: &Ray, block: Option<Vec3>) -> Vec3 {

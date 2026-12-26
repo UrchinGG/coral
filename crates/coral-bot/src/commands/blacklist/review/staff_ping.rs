@@ -9,6 +9,7 @@ use uuid::Uuid;
 use database::{
     BlacklistRepository, ConfirmState, Evidence, EvidenceKind, EvidencePostRepository, PostReplay,
     PostStatus, ReplayRecordingRepository, Review, ReviewGuideRepository, ReviewRepository,
+    ReviewStatus,
 };
 
 use super::super::evidence_post::confirm::{Reply, Target, confirm_flow, create_post};
@@ -43,13 +44,15 @@ struct Published {
 }
 
 pub async fn ping_if_evidence(ctx: &Context, data: &Data, review: &Review) -> bool {
-    post_ping(ctx, data, review).await.unwrap_or_else(|e| {
-        tracing::warn!(
-            "Failed to post the confirm ping in review {}: {e}",
-            review.id
-        );
-        false
-    })
+    open_confirmation(ctx, data, review)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(
+                "Failed to offer the confirmation of review {}: {e:#}",
+                review.id
+            );
+            false
+        })
 }
 
 pub async fn handle_click(
@@ -269,10 +272,40 @@ async fn has_evidence(data: &Data, evidence: &[Evidence]) -> Result<bool> {
         || !valid_replays(data, evidence).await?.is_empty())
 }
 
-async fn post_ping(ctx: &Context, data: &Data, review: &Review) -> Result<bool> {
-    let Some(thread_id) = review.thread_id else {
-        return Ok(false);
+/// Offers the confirmation for a review that was accepted before any of its replays was recorded.
+pub async fn ping_late_recording(ctx: &Context, data: &Data, review_id: i64) {
+    if let Err(e) = try_ping_late_recording(ctx, data, review_id).await {
+        tracing::warn!("Failed to offer the late confirmation of review {review_id}: {e:#}");
+    }
+}
+
+async fn try_ping_late_recording(ctx: &Context, data: &Data, review_id: i64) -> Result<()> {
+    let _closing = super::post::lock_closing(review_id).await;
+    let Some(review) = ReviewRepository::new(data.db.pool()).get(review_id).await? else {
+        return Ok(());
     };
+    let (ReviewStatus::Accepted, None, Some(thread_id)) =
+        (review.status, review.confirm, review.thread_id)
+    else {
+        return Ok(());
+    };
+    let uuid = evidence_post::normalize(&review.player_uuid);
+    if !matches!(player_state(data, &uuid).await?, PlayerState::Ready)
+        || !needs_confirmation(data, &review).await?
+    {
+        return Ok(());
+    }
+    let thread = ThreadId::new(thread_id as u64);
+    set_thread_closed(ctx, thread, false).await;
+    if ping_if_evidence(ctx, data, &review).await {
+        rerender_post(ctx, data, review.id).await;
+    } else {
+        set_thread_closed(ctx, thread, true).await;
+    }
+    Ok(())
+}
+
+async fn needs_confirmation(data: &Data, review: &Review) -> Result<bool> {
     let repo = ReviewRepository::new(data.db.pool());
     let Some(revision) = repo.live_revision(review.id).await? else {
         return Ok(false);
@@ -286,9 +319,36 @@ async fn post_ping(ctx: &Context, data: &Data, review: &Review) -> Result<bool> 
     if !has_evidence || is_confirmed(data, &uuid).await? {
         return Ok(false);
     }
+    Ok(true)
+}
+
+async fn open_confirmation(ctx: &Context, data: &Data, review: &Review) -> Result<bool> {
+    let Some(thread_id) = review.thread_id else {
+        return Ok(false);
+    };
+    if !needs_confirmation(data, review).await?
+        || !ReviewRepository::new(data.db.pool())
+            .open_confirm(review.id)
+            .await?
+    {
+        return Ok(false);
+    }
+    // The buttons are on the review's post, so staff can confirm even if one of these fails.
+    let post_line = post_evidence(ctx, data, review).await;
+    if let Err(e) = post_ping(ctx, data, thread_id, post_line).await {
+        tracing::warn!(
+            "Failed to post the confirm ping in review {}: {e}",
+            review.id
+        );
+    }
+    Ok(true)
+}
+
+/// Posts the review's evidence and describes the result for the confirm ping.
+async fn post_evidence(ctx: &Context, data: &Data, review: &Review) -> String {
+    let uuid = evidence_post::normalize(&review.player_uuid);
     let target = target(data, uuid).await;
-    let submitter = review.submitter_id as u64;
-    let post_line = match publish(ctx, data, review, &target, submitter).await {
+    match publish(ctx, data, review, &target, review.submitter_id as u64).await {
         Ok(published) => {
             let link = evidence_post::thread_link(data, published.thread_id);
             let mut line = format!("-# Evidence post: {link}");
@@ -301,8 +361,10 @@ async fn post_ping(ctx: &Context, data: &Data, review: &Review) -> Result<bool> 
             tracing::warn!("Failed to post the evidence of review {}: {e}", review.id);
             format!("-# {POST_FAILED}")
         }
-    };
-    repo.open_confirm(review.id).await?;
+    }
+}
+
+async fn post_ping(ctx: &Context, data: &Data, thread_id: i64, post_line: String) -> Result<()> {
     let mut lines: Vec<String> = confirm_role(data)
         .await
         .map(|id| format!("<@&{id}>"))
@@ -328,7 +390,7 @@ async fn post_ping(ctx: &Context, data: &Data, review: &Review) -> Result<bool> 
     ctx.http
         .send_message(thread, Vec::<CreateAttachment>::new(), &message)
         .await?;
-    Ok(true)
+    Ok(())
 }
 
 /// Puts the review's evidence on the player's evidence post, creating the post if
@@ -422,6 +484,9 @@ async fn copy_media(
         return Ok(Vec::new());
     }
     let sources = media_sources(ctx, review, evidence).await?;
+    if sources.is_empty() {
+        return Ok(Vec::new());
+    }
     let result = try_add_sources(ctx, data, thread_id, &sources, actor, None).await?;
     Ok(result.report.lost)
 }
@@ -536,17 +601,15 @@ async fn media_sources(
     .await
     .map_err(|_| unreadable())?;
 
+    let matched = super::posted::match_media(evidence, &posted, &[]);
     let mut sources = Vec::new();
     let mut missing = Vec::new();
     for item in evidence.iter().filter(|e| e.kind == EvidenceKind::Media) {
         let name = item.filename.clone().unwrap_or_default();
-        let found = item.attachment_id.and_then(|id| {
-            posted
-                .iter()
-                .find(|m| m.in_gallery && m.attachment_id.get() == id as u64)
-        });
-        match found {
+        match matched.files.get(&item.id) {
             Some(media) => sources.push((name, media.url.clone())),
+            // It was never uploaded, so there is nothing to copy.
+            None if item.attachment_id.is_none() && matched.absent.contains(&item.id) => {}
             None => missing.push(name),
         }
     }
@@ -555,9 +618,6 @@ async fn media_sources(
             "These files could not be found on the review, so nothing was added: {}",
             missing.join(", ")
         ));
-    }
-    if sources.is_empty() {
-        return Err("The review has no media to copy.".to_string());
     }
     Ok(sources)
 }
