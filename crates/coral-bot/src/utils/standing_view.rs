@@ -5,9 +5,8 @@ use database::{
     standing::{correct_votes, evaluate, strike_count, tag_target, vote_target},
 };
 
-use crate::collapsible::Item;
 use crate::framework::AccessRank;
-use crate::utils::{sanitize_reason, text};
+use crate::utils::{item_text, sanitize_reason, text};
 
 const TICKET_URL: &str =
     "https://discord.com/channels/1339318572069158962/1342235914746986556/1409941039824769034";
@@ -69,13 +68,13 @@ pub fn standing_item(
     active_tags: i64,
     rank: AccessRank,
     rules: &ReviewRules,
-) -> Item {
+) -> CreateCollapsibleItem<'static> {
     let tier = Tier::of(member, rank, rules);
-    Item::new(
+    CreateCollapsibleItem::new(
         format!("Standing: {}", tier.label()),
         vec![
-            text(standing_body(member, rules, tier)),
-            record(member, active_tags, ""),
+            item_text(standing_body(member, rules, tier)),
+            item_text(record(member, active_tags, "")),
         ],
     )
     .description("What you can do, and your record")
@@ -96,11 +95,11 @@ pub fn record_section(member: &Member, active_tags: i64) -> CreateContainerCompo
         1 => " (1 on a review staff resolved)".to_string(),
         n => format!(" ({n} on reviews staff resolved)"),
     };
-    record(member, active_tags, &resolved)
+    text(record(member, active_tags, &resolved))
 }
 
-fn record(member: &Member, active_tags: i64, resolved: &str) -> CreateContainerComponent<'static> {
-    text(format!(
+fn record(member: &Member, active_tags: i64, resolved: &str) -> String {
+    format!(
         "-# Active tags: {active_tags}\n\
          -# Submissions: {} accepted, {} rejected\n\
          -# Votes: {} correct{resolved}, {} incorrect",
@@ -108,11 +107,14 @@ fn record(member: &Member, active_tags: i64, resolved: &str) -> CreateContainerC
         member.rejected_tags,
         member.accurate_verdicts,
         member.incorrect_verdicts,
-    ))
+    )
 }
 
 /// Starts open, so a member can't miss a strike.
-pub fn active_strikes_item(strikes: &[Strike], rules: &ReviewRules) -> Option<Item> {
+pub fn active_strikes_item(
+    strikes: &[Strike],
+    rules: &ReviewRules,
+) -> Option<CreateCollapsibleItem<'static>> {
     let active: Vec<&Strike> = strikes.iter().filter(|s| s.is_active()).collect();
     if active.is_empty() {
         return None;
@@ -133,7 +135,7 @@ pub fn active_strikes_item(strikes: &[Strike], rules: &ReviewRules) -> Option<It
          [open a ticket]({TICKET_URL}).",
         rules.revoke_strikes
     ));
-    Some(Item::new(label, vec![text(lines.join("\n"))]).expanded())
+    Some(CreateCollapsibleItem::new(label, vec![item_text(lines.join("\n"))]).expanded(true))
 }
 
 pub fn expiry_phrase(strike: &Strike) -> String {

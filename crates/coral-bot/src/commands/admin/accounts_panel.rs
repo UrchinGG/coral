@@ -320,8 +320,8 @@ pub async fn handle_dashboard_accounts_back(
         return interact::send_component_error(ctx, component, "Error", "You are not registered.")
             .await;
     };
-    let view = crate::commands::user::dashboard::build_dashboard_view(&member, data).await;
-    crate::collapsible::update_message(ctx, component, &view, Vec::new()).await
+    let components = crate::commands::user::dashboard::build_dashboard_view(&member, data).await;
+    interact::update_message(ctx, component, components).await
 }
 
 pub async fn handle_link_new(

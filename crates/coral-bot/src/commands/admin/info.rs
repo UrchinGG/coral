@@ -9,16 +9,17 @@ use database::{
 };
 
 use crate::{
-    collapsible::{self, Item, View, collapsible},
     framework::Data,
-    utils::{format_number, text},
+    utils::{collapsible, format_number, item_text, text},
 };
 
 const CACHE_TTL: Duration = Duration::from_secs(300);
 
-pub type InfoCache = Option<(View, Instant)>;
+type Page = Vec<CreateComponent<'static>>;
 
-async fn statistics_page(ctx: &Context, data: &Data) -> View {
+pub type InfoCache = Option<(Page, Instant)>;
+
+async fn statistics_page(ctx: &Context, data: &Data) -> Page {
     if let Some((page, at)) = data.info_cache.lock().unwrap().as_ref()
         && at.elapsed() < CACHE_TTL
     {
@@ -31,15 +32,24 @@ async fn statistics_page(ctx: &Context, data: &Data) -> View {
 
 pub async fn run(ctx: &Context, command: &CommandInteraction, data: &Data) -> Result<()> {
     command.defer(&ctx.http).await?;
-    let view = statistics_page(ctx, data).await;
-    collapsible::edit_reply(ctx, command, &view).await
+    command
+        .edit_response(&ctx.http, page_response(statistics_page(ctx, data).await))
+        .await?;
+    Ok(())
 }
 
 pub fn register() -> CreateCommand<'static> {
     CreateCommand::new("info").description("Urchin statistics")
 }
 
-async fn build_statistics(ctx: &Context, data: &Data) -> View {
+fn page_response(components: Vec<CreateComponent<'static>>) -> EditInteractionResponse<'static> {
+    EditInteractionResponse::new()
+        .flags(MessageFlags::IS_COMPONENTS_V2)
+        .allowed_mentions(CreateAllowedMentions::new())
+        .components(components)
+}
+
+async fn build_statistics(ctx: &Context, data: &Data) -> Vec<CreateComponent<'static>> {
     let pool = data.db.pool();
     let members = MemberRepository::new(pool);
     let blacklist = BlacklistRepository::new(pool);
@@ -112,12 +122,12 @@ async fn build_statistics(ctx: &Context, data: &Data) -> View {
         None => text(header),
     };
 
-    vec![
-        CreateComponent::Container(CreateContainer::new(vec![header])).into(),
+    let parts = vec![
+        header,
         collapsible(vec![
-            Item::new(
+            CreateCollapsibleItem::new(
                 "Members",
-                vec![text(format!(
+                vec![item_text(format!(
                     "**{}** trusted\n**{}** lifetime requests",
                     format_number(trusted.unwrap_or(0) as u64),
                     format_number(requests.unwrap_or(0) as u64),
@@ -127,13 +137,12 @@ async fn build_statistics(ctx: &Context, data: &Data) -> View {
                 "{} registered",
                 format_number(registered.unwrap_or(0) as u64)
             )),
-            Item::new("Blacklist", vec![text(tag_display)]).description(format!(
-                "{} active tags",
-                format_number(tags.unwrap_or(0) as u64)
-            )),
-            Item::new(
+            CreateCollapsibleItem::new("Blacklist", vec![item_text(tag_display)]).description(
+                format!("{} active tags", format_number(tags.unwrap_or(0) as u64)),
+            ),
+            CreateCollapsibleItem::new(
                 "Guild Cache",
-                vec![text(format!(
+                vec![item_text(format!(
                     "**{}** snapshots\n**{}** stored",
                     format_number(guild_snapshots.unwrap_or(0) as u64),
                     bytes(guild_storage.unwrap_or(0)),
@@ -143,9 +152,9 @@ async fn build_statistics(ctx: &Context, data: &Data) -> View {
                 "{} guilds tracked",
                 format_number(guilds_tracked.unwrap_or(0) as u64)
             )),
-            Item::new(
+            CreateCollapsibleItem::new(
                 "Player Cache",
-                vec![text(format!(
+                vec![item_text(format!(
                     "**{}** snapshots\n**{}** stored",
                     format_number(snapshots.unwrap_or(0) as u64),
                     bytes(storage.unwrap_or(0)),
@@ -156,7 +165,9 @@ async fn build_statistics(ctx: &Context, data: &Data) -> View {
                 format_number(tracked.unwrap_or(0) as u64)
             )),
         ]),
-    ]
+    ];
+
+    vec![CreateComponent::Container(CreateContainer::new(parts))]
 }
 
 async fn bot_stats(ctx: &Context, data: &Data) -> (u64, u64, u64, Option<String>) {
