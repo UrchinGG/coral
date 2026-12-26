@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use anyhow::Result;
 use serenity::all::*;
 
-use database::{EvidenceKind, ReviewError, ReviewRepository, ReviewStatus, Tally, VoteKind};
+use database::{EvidenceKind, ReviewError, ReviewRepository, ReviewStatus};
 
 use super::publish::{published_attachments, rerender_post};
 use super::render::{self, MediaUrls, PostState};
@@ -127,24 +127,13 @@ async fn publish_session(ctx: &Context, data: &Data, loaded: &Loaded) -> Result<
             .find(|m| !m.in_gallery && m.filename == face_filename(&loaded.review.player_uuid))
             .map(|m| m.url.clone()),
     };
-    let votes = repo.active_votes(loaded.review.id).await?;
-    let kept_votes: Vec<_> = votes
-        .into_iter()
-        .filter(|v| v.kind == VoteKind::Reject)
-        .collect();
-    let tally = Tally {
-        reject: kept_votes.len() as i64,
-        ..Default::default()
-    };
     let components = render::public_post(
         loaded,
         &PostState {
-            tally,
             revise_supporters: repo.revise_supporters(loaded.review.id).await?,
-            votes: &kept_votes,
+            votes: &[],
             paused: false,
             edited_at: Some(chrono::Utc::now()),
-            rules: crate::utils::standing::rules(data).await?,
         },
         &urls,
     );

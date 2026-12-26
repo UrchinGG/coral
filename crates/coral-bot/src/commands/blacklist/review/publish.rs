@@ -257,12 +257,10 @@ async fn create_post(ctx: &Context, data: &Data, loaded: &Loaded) -> Result<Thre
     let post = render::public_post(
         loaded,
         &PostState {
-            tally: Default::default(),
             revise_supporters: 0,
             votes: &[],
             paused: false,
             edited_at: None,
-            rules: crate::utils::standing::rules(data).await?,
         },
         &MediaUrls::attached(),
     );
@@ -333,7 +331,6 @@ pub async fn try_rerender_post(ctx: &Context, data: &Data, review_id: i64) -> Re
         return Ok(());
     };
     let repo = ReviewRepository::new(data.db.pool());
-    let tally = repo.tally(review_id).await?;
     let revise_supporters = repo.revise_supporters(review_id).await?;
     let votes = repo.active_votes(review_id).await?;
     let paused = repo.edit_session(review_id).await?.is_some();
@@ -365,12 +362,10 @@ pub async fn try_rerender_post(ctx: &Context, data: &Data, review_id: i64) -> Re
     let components = render::public_post(
         &loaded,
         &PostState {
-            tally,
             revise_supporters,
             votes: &votes,
             paused,
             edited_at,
-            rules: crate::utils::standing::rules(data).await?,
         },
         &urls,
     );
@@ -451,7 +446,8 @@ async fn ping_reviewers(ctx: &Context, data: &Data, thread_id: ThreadId) {
     }
     lines.push(
         ">>> Vote on the validity of the above tag. If the player is not cheating, reject it. \
-         If the player is cheating but the tag type or reason is wrong, request a revision."
+         If the player is cheating but the tag type or reason is wrong, request a revision. \
+         Judge the evidence yourself and don't share your vote here until the review is resolved."
             .to_string(),
     );
     let notice = CreateMessage::new()

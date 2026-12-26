@@ -2,7 +2,7 @@ use anyhow::Result;
 use blacklist::{format_timestamps, parse_replay, parse_timestamps};
 use serenity::all::*;
 
-use database::{ReviewRepository, ReviewStatus, VoteKind};
+use database::{ReviewRepository, ReviewStatus};
 
 use super::render::{self, ConsoleMode};
 use super::{
@@ -237,9 +237,7 @@ async fn console_mode(data: &Data, loaded: &Loaded) -> Result<ConsoleMode> {
         });
     }
     let repo = ReviewRepository::new(data.db.pool());
-    let votes = repo.active_votes(loaded.review.id).await?;
     Ok(ConsoleMode::Edit {
-        save_clears_votes: votes.iter().any(|v| v.kind == VoteKind::Accept),
         can_withdraw: !repo.ever_voted(loaded.review.id).await?,
     })
 }

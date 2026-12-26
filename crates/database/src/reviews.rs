@@ -8,7 +8,8 @@ const REVISION_COLUMNS: &str =
     "review_id, revision, reason, tag_type, created_at, last_activity_at, published_at";
 const EVIDENCE_COLUMNS: &str = "id, review_id, revision, kind, replay_id, replay_ts, filename, \
     content_type, attachment_message_id, attachment_id, note, added_by, added_at, position";
-const VOTE_COLUMNS: &str = "id, review_id, voter_id, revision, kind, reason, disposition, cast_at";
+const VOTE_COLUMNS: &str = "id, review_id, voter_id, revision, kind, reason, disposition, cast_at, \
+    first_kind, after_dispute";
 const REQUEST_COLUMNS: &str = "id, review_id, author_id, tag_type, reason, message_id, status, \
     applied_by, created_at, resolved_at, \
     (SELECT COUNT(*) FROM review_revision_request_vote v \
@@ -321,6 +322,8 @@ struct VoteRow {
     reason: Option<String>,
     disposition: String,
     cast_at: DateTime<Utc>,
+    first_kind: Option<String>,
+    after_dispute: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -333,10 +336,15 @@ pub struct Vote {
     pub reason: Option<String>,
     pub disposition: String,
     pub cast_at: DateTime<Utc>,
+    /// The first verdict this voter gave on the revision, before any switch.
+    pub first_kind: VoteKind,
+    /// Whether accept and reject votes already disagreed when this one was cast.
+    pub after_dispute: bool,
 }
 
 impl From<VoteRow> for Vote {
     fn from(row: VoteRow) -> Self {
+        let first_kind = VoteKind::parse(row.first_kind.as_deref().unwrap_or(&row.kind));
         Self {
             id: row.id,
             review_id: row.review_id,
@@ -346,6 +354,8 @@ impl From<VoteRow> for Vote {
             reason: row.reason,
             disposition: row.disposition,
             cast_at: row.cast_at,
+            first_kind,
+            after_dispute: row.after_dispute,
         }
     }
 }
@@ -1205,17 +1215,28 @@ impl<'a> ReviewRepository<'a> {
         .bind(voter_id)
         .fetch_optional(&mut *tx)
         .await?;
+        let (disputed,): (bool,) = sqlx::query_as(
+            "SELECT COUNT(DISTINCT kind) = 2 FROM review_vote
+             WHERE review_id = $1 AND voter_id <> $2 AND disposition = 'active'
+               AND kind IN ('accept', 'reject')",
+        )
+        .bind(review_id)
+        .bind(voter_id)
+        .fetch_one(&mut *tx)
+        .await?;
         let outcome = match current {
             None => {
                 sqlx::query(
-                    "INSERT INTO review_vote (review_id, voter_id, revision, kind, reason)
-                     VALUES ($1, $2, $3, $4, $5)",
+                    "INSERT INTO review_vote
+                         (review_id, voter_id, revision, kind, reason, first_kind, after_dispute)
+                     VALUES ($1, $2, $3, $4, $5, $4, $6)",
                 )
                 .bind(review_id)
                 .bind(voter_id)
                 .bind(revision)
                 .bind(kind.as_str())
                 .bind(reason)
+                .bind(disputed)
                 .execute(&mut *tx)
                 .await?;
                 CastOutcome::Recorded
@@ -1235,13 +1256,19 @@ impl<'a> ReviewRepository<'a> {
             }
             Some((id, held, _)) => {
                 sqlx::query(
-                    "UPDATE review_vote SET kind = $2, reason = $3, revision = $4, cast_at = NOW()
+                    "UPDATE review_vote
+                     SET first_kind = CASE WHEN revision = $4 AND kind <> 'revise'
+                                           THEN COALESCE(first_kind, kind) ELSE $2 END,
+                         after_dispute = CASE WHEN revision = $4 AND kind <> 'revise'
+                                              THEN after_dispute ELSE $5 END,
+                         kind = $2, reason = $3, revision = $4, cast_at = NOW()
                      WHERE id = $1",
                 )
                 .bind(id)
                 .bind(kind.as_str())
                 .bind(reason)
                 .bind(revision)
+                .bind(disputed)
                 .execute(&mut *tx)
                 .await?;
                 CastOutcome::Switched(VoteKind::parse(&held))
@@ -2027,6 +2054,39 @@ mod tests {
             repo.withdraw(review.id, review.submitter_id).await,
             Err(ReviewError::VotesExist)
         ));
+    }
+
+    #[tokio::test]
+    async fn votes_keep_their_first_verdict_until_the_revision_changes() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let repo = ReviewRepository::new(&pool);
+        let review = published_review(&repo, unique(3_500_000_000_000)).await;
+        let (a, b, late) = (unique(50), unique(60), unique(70));
+        let cast = async |voter, kind| {
+            repo.cast_vote(review.id, voter, kind, None).await.unwrap();
+            let vote = repo.active_vote(review.id, voter).await.unwrap().unwrap();
+            (vote.kind, vote.first_kind, vote.after_dispute)
+        };
+        use VoteKind::{Accept, Reject};
+
+        assert_eq!(cast(a, Accept).await, (Accept, Accept, false));
+        assert_eq!(cast(b, Reject).await, (Reject, Reject, false));
+        assert_eq!(cast(late, Accept).await, (Accept, Accept, true));
+        assert_eq!(cast(b, Accept).await, (Accept, Reject, false));
+        assert_eq!(cast(b, Reject).await, (Reject, Reject, false));
+
+        sqlx::query("UPDATE review_vote SET first_kind = NULL WHERE review_id = $1")
+            .bind(review.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(cast(a, Reject).await, (Reject, Accept, false));
+
+        repo.begin_edit(review.id).await.unwrap();
+        repo.save_edit(review.id, &[]).await.unwrap();
+        assert_eq!(cast(b, Accept).await, (Accept, Accept, false));
     }
 
     #[tokio::test]
