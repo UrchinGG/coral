@@ -523,34 +523,14 @@ impl Handler {
                 commands::blacklist::tag::handle_manage_confirm(ctx, component, &self.data).await
             }
             _ if id.starts_with("mt_addbtn:") => {
-                commands::blacklist::tag::handle_manage_add_button(ctx, component, &self.data).await
-            }
-            _ if id.starts_with("mt_add:") => {
-                commands::blacklist::tag::handle_manage_add_select(ctx, component, &self.data).await
-            }
-            _ if id.starts_with("mt_hide:") => {
-                commands::blacklist::tag::handle_manage_hide(ctx, component, &self.data).await
+                commands::blacklist::tag::handle_manage_add_button(ctx, component).await
             }
             _ if id.starts_with("mt_edit:") => {
                 commands::blacklist::tag::handle_manage_edit_button(ctx, component, &self.data)
                     .await
             }
-            _ if id.starts_with("mt_ereason:") => {
-                commands::blacklist::tag::handle_manage_edit_reason_button(
-                    ctx, component, &self.data,
-                )
-                .await
-            }
-            _ if id.starts_with("mt_etype:") => {
-                commands::blacklist::tag::handle_manage_edit_type_button(ctx, component, &self.data)
-                    .await
-            }
             _ if id.starts_with("mt_etypego:") => {
                 commands::blacklist::tag::handle_manage_edit_type_go(ctx, component, &self.data)
-                    .await
-            }
-            _ if id.starts_with("mt_etypesel:") => {
-                commands::blacklist::tag::handle_manage_edit_type_select(ctx, component, &self.data)
                     .await
             }
             _ if id.starts_with("mt_back:") => {
@@ -769,19 +749,11 @@ impl Handler {
                 commands::blacklist::evidence_attach::handle_search_modal(ctx, modal, &self.data)
                     .await
             }
-            _ if id.starts_with("mt_reason:") => {
-                commands::blacklist::tag::handle_manage_reason_modal(ctx, modal, &self.data).await
+            _ if id.starts_with("mt_addform:") => {
+                commands::blacklist::tag::handle_manage_add_form(ctx, modal, &self.data).await
             }
-            _ if id.starts_with("mt_expiry:") => {
-                commands::blacklist::tag::handle_manage_expiry_modal(ctx, modal, &self.data).await
-            }
-            _ if id.starts_with("mt_ereason_m:") => {
-                commands::blacklist::tag::handle_manage_edit_reason_modal(ctx, modal, &self.data)
-                    .await
-            }
-            _ if id.starts_with("mt_etyper:") => {
-                commands::blacklist::tag::handle_manage_edit_type_modal(ctx, modal, &self.data)
-                    .await
+            _ if id.starts_with("mt_editform:") => {
+                commands::blacklist::tag::handle_manage_edit_form(ctx, modal, &self.data).await
             }
             _ if id.starts_with("manage_register_modal:") => {
                 commands::admin::manage::handle_register_modal(ctx, modal, &self.data).await

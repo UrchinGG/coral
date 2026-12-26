@@ -76,7 +76,7 @@ pub async fn handle_modal(
     let Some(review) = ReviewRepository::new(data.db.pool()).get(review_id).await? else {
         return Ok(());
     };
-    let tag_type = selected_type(&modal.data.components);
+    let tag_type = interact::extract_modal_choice(&modal.data.components, TYPE_FIELD);
     let reason = interact::extract_modal_value(&modal.data.components, REASON_FIELD);
     let message = submit(
         ctx,
@@ -162,26 +162,16 @@ async fn open(
 }
 
 fn revision_modal(review_id: i64, live: &Revision) -> CreateModal<'static> {
-    let options: Vec<CreateSelectMenuOption> = blacklist::all()
+    let types = blacklist::all()
         .iter()
-        .filter(|def| REVISION_TAGS.contains(&def.name))
-        .map(|def| {
-            CreateSelectMenuOption::new(def.display_name, def.name)
-                .default_selection(def.name == live.tag_type)
-        })
-        .collect();
-    let tag_type = CreateSelectMenu::new(
-        TYPE_FIELD,
-        CreateSelectMenuKind::String {
-            options: options.into(),
-        },
-    );
+        .copied()
+        .filter(|def| REVISION_TAGS.contains(&def.name));
     let reason = CreateInputText::new(InputTextStyle::Paragraph, REASON_FIELD)
         .value(live.reason.clone())
         .max_length(REASON_MAX_CHARS)
         .required(true);
     CreateModal::new(custom_id(MODAL_ACTION, review_id), "Revision").components(vec![
-        CreateModalComponent::Label(CreateLabel::select_menu("Tag type", tag_type)),
+        interact::tag_type_field(TYPE_FIELD, types, Some(&live.tag_type)),
         CreateModalComponent::Label(CreateLabel::input_text("Reason", reason)),
     ])
 }
@@ -401,18 +391,6 @@ fn refusal(error: ReviewError) -> Result<String> {
             "Voting is paused while the submitter revises this review.".into()
         }
         e => return Err(anyhow!("{e:?}")),
-    })
-}
-
-fn selected_type(components: &[Component]) -> Option<String> {
-    components.iter().find_map(|component| match component {
-        Component::Label(label) => match &label.component {
-            LabelComponent::SelectMenu(menu) if menu.custom_id == TYPE_FIELD => {
-                menu.values.first().map(|v| v.to_string())
-            }
-            _ => None,
-        },
-        _ => None,
     })
 }
 
