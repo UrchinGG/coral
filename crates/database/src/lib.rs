@@ -78,7 +78,7 @@ pub use replay_recordings::{ReplayRecording, ReplayRecordingRepository, suspect_
 pub use review_guide::{ReviewGuideConfig, ReviewGuideRepository};
 pub use review_rules::{ReviewRules, ReviewRulesRepository};
 pub use reviews::{
-    CastOutcome, ConfirmState, ContributedMedia, Evidence, EvidenceKind, EvidencePrompt,
+    CastOutcome, ConfirmState, ContributedMedia, EditLock, Evidence, EvidenceKind, EvidencePrompt,
     PlayerSnapshot, PromptOutcome, PromptTally, PublishedAttachment, RequestStatus, RequestTally,
     RequestVoteChange, Review, ReviewError, ReviewRepository, ReviewStatus, Revision,
     RevisionRequest, StagedMedia, Tally, Vote, VoteKind,

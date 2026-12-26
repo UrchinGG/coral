@@ -2,7 +2,7 @@ use anyhow::Result;
 use blacklist::{format_timestamps, parse_replay, parse_timestamps};
 use serenity::all::*;
 
-use database::{ReviewRepository, ReviewStatus, VoteKind};
+use database::{ReviewRepository, ReviewStatus};
 
 use super::render::{self, ConsoleMode};
 use super::{
@@ -237,9 +237,8 @@ async fn console_mode(data: &Data, loaded: &Loaded) -> Result<ConsoleMode> {
         });
     }
     let repo = ReviewRepository::new(data.db.pool());
-    let votes = repo.active_votes(loaded.review.id).await?;
     Ok(ConsoleMode::Edit {
-        save_clears_votes: votes.iter().any(|v| v.kind == VoteKind::Accept),
+        expires_at: loaded.revision.last_activity_at + edit_idle_window(),
         can_withdraw: !repo.ever_voted(loaded.review.id).await?,
     })
 }
@@ -604,8 +603,10 @@ fn gone_message(loaded: &Loaded) -> String {
     match loaded.review.status {
         ReviewStatus::Draft | ReviewStatus::Expired => EXPIRED_DRAFT.to_string(),
         ReviewStatus::Open => format!(
-            "Your edit was cancelled. The review of `{}` and its votes are unchanged.",
-            loaded.username
+            "This edit of the review of `{}` has ended. Edits are cancelled after {} minutes \
+             without activity, and unsaved changes are lost. Press Edit on the post to start again.",
+            loaded.username,
+            edit_idle_window().num_minutes()
         ),
         ReviewStatus::Voided => "This review was voided.".to_string(),
         ReviewStatus::Accepted | ReviewStatus::Rejected => {

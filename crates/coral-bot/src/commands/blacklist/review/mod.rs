@@ -13,6 +13,7 @@ pub mod console;
 pub mod deadline;
 pub mod edit;
 pub mod guide;
+pub mod post;
 pub mod publish;
 pub mod recorder_status;
 pub mod render;
@@ -46,7 +47,7 @@ pub fn draft_idle_window() -> Duration {
 }
 
 pub fn edit_idle_window() -> Duration {
-    Duration::minutes(3)
+    Duration::minutes(10)
 }
 
 pub fn custom_id(action: &str, review_id: i64) -> String {
