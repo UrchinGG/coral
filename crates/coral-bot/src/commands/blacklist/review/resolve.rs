@@ -81,7 +81,7 @@ pub async fn resolve(
 ) -> Result<Resolution> {
     let repo = ReviewRepository::new(data.db.pool());
     let _closing = super::post::lock_closing(review_id).await;
-    if outcome == Outcome::Accept && lacks_valid_replay(data, review_id).await? {
+    if outcome == Outcome::Accept && lacks_valid_replay(ctx, data, review_id).await? {
         return Ok(Resolution::NeedsValidReplay);
     }
     let (review, votes) = match repo
@@ -113,19 +113,13 @@ pub async fn resolve(
     Ok(Resolution::Resolved)
 }
 
-async fn lacks_valid_replay(data: &Data, review_id: i64) -> Result<bool> {
+async fn lacks_valid_replay(ctx: &Context, data: &Data, review_id: i64) -> Result<bool> {
     let repo = ReviewRepository::new(data.db.pool());
-    let open = repo
-        .get(review_id)
-        .await?
-        .is_some_and(|review| review.status == ReviewStatus::Open);
-    if !open {
-        return Ok(false);
-    }
-    let Some(revision) = repo.live_revision(review_id).await? else {
+    let review = repo.get(review_id).await?;
+    let Some(review) = review.filter(|review| review.status == ReviewStatus::Open) else {
         return Ok(false);
     };
-    let evidence = repo.evidence(review_id, revision.revision).await?;
+    let evidence = super::staff_ping::live_evidence(ctx, data, &review).await?;
     super::staff_ping::only_invalid_replays(data, &evidence).await
 }
 

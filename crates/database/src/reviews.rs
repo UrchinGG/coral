@@ -550,6 +550,7 @@ impl EditLock {
 pub struct EvidenceProgress {
     pub posted: bool,
     pub thread_id: Option<i64>,
+    pub replays_copied: bool,
     /// Media evidence already copied, by evidence id.
     pub copied: Vec<i64>,
 }
@@ -1733,8 +1734,9 @@ impl<'a> ReviewRepository<'a> {
     }
 
     pub async fn evidence_progress(&self, id: i64) -> Result<EvidenceProgress, sqlx::Error> {
-        let (posted, thread_id, copied) = sqlx::query_as(
-            "SELECT evidence_posted_at IS NOT NULL, evidence_thread_id, evidence_media_copied
+        let (posted, thread_id, replays_copied, copied) = sqlx::query_as(
+            "SELECT evidence_posted_at IS NOT NULL, evidence_thread_id,
+                    evidence_replays_copied, evidence_media_copied
              FROM review WHERE id = $1",
         )
         .bind(id)
@@ -1743,6 +1745,7 @@ impl<'a> ReviewRepository<'a> {
         Ok(EvidenceProgress {
             posted,
             thread_id,
+            replays_copied,
             copied,
         })
     }
@@ -1751,13 +1754,21 @@ impl<'a> ReviewRepository<'a> {
     pub async fn begin_evidence_post(&self, id: i64, thread_id: i64) -> Result<(), sqlx::Error> {
         sqlx::query(
             "UPDATE review SET evidence_thread_id = $2, evidence_posted_at = NULL,
-                 evidence_media_copied = '{}'
+                 evidence_replays_copied = FALSE, evidence_media_copied = '{}'
              WHERE id = $1 AND evidence_thread_id IS DISTINCT FROM $2",
         )
         .bind(id)
         .bind(thread_id)
         .execute(self.pool)
         .await?;
+        Ok(())
+    }
+
+    pub async fn mark_replays_copied(&self, id: i64) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE review SET evidence_replays_copied = TRUE WHERE id = $1")
+            .bind(id)
+            .execute(self.pool)
+            .await?;
         Ok(())
     }
 
@@ -2765,16 +2776,19 @@ mod tests {
         let repo = ReviewRepository::new(&pool);
         let review = published_review(&repo, unique(9_800_000_000_000)).await;
         repo.begin_evidence_post(review.id, 7).await.unwrap();
+        repo.mark_replays_copied(review.id).await.unwrap();
         repo.mark_media_copied(review.id, &[1]).await.unwrap();
         repo.mark_media_copied(review.id, &[2]).await.unwrap();
         repo.mark_evidence_posted(review.id).await.unwrap();
         repo.begin_evidence_post(review.id, 7).await.unwrap();
         let progress = repo.evidence_progress(review.id).await.unwrap();
-        assert_eq!((progress.posted, progress.copied), (true, vec![1, 2]));
+        assert!(progress.posted && progress.replays_copied);
+        assert_eq!(progress.copied, [1, 2]);
 
         repo.begin_evidence_post(review.id, 8).await.unwrap();
         let progress = repo.evidence_progress(review.id).await.unwrap();
-        assert_eq!((progress.posted, progress.copied), (false, vec![]));
+        assert!(!progress.posted && !progress.replays_copied);
+        assert!(progress.copied.is_empty());
         assert_eq!(progress.thread_id, Some(8));
     }
 

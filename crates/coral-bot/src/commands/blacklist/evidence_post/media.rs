@@ -11,6 +11,8 @@ use super::{FACE_FILENAME, face_attachment};
 use crate::framework::Data;
 use crate::utils::discord_media::{MessageMedia, message_media};
 
+const READ_ATTEMPTS: usize = 3;
+const READ_AGAIN: Duration = Duration::from_secs(1);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 static DOWNLOADS: LazyLock<reqwest::Client> = LazyLock::new(reqwest::Client::new);
 
@@ -195,6 +197,16 @@ fn render_view(
     }
 }
 
+async fn read_again(ctx: &Context, thread_id: i64) -> Result<Vec<MessageMedia>, EditError> {
+    for _ in 1..READ_ATTEMPTS {
+        if let Ok(media) = current_media(ctx, thread_id).await {
+            return Ok(media);
+        }
+        tokio::time::sleep(READ_AGAIN).await;
+    }
+    current_media(ctx, thread_id).await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn verify(
     ctx: &Context,
@@ -206,7 +218,14 @@ async fn verify(
     held: &HashMap<u64, Vec<u8>>,
     report: &mut EditReport,
 ) -> Result<(), EditError> {
-    let after = current_media(ctx, post.thread_id).await?;
+    let after = match read_again(ctx, post.thread_id).await {
+        Ok(after) => after,
+        Err(e) => {
+            // The files are already on the post. Failing here would make the caller add them twice.
+            tracing::warn!("Could not check evidence thread {}: {e}", post.thread_id);
+            return Ok(());
+        }
+    };
     let present_ids: Vec<u64> = after.iter().map(|m| m.attachment_id.get()).collect();
     let present_names: Vec<&str> = after.iter().map(|m| m.filename.as_str()).collect();
     let broken: Vec<&MessageMedia> = after

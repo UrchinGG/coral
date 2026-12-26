@@ -178,7 +178,7 @@ pub async fn handle_dismiss(
     if ReviewRepository::new(data.db.pool())
         .evidence_posted(review.id)
         .await?
-        || !has_evidence(data, &live_evidence(data, &review).await?).await?
+        || !has_evidence(data, &live_evidence(ctx, data, &review).await?).await?
         || !matches!(player_state(data, &uuid).await?, PlayerState::Ready)
     {
         return Ok(());
@@ -248,7 +248,7 @@ async fn backfill_one(
         return Ok(None);
     };
     if !REVIEW_TAGS.contains(&revision.tag_type.as_str())
-        || !has_evidence(data, &repo.evidence(review_id, revision.revision).await?).await?
+        || !has_evidence(data, &live_evidence(ctx, data, &review).await?).await?
     {
         return Ok(None);
     }
@@ -296,7 +296,8 @@ async fn try_ping_late_recording(ctx: &Context, data: &Data, review_id: i64) -> 
     };
     let uuid = evidence_post::normalize(&review.player_uuid);
     if !matches!(player_state(data, &uuid).await?, PlayerState::Ready)
-        || !needs_confirmation(data, &review).await?
+        || !has_recorded_replay(data, review_id).await?
+        || !needs_confirmation(ctx, data, &review).await?
     {
         return Ok(());
     }
@@ -310,7 +311,24 @@ async fn try_ping_late_recording(ctx: &Context, data: &Data, review_id: i64) -> 
     Ok(())
 }
 
-async fn needs_confirmation(data: &Data, review: &Review) -> Result<bool> {
+/// Whether one of the review's replays can be watched.
+pub async fn has_recorded_replay(data: &Data, review_id: i64) -> Result<bool> {
+    let repo = ReviewRepository::new(data.db.pool());
+    let Some(revision) = repo.live_revision(review_id).await? else {
+        return Ok(false);
+    };
+    let evidence = repo.evidence(review_id, revision.revision).await?;
+    let cited: Vec<Uuid> = cited_replays(&evidence)
+        .iter()
+        .map(|replay| replay.replay_id)
+        .collect();
+    let ready = ReplayRecordingRepository::new(data.db.pool())
+        .ready_among(&cited)
+        .await?;
+    Ok(!ready.is_empty())
+}
+
+async fn needs_confirmation(ctx: &Context, data: &Data, review: &Review) -> Result<bool> {
     let repo = ReviewRepository::new(data.db.pool());
     let Some(revision) = repo.live_revision(review.id).await? else {
         return Ok(false);
@@ -318,7 +336,7 @@ async fn needs_confirmation(data: &Data, review: &Review) -> Result<bool> {
     if !REVIEW_TAGS.contains(&revision.tag_type.as_str()) {
         return Ok(false);
     }
-    let evidence = repo.evidence(review.id, revision.revision).await?;
+    let evidence = live_evidence(ctx, data, review).await?;
     let has_evidence = has_evidence(data, &evidence).await?;
     let uuid = evidence_post::normalize(&review.player_uuid);
     if !has_evidence || is_confirmed(data, &uuid).await? {
@@ -331,7 +349,7 @@ async fn open_confirmation(ctx: &Context, data: &Data, review: &Review) -> Resul
     let Some(thread_id) = review.thread_id else {
         return Ok(false);
     };
-    if !needs_confirmation(data, review).await?
+    if !needs_confirmation(ctx, data, review).await?
         || !ReviewRepository::new(data.db.pool())
             .open_confirm(review.id)
             .await?
@@ -425,24 +443,39 @@ async fn publish(
             });
         }
     }
-    let evidence = live_evidence(data, review).await?;
+    let evidence = live_evidence(ctx, data, review).await?;
     let thread_id = usable_post(ctx, data, target).await?;
     reviews.begin_evidence_post(review.id, thread_id).await?;
     let mut problems = Vec::new();
     let mut complete = true;
-    match copy_replays(ctx, data, thread_id, &evidence, actor).await {
-        Ok(None) => {}
-        Ok(Some(problem)) => problems.push(problem),
+    let replays_copied = reviews.evidence_progress(review.id).await?.replays_copied;
+    let replays = if replays_copied {
+        Ok(None)
+    } else {
+        copy_replays(ctx, data, thread_id, &evidence, actor).await
+    };
+    match replays {
+        Ok(left_out) => {
+            problems.extend(left_out);
+            reviews.mark_replays_copied(review.id).await?;
+        }
         Err(e) => {
             problems.push(e.to_string());
             complete = false;
         }
     }
     match copy_media(ctx, data, review, thread_id, &evidence, actor).await {
-        Ok(lost) if lost.is_empty() => {}
-        Ok(lost) => {
-            problems.push(format!("These files did not upload: {}", lost.join(", ")));
-            complete = false;
+        Ok(copy) => {
+            if !copy.dropped.is_empty() {
+                problems.push(format!("Evidence was lost: {}", copy.dropped.join(", ")));
+            }
+            if !copy.failed.is_empty() {
+                problems.push(format!(
+                    "These files did not upload: {}",
+                    copy.failed.join(", ")
+                ));
+                complete = false;
+            }
         }
         Err(message) => {
             problems.push(message);
@@ -501,8 +534,15 @@ async fn copy_replays(
     )))
 }
 
-/// Copies the review's media that is not on the post yet, and returns the files that did not
-/// arrive.
+#[derive(Default)]
+struct MediaCopy {
+    /// The review's files that did not arrive.
+    failed: Vec<String>,
+    /// Files the post held before and lost in the edit.
+    dropped: Vec<String>,
+}
+
+/// Copies the review's media that is not on the post yet.
 async fn copy_media(
     ctx: &Context,
     data: &Data,
@@ -510,9 +550,9 @@ async fn copy_media(
     thread_id: i64,
     evidence: &[Evidence],
     actor: u64,
-) -> Result<Vec<String>, String> {
+) -> Result<MediaCopy, String> {
     if !evidence.iter().any(|e| e.kind == EvidenceKind::Media) {
-        return Ok(Vec::new());
+        return Ok(MediaCopy::default());
     }
     let unsaved = |e| format!("The evidence post's progress could not be read or saved ({e}).");
     let reviews = ReviewRepository::new(data.db.pool());
@@ -527,17 +567,17 @@ async fn copy_media(
         .filter(|(id, _)| !copied.contains(id))
         .unzip();
     if sources.is_empty() {
-        return Ok(Vec::new());
+        return Ok(MediaCopy::default());
     }
     let report = try_add_sources(ctx, data, thread_id, &sources, actor, None)
         .await?
         .report;
     // The new files are the last ones listed, in the order they were given.
     let added = &report.files[report.files.len() - report.added..];
-    let (mut arrived, mut lost) = (Vec::new(), Vec::new());
+    let (mut arrived, mut failed) = (Vec::new(), Vec::new());
     for ((id, (name, _)), filename) in ids.into_iter().zip(sources).zip(added) {
         if report.lost.contains(filename) {
-            lost.push(name);
+            failed.push(name);
         } else {
             arrived.push(id);
         }
@@ -546,7 +586,13 @@ async fn copy_media(
         .mark_media_copied(review.id, &arrived)
         .await
         .map_err(unsaved)?;
-    Ok(lost)
+    let dropped = report
+        .lost
+        .iter()
+        .filter(|name| !added.contains(name))
+        .cloned()
+        .collect();
+    Ok(MediaCopy { failed, dropped })
 }
 
 async fn usable_post(ctx: &Context, data: &Data, target: &Target) -> Result<i64> {
@@ -583,6 +629,8 @@ pub async fn settle_confirmed(ctx: &Context, data: &Data, uuid: &str, staff: i64
         .awaiting_confirmation(&evidence_post::normalize(uuid))
         .await?;
     for review in waiting {
+        // Accepting it may still be posting its evidence and deciding whether to close the thread.
+        let _closing = super::post::lock_closing(review.id).await;
         settle(ctx, data, &review, ConfirmState::Confirmed(staff)).await?;
     }
     Ok(())
@@ -617,12 +665,34 @@ async fn set_thread_closed(ctx: &Context, thread: ThreadId, closed: bool) {
     }
 }
 
-async fn live_evidence(data: &Data, review: &Review) -> Result<Vec<Evidence>> {
+/// The review's evidence as it is on the post, with the ids of files that were saved without one.
+pub async fn live_evidence(ctx: &Context, data: &Data, review: &Review) -> Result<Vec<Evidence>> {
     let repo = ReviewRepository::new(data.db.pool());
     let Some(revision) = repo.live_revision(review.id).await? else {
         return Ok(Vec::new());
     };
-    Ok(repo.evidence(review.id, revision.revision).await?)
+    let mut evidence = repo.evidence(review.id, revision.revision).await?;
+    let unidentified = |e: &Evidence| e.kind == EvidenceKind::Media && e.attachment_id.is_none();
+    let Some(thread_id) = review.thread_id else {
+        return Ok(evidence);
+    };
+    if !evidence.iter().any(unidentified) {
+        return Ok(evidence);
+    }
+    let (channel, message) = (
+        GenericChannelId::new(thread_id as u64),
+        MessageId::new(thread_id as u64),
+    );
+    let posted = message_media(&ctx.http, channel, message).await?;
+    let matched = super::posted::match_media(&evidence, &posted, &[]);
+    super::publish::save_found_ids(&repo, &evidence, &matched, thread_id).await;
+    for piece in evidence.iter_mut().filter(|e| unidentified(e)) {
+        piece.attachment_id = matched
+            .files
+            .get(&piece.id)
+            .map(|file| file.attachment_id.get() as i64);
+    }
+    Ok(evidence)
 }
 
 /// Whether every piece of evidence is a replay that no longer or never existed.

@@ -684,7 +684,7 @@ async fn discard(
         .await;
     }
     repo.cancel_edit(loaded.review.id).await?;
-    super::publish::rerender_post(ctx, data, loaded.review.id).await;
+    deadline::after_edit_lapse(ctx, data, loaded.review.id);
     interact::edit_component(
         ctx,
         component,

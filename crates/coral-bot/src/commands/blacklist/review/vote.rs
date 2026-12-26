@@ -144,8 +144,7 @@ pub async fn paused(ctx: &Context, data: &Data, review_id: i64) -> Result<bool> 
         return Ok(false);
     }
     if repo.cancel_idle_edit(review_id, edit_idle_window()).await? {
-        let (ctx, data) = (ctx.clone(), data.clone());
-        tokio::spawn(async move { super::publish::rerender_post(&ctx, &data, review_id).await });
+        super::deadline::after_edit_lapse(ctx, data, review_id);
         return Ok(false);
     }
     Ok(true)
@@ -390,7 +389,8 @@ async fn after_vote(
     Ok(())
 }
 
-/// Accepts a review that had the votes for it but was waiting for a valid replay.
+/// Accepts a review that had the votes for it but was waiting for a valid replay. Called when a
+/// recording changes, and when an edit that held this up ends without changes.
 pub async fn accept_if_ready(ctx: &Context, data: &Data, review_id: i64) {
     if let Err(e) = try_accept_if_ready(ctx, data, review_id).await {
         tracing::warn!("Failed to check review {review_id} after a recording changed: {e:#}");
@@ -408,7 +408,9 @@ async fn try_accept_if_ready(ctx: &Context, data: &Data, review_id: i64) -> Resu
     }
     let rules = crate::utils::standing::rules(data).await?;
     let tally = repo.tally(review_id).await?;
-    if resolve::community_outcome(tally, &rules) == Some(Outcome::Accept) {
+    if resolve::community_outcome(tally, &rules) == Some(Outcome::Accept)
+        && super::staff_ping::has_recorded_replay(data, review_id).await?
+    {
         resolve::resolve(ctx, data, review_id, Outcome::Accept, None).await?;
     }
     Ok(())
