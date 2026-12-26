@@ -16,6 +16,9 @@ const BLOCKS: [string, string][] = [
   ["* ", "dg-li"],
   ["> ", "dg-quote"],
 ];
+const FOLDED = "### ";
+const FOLD_HINT =
+  "Separate sections with ---. A section that starts with ### is folded under that heading.";
 const BOT_NAME = "Urchin";
 const PING_BUTTON = "Ping Me For Reviews";
 
@@ -38,10 +41,14 @@ export function guideTab(reviews: Reviews) {
   const update = () => {
     const dirty = input.value !== saved;
     unsaved = dirty;
+    const open = folds(preview).map((fold) => fold.open);
     preview.replaceChildren(...renderGuide(input.value));
+    folds(preview).forEach((fold, index) => {
+      fold.open = open[index] ?? false;
+    });
     note.textContent = dirty
       ? "Unsaved changes. Saving keeps them here; posting to Discord is a separate step."
-      : "";
+      : FOLD_HINT;
     actions.replaceChildren(
       ...(dirty
         ? [
@@ -184,9 +191,50 @@ function discordMessage(body: HTMLElement) {
   );
 }
 
+function folds(preview: HTMLElement) {
+  return [...preview.querySelectorAll<HTMLDetailsElement>(".dg-fold")];
+}
+
+/** Mirrors how the guide is posted: sections that start with a heading are folded under it. */
 export function renderGuide(body: string) {
-  return body.split("\n").map((line) => {
-    if (DIVIDER.test(line)) return el("hr", { className: "dg-hr" });
+  const nodes: HTMLElement[] = [];
+  let afterText = false;
+  for (const section of sections(body)) {
+    const [heading, ...rest] = section.split("\n");
+    const label = heading.startsWith(FOLDED)
+      ? heading.slice(FOLDED.length).replace(/[*`]/g, "").trim()
+      : "";
+    const text = rest.join("\n").trim();
+    if (label && text) {
+      nodes.push(
+        el(
+          "details",
+          { className: "dg-fold" },
+          el("summary", {}, label),
+          ...renderLines(text),
+        ),
+      );
+      afterText = false;
+      continue;
+    }
+    if (afterText) nodes.push(el("hr", { className: "dg-hr" }));
+    nodes.push(...renderLines(section));
+    afterText = true;
+  }
+  return nodes;
+}
+
+function sections(body: string) {
+  const found: string[][] = [[]];
+  for (const line of body.split("\n")) {
+    if (DIVIDER.test(line)) found.push([]);
+    else found[found.length - 1].push(line);
+  }
+  return found.map((lines) => lines.join("\n").trim()).filter(Boolean);
+}
+
+function renderLines(text: string) {
+  return text.split("\n").map((line) => {
     const [prefix, className] = BLOCKS.find(([start]) =>
       line.startsWith(start),
     ) ?? ["", "dg-p"];
