@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use serenity::all::*;
 use serenity::async_trait;
+use tokio::sync::mpsc;
 
 use clients::SkinProvider;
 use coral_redis::{EventPublisher, RedisPool, SyncEventPublisher};
@@ -16,6 +17,7 @@ use crate::{
         blacklist::tag::PendingOverwrite,
         stats::{OverallCache, SessionCacheEntry, bedwars::Bedwars, duels::Duels},
     },
+    failure_log::Failure,
     interact::custom_id_name,
 };
 
@@ -116,20 +118,56 @@ fn subcommand_of(option: &CommandDataOption) -> Option<(&str, &[CommandDataOptio
     }
 }
 
+/// Discord drops an interaction that is not answered within three seconds, so its age tells a slow
+/// reply from a refused one.
+fn log_failure(interaction: &Interaction, error: &anyhow::Error) {
+    let (id, kind, name, user, channel) = match interaction {
+        Interaction::Command(i) => {
+            let name = format!("/{}", command_name(&i.data));
+            (i.id, "Command", name, i.user.id, i.channel_id)
+        }
+        Interaction::Autocomplete(i) => {
+            let name = format!("/{}", command_name(&i.data));
+            (i.id, "Autocomplete", name, i.user.id, i.channel_id)
+        }
+        Interaction::Component(i) => {
+            let name = custom_id_name(&i.data.custom_id).to_owned();
+            (i.id, "Button", name, i.user.id, i.channel_id)
+        }
+        Interaction::Modal(i) => {
+            let name = custom_id_name(&i.data.custom_id).to_owned();
+            (i.id, "Form", name, i.user.id, i.channel_id)
+        }
+        _ => return,
+    };
+    let age = Timestamp::now().timestamp_millis() - id.created_at().timestamp_millis();
+    tracing::error!(
+        user = user.get(),
+        channel = channel.get(),
+        "{kind} {name} failed after {:.1}s: {error:#}",
+        age.max(0) as f64 / 1000.0
+    );
+}
+
 pub struct Handler {
     data: Data,
     background_started: Once,
+    failures: Mutex<Option<mpsc::Receiver<Failure>>>,
 }
 
 impl Handler {
-    pub fn new(data: Data) -> Self {
+    pub fn new(data: Data, failures: mpsc::Receiver<Failure>) -> Self {
         Self {
             data,
             background_started: Once::new(),
+            failures: Mutex::new(Some(failures)),
         }
     }
 
     fn start_background_tasks(&self, ctx: &Context) {
+        if let Some(failures) = self.failures.lock().unwrap().take() {
+            crate::failure_log::spawn(ctx.clone(), self.data.clone(), failures);
+        }
         crate::events::spawn_subscriber(ctx.clone(), self.data.clone());
         crate::events::spawn_sync_subscriber(ctx.clone(), self.data.clone());
         commands::blacklist::review::guide::spawn_guide_watcher(ctx.clone(), self.data.clone());
@@ -778,7 +816,7 @@ impl Handler {
         };
 
         if let Err(e) = result {
-            tracing::error!("Interaction error: {e}");
+            log_failure(&interaction, &e);
 
             let container = CreateComponent::Container(
                 CreateContainer::new(vec![crate::utils::text(

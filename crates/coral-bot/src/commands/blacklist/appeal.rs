@@ -263,7 +263,7 @@ pub(crate) async fn send_dm(ctx: &Context, user_id: UserId, content: &str) -> bo
     let channel = match user_id.create_dm_channel(&ctx.http).await {
         Ok(channel) => channel,
         Err(e) => {
-            tracing::warn!("Could not open DM channel with {user_id}: {e}");
+            tracing::info!("Could not open DM channel with {user_id}: {e}");
             return false;
         }
     };
@@ -278,7 +278,7 @@ pub(crate) async fn send_dm(ctx: &Context, user_id: UserId, content: &str) -> bo
     {
         Ok(_) => true,
         Err(e) => {
-            tracing::warn!("Could not send DM to {user_id}: {e}");
+            tracing::info!("Could not send DM to {user_id}: {e}");
             false
         }
     }
