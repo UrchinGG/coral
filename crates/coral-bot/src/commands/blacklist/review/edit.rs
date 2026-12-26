@@ -114,7 +114,7 @@ async fn publish_session(ctx: &Context, data: &Data, loaded: &Loaded) -> Result<
         .await
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
     // Read again under the locks: media may have been added to the post since the button was pressed.
-    let loaded = &load_working(ctx, data, loaded.review.id)
+    let mut loaded = load_working(ctx, data, loaded.review.id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("review has no working revision"))?;
     let staged = repo
@@ -126,8 +126,9 @@ async fn publish_session(ctx: &Context, data: &Data, loaded: &Loaded) -> Result<
     let uploading: Vec<&str> = staged.iter().map(|file| file.filename.as_str()).collect();
     let matched = match_media(&loaded.evidence, &existing, &uploading);
     let urls = media_urls(&matched, &existing, &loaded.review.player_uuid);
+    loaded.evidence.retain(|e| !matched.absent.contains(&e.id));
     let components = render::public_post(
-        loaded,
+        &loaded,
         &PostState {
             revise_supporters: repo.revise_supporters(loaded.review.id).await?,
             votes: &[],
@@ -141,6 +142,7 @@ async fn publish_session(ctx: &Context, data: &Data, loaded: &Loaded) -> Result<
     for item in existing.iter().filter(|m| {
         !m.in_gallery
             || matched
+                .files
                 .values()
                 .any(|kept| kept.attachment_id == m.attachment_id)
     }) {

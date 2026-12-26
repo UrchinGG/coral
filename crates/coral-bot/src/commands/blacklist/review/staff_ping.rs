@@ -361,8 +361,10 @@ async fn media_sources(
     let mut missing = Vec::new();
     for item in evidence.iter().filter(|e| e.kind == EvidenceKind::Media) {
         let name = item.filename.clone().unwrap_or_default();
-        match matched.get(&item.id) {
+        match matched.files.get(&item.id) {
             Some(media) => sources.push((name, media.url.clone())),
+            // It was never uploaded, so there is nothing to copy.
+            None if item.attachment_id.is_none() && matched.absent.contains(&item.id) => {}
             None => missing.push(name),
         }
     }

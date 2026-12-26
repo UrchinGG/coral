@@ -8,14 +8,22 @@ use super::face_filename;
 use super::render::MediaUrls;
 use crate::utils::discord_media::MessageMedia;
 
-/// Matches media evidence to the files on the post, by evidence id. The saved attachment id decides;
+pub struct Matched<'a> {
+    /// The file of each piece, by evidence id.
+    pub files: HashMap<i64, &'a MessageMedia>,
+    /// Pieces the post has no file for. Showing one makes Discord refuse the whole post.
+    pub absent: HashSet<i64>,
+}
+
+/// Matches media evidence to the files on the post. The saved attachment id decides;
 /// a piece without a usable one is found by its filename, or by its place in the gallery when
-/// exactly as many files as pieces are left. `uploading` names files that are not on the post yet.
+/// exactly as many files as pieces are left. When no file is left, the remaining pieces are absent.
+/// `uploading` names files that are not on the post yet.
 pub fn match_media<'a>(
     evidence: &[Evidence],
     posted: &'a [MessageMedia],
     uploading: &[&str],
-) -> HashMap<i64, &'a MessageMedia> {
+) -> Matched<'a> {
     let mut found = HashMap::new();
     let mut taken = HashSet::new();
     let mut lost = Vec::new();
@@ -50,8 +58,22 @@ pub fn match_media<'a>(
         .iter()
         .filter(|m| m.in_gallery && !taken.contains(&m.attachment_id))
         .collect();
+    let mut absent = HashSet::new();
     if lost.len() == left.len() {
         found.extend(lost.iter().map(|piece| piece.id).zip(left));
+    } else if left.is_empty() {
+        for piece in lost {
+            absent.insert(piece.id);
+            let name = piece.filename.as_deref().unwrap_or_default();
+            if piece.attachment_id.is_some() {
+                tracing::warn!("Media {name} of review {} left its post", piece.review_id);
+            } else {
+                tracing::info!(
+                    "Media {name} of review {} never reached its post",
+                    piece.review_id
+                );
+            }
+        }
     } else if let Some(piece) = lost.first() {
         let names = |files: Vec<&str>| files.join(", ");
         tracing::warn!(
@@ -61,7 +83,10 @@ pub fn match_media<'a>(
             names(left.iter().map(|m| m.filename.as_str()).collect()),
         );
     }
-    found
+    Matched {
+        files: found,
+        absent,
+    }
 }
 
 fn is_uploading(piece: &Evidence, uploading: &[&str]) -> bool {
@@ -71,13 +96,10 @@ fn is_uploading(piece: &Evidence, uploading: &[&str]) -> bool {
         .is_some_and(|name| uploading.contains(&name))
 }
 
-pub fn media_urls(
-    matched: &HashMap<i64, &MessageMedia>,
-    posted: &[MessageMedia],
-    player_uuid: &str,
-) -> MediaUrls {
+pub fn media_urls(matched: &Matched<'_>, posted: &[MessageMedia], player_uuid: &str) -> MediaUrls {
     MediaUrls {
         evidence: matched
+            .files
             .iter()
             .map(|(id, file)| (*id, file.url.clone()))
             .collect(),
@@ -126,6 +148,7 @@ mod tests {
 
     fn ids(evidence: &[Evidence], posted: &[MessageMedia], uploading: &[&str]) -> Vec<(i64, u64)> {
         let mut ids: Vec<(i64, u64)> = match_media(evidence, posted, uploading)
+            .files
             .into_iter()
             .map(|(id, file)| (id, file.attachment_id.get()))
             .collect();
@@ -160,7 +183,24 @@ mod tests {
     fn a_new_upload_never_takes_the_place_of_a_removed_file() {
         let posted = [file(8, "A_1.png")];
         let evidence = [piece(2, "A_1.png", None)];
-        assert!(ids(&evidence, &posted, &["A_1.png"]).is_empty());
+        let matched = match_media(&evidence, &posted, &["A_1.png"]);
+        assert!(matched.files.is_empty() && matched.absent.is_empty());
+    }
+
+    #[test]
+    fn a_piece_is_absent_only_when_no_file_could_be_it() {
+        let evidence = [piece(1, "A_1.mp4", None), piece(2, "A_2.png", Some(9))];
+        let absent = |posted: &[MessageMedia]| {
+            let mut ids: Vec<i64> = match_media(&evidence, posted, &[])
+                .absent
+                .into_iter()
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(absent(&[]), [1, 2]);
+        assert_eq!(absent(&[file(9, "A_2.png")]), [1]);
+        assert!(absent(&[file(7, "x.png"), file(8, "y.mp4"), file(9, "A_2.png")]).is_empty());
     }
 
     #[test]

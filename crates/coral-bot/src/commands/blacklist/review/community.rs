@@ -390,7 +390,7 @@ async fn attach_to_post(
     downloads: &[Download],
 ) -> Result<()> {
     let _updating = super::post::lock(review_id).await;
-    let Some(loaded) = load_live(ctx, data, review_id).await? else {
+    let Some(mut loaded) = load_live(ctx, data, review_id).await? else {
         anyhow::bail!("review has no live revision");
     };
     let thread_id = loaded
@@ -404,6 +404,7 @@ async fn attach_to_post(
     let uploading: Vec<&str> = downloads.iter().map(|d| d.filename.as_str()).collect();
     let matched = match_media(&loaded.evidence, &existing, &uploading);
     let urls = media_urls(&matched, &existing, &loaded.review.player_uuid);
+    loaded.evidence.retain(|e| !matched.absent.contains(&e.id));
     let votes = repo.active_votes(review_id).await?;
     let components = render::public_post(
         &loaded,
