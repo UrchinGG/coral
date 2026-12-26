@@ -1,14 +1,15 @@
 use anyhow::Result;
 use blacklist::EMOTE_TAG;
+use chrono::{Duration, Utc};
 use serenity::all::*;
 
 use database::{
-    BlacklistRepository, EvidenceKind, PublishedAttachment, ReviewError, ReviewRepository,
-    ReviewStatus,
+    BlacklistRepository, Evidence, EvidenceKind, PublishedAttachment, ReviewError,
+    ReviewRepository, ReviewStatus,
 };
 
 use super::super::channel::player_snapshot;
-use super::posted::{match_media, media_urls};
+use super::posted::{Matched, match_media, media_urls};
 use super::render::{self, MediaUrls, PostState};
 use super::{ForumTags, Loaded, custom_id, deadline, face_attachment, face_filename, load_live};
 use crate::framework::Data;
@@ -16,6 +17,7 @@ use crate::interact;
 use crate::utils::discord_media::message_media;
 use crate::utils::{separator, text};
 
+const UPLOAD_WINDOW: Duration = Duration::minutes(5);
 const CARD_FILENAME: &str = "bedwars.png";
 const CONFIRMED_REFUSAL: &str =
     "This player is a confirmed cheater. Only staff can change a confirmed tag.";
@@ -350,6 +352,7 @@ pub async fn try_rerender_post(ctx: &Context, data: &Data, review_id: i64) -> Re
     let media = message_media(&ctx.http, channel_id, message_id).await?;
     let matched = match_media(&loaded.evidence, &media, &[]);
     let urls = media_urls(&matched, &media, &loaded.review.player_uuid);
+    save_found_ids(&repo, &loaded.evidence, &matched, thread_id).await;
     loaded.evidence.retain(|e| !matched.absent.contains(&e.id));
     let components = render::public_post(
         &loaded,
@@ -377,6 +380,38 @@ pub async fn try_rerender_post(ctx: &Context, data: &Data, review_id: i64) -> Re
     )
     .await?;
     Ok(())
+}
+
+/// Saves the ids of files that were found by name without one. A file added just now may still be
+/// uploading, and one found by its place is only a guess.
+pub async fn save_found_ids(
+    repo: &ReviewRepository<'_>,
+    evidence: &[Evidence],
+    matched: &Matched<'_>,
+    thread_id: i64,
+) {
+    let Some(review_id) = evidence.first().map(|e| e.review_id) else {
+        return;
+    };
+    let settled = Utc::now() - UPLOAD_WINDOW;
+    let found: Vec<(String, i64)> = evidence
+        .iter()
+        .filter(|e| e.attachment_id.is_none() && e.added_at < settled)
+        .filter_map(|e| {
+            let file = matched.files.get(&e.id)?;
+            (e.filename.as_deref() == Some(file.filename.as_str()))
+                .then(|| (file.filename.clone(), file.attachment_id.get() as i64))
+        })
+        .collect();
+    if found.is_empty() {
+        return;
+    }
+    if let Err(e) = repo
+        .attach_contributed_media(review_id, thread_id, &found)
+        .await
+    {
+        tracing::warn!("Failed to save file ids of review {review_id}: {e}");
+    }
 }
 
 pub async fn set_forum_tags(

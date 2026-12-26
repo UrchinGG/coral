@@ -16,6 +16,15 @@ const HOLDS_CONFIRMED: &str = "EXISTS (
     ) latest
     WHERE latest.kind = 'tag_set' AND (latest.expires_at IS NULL OR latest.expires_at > NOW()))";
 
+const HOLDS_CHEATER: &str = "EXISTS (
+    SELECT 1 FROM (
+        SELECT DISTINCT ON (tag_type) kind, expires_at FROM player_events pe
+        WHERE pe.uuid = evidence_post.uuid AND pe.tag_type IN ('closet_cheater', 'blatant_cheater', 'confirmed_cheater')
+          AND pe.kind IN ('tag_set', 'tag_clear')
+        ORDER BY tag_type, ts DESC, id DESC
+    ) latest
+    WHERE latest.kind = 'tag_set' AND (latest.expires_at IS NULL OR latest.expires_at > NOW()))";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
     Coral,
@@ -168,11 +177,19 @@ impl<'a> EvidencePostRepository<'a> {
         Ok(deleted.rows_affected() > 0)
     }
 
-    pub async fn delete_missing(&self, present: &[i64]) -> Result<u64, sqlx::Error> {
-        let deleted = sqlx::query("DELETE FROM evidence_post WHERE NOT (thread_id = ANY($1))")
-            .bind(present)
-            .execute(self.pool)
-            .await?;
+    /// Unindexes posts that are not in `present`, a list that was started at `listed_at`.
+    pub async fn delete_missing(
+        &self,
+        present: &[i64],
+        listed_at: DateTime<Utc>,
+    ) -> Result<u64, sqlx::Error> {
+        let deleted = sqlx::query(
+            "DELETE FROM evidence_post WHERE NOT (thread_id = ANY($1)) AND created_at < $2",
+        )
+        .bind(present)
+        .bind(listed_at)
+        .execute(self.pool)
+        .await?;
         Ok(deleted.rows_affected())
     }
 
@@ -297,10 +314,13 @@ impl<'a> EvidencePostRepository<'a> {
         Ok(rows.into_iter().map(EvidencePost::from).collect())
     }
 
-    pub async fn confirmed_without_tag(&self) -> Result<Vec<EvidencePost>, sqlx::Error> {
+    /// Live posts whose player no longer holds the tag they are evidence for.
+    pub async fn live_without_tag(&self) -> Result<Vec<EvidencePost>, sqlx::Error> {
         let rows: Vec<PostRow> = sqlx::query_as(&format!(
             "SELECT {POST_COLUMNS} FROM evidence_post
-             WHERE status = 'confirmed' AND NOT {HOLDS_CONFIRMED}"
+             WHERE (status = 'confirmed' AND NOT {HOLDS_CONFIRMED})
+                OR (status = 'pending' AND pending_tag_type IS NULL
+                    AND created_at < NOW() - INTERVAL '10 minutes' AND NOT {HOLDS_CHEATER})"
         ))
         .fetch_all(self.pool)
         .await?;
@@ -434,6 +454,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_old_unconfirmed_post_is_orphaned_once_no_cheater_tag_is_left() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let repo = EvidencePostRepository::new(&pool);
+        let uuid = format!("{:032x}", unique());
+        let (old, new) = (unique(), unique());
+        let hour_ago = Utc::now() - chrono::Duration::hours(1);
+        for (thread_id, created_at) in [(old, hour_ago), (new, Utc::now())] {
+            repo.insert(NewPost {
+                thread_id,
+                uuid: &uuid,
+                origin: Origin::Coral,
+                status: Some(PostStatus::Pending),
+                title: "Hexze | orphan",
+                created_at,
+            })
+            .await
+            .unwrap();
+        }
+        let orphans = async || {
+            let posts = repo.live_without_tag().await.unwrap();
+            let ours = posts.iter().filter(|post| post.uuid == uuid);
+            ours.map(|post| post.thread_id).collect::<Vec<_>>()
+        };
+        assert_eq!(orphans().await, [old]);
+
+        crate::BlacklistRepository::new(&pool)
+            .add_event(
+                &uuid,
+                "closet_cheater",
+                "reach",
+                false,
+                None,
+                None,
+                None,
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(orphans().await.is_empty());
+    }
+
+    #[tokio::test]
     async fn canonical_prefers_newest_coral_and_link_falls_back_to_legacy() {
         let Some(pool) = test_pool().await else {
             return;
@@ -504,7 +568,7 @@ mod tests {
         assert_eq!(post.pending, Some(pending));
         assert_eq!(post.status, Some(PostStatus::Confirmed));
         assert!(
-            repo.confirmed_without_tag()
+            repo.live_without_tag()
                 .await
                 .unwrap()
                 .iter()

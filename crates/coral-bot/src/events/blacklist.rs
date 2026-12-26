@@ -43,13 +43,16 @@ async fn handle_event(ctx: &Context, data: &Data, event: BlacklistEvent) -> anyh
         BlacklistEvent::TagAdded {
             uuid,
             tag_id,
+            added_by,
             silent,
             review_url,
-            ..
         } => {
             let tag = fetch_event(&repo, tag_id, "TagAdded").await?;
             if let (Some(tag_type), Some(expires_at)) = (tag.tag_type.clone(), tag.expires_at) {
                 schedule_expiry(data.clone(), uuid.clone(), tag_type, tag_id, expires_at);
+            }
+            if is_confirmed(&tag) {
+                settle_confirmed(ctx, data, &uuid, added_by).await;
             }
             let all_tags = repo.get_active_tags(&uuid).await.unwrap_or_default();
             let name = resolve_name(data, &uuid).await;
@@ -84,6 +87,10 @@ async fn handle_event(ctx: &Context, data: &Data, event: BlacklistEvent) -> anyh
             }
             if is_confirmed(&old_tag) && !is_confirmed(&new_tag) {
                 archive_evidence(ctx, data, &uuid).await;
+            }
+            sync_unconfirmed_evidence(ctx, data, &uuid).await;
+            if is_confirmed(&new_tag) {
+                settle_confirmed(ctx, data, &uuid, overwritten_by).await;
             }
             let all_tags = repo.get_active_tags(&uuid).await.unwrap_or_default();
             let name = resolve_name(data, &uuid).await;
@@ -126,6 +133,7 @@ async fn handle_event(ctx: &Context, data: &Data, event: BlacklistEvent) -> anyh
             if is_confirmed(&tag) {
                 archive_evidence(ctx, data, &uuid).await;
             }
+            sync_unconfirmed_evidence(ctx, data, &uuid).await;
             let name = resolve_name(data, &uuid).await;
             channel::post_tag_removed(
                 ctx,
@@ -204,6 +212,16 @@ async fn handle_event(ctx: &Context, data: &Data, event: BlacklistEvent) -> anyh
     Ok(())
 }
 
+/// The tag may have been confirmed somewhere else than on the review.
+async fn settle_confirmed(ctx: &Context, data: &Data, uuid: &str, staff: i64) {
+    if let Err(e) =
+        crate::commands::blacklist::review::staff_ping::settle_confirmed(ctx, data, uuid, staff)
+            .await
+    {
+        tracing::error!("Closing the confirmation of {uuid} failed: {e}");
+    }
+}
+
 fn is_confirmed(tag: &PlayerEvent) -> bool {
     tag.tag_type.as_deref() == Some("confirmed_cheater")
 }
@@ -213,6 +231,14 @@ async fn archive_evidence(ctx: &Context, data: &Data, uuid: &str) {
         crate::commands::blacklist::evidence_post::ops::archive_for_player(ctx, data, uuid).await
     {
         tracing::error!("Archiving the evidence post for {uuid} failed: {e}");
+    }
+}
+
+async fn sync_unconfirmed_evidence(ctx: &Context, data: &Data, uuid: &str) {
+    if let Err(e) =
+        crate::commands::blacklist::evidence_post::ops::sync_unconfirmed(ctx, data, uuid).await
+    {
+        tracing::error!("Updating the evidence post for {uuid} failed: {e}");
     }
 }
 

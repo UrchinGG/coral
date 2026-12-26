@@ -6,7 +6,7 @@ use database::{
     ReviewStatus, VoteKind,
 };
 
-use super::resolve::{self, Outcome};
+use super::resolve::{self, Outcome, Resolution};
 use super::{custom_id_with, edit_idle_window, load_live};
 use crate::commands::blacklist::channel;
 use crate::framework::{AccessRank, AccessRankExt, Data};
@@ -144,8 +144,7 @@ pub async fn paused(ctx: &Context, data: &Data, review_id: i64) -> Result<bool> 
         return Ok(false);
     }
     if repo.cancel_idle_edit(review_id, edit_idle_window()).await? {
-        let (ctx, data) = (ctx.clone(), data.clone());
-        tokio::spawn(async move { super::publish::rerender_post(&ctx, &data, review_id).await });
+        super::deadline::after_edit_lapse(ctx, data, review_id);
         return Ok(false);
     }
     Ok(true)
@@ -274,24 +273,25 @@ async fn resolve_now(
     } else {
         Outcome::Accept
     };
-    let resolved = resolve::resolve(ctx, data, review.id, outcome, Some(voter)).await?;
-    let message = if resolved {
-        let label = tag_label(data, review.id).await?;
-        let player = player_name(ctx, data, review.id).await?;
-        let action = if outcome == Outcome::Accept {
-            "approved"
-        } else {
-            "rejected"
-        };
-        let tally = ReviewRepository::new(data.db.pool())
-            .tally(review.id)
-            .await?;
-        format!(
-            "You **{action}** the {label} tag on `{player}`.\n{}",
-            tally_line(tally)
-        )
-    } else {
-        "This review is already resolved.".to_string()
+    let message = match resolve::resolve(ctx, data, review.id, outcome, Some(voter)).await? {
+        Resolution::Resolved => {
+            let label = tag_label(data, review.id).await?;
+            let player = player_name(ctx, data, review.id).await?;
+            let action = if outcome == Outcome::Accept {
+                "approved"
+            } else {
+                "rejected"
+            };
+            let tally = ReviewRepository::new(data.db.pool())
+                .tally(review.id)
+                .await?;
+            format!(
+                "You **{action}** the {label} tag on `{player}`.\n{}",
+                tally_line(tally)
+            )
+        }
+        Resolution::AlreadyResolved => "This review is already resolved.".to_string(),
+        Resolution::NeedsValidReplay => resolve::NEEDS_VALID_REPLAY.to_string(),
     };
     respond(ctx, component, vec![text(message)]).await
 }
@@ -342,6 +342,25 @@ async fn cast(
     Ok(message)
 }
 
+async fn notify_needs_replay(ctx: &Context, review: &Review) {
+    let Some(thread_id) = review.thread_id else {
+        return;
+    };
+    let message = CreateMessage::new()
+        .flags(MessageFlags::IS_COMPONENTS_V2)
+        .components(vec![CreateComponent::TextDisplay(CreateTextDisplay::new(
+            resolve::NEEDS_VALID_REPLAY,
+        ))]);
+    let thread = GenericChannelId::new(thread_id as u64);
+    if let Err(e) = ctx
+        .http
+        .send_message(thread, Vec::<CreateAttachment>::new(), &message)
+        .await
+    {
+        tracing::warn!("Failed to ask for a replay on review {}: {e}", review.id);
+    }
+}
+
 async fn after_vote(
     ctx: &Context,
     data: &Data,
@@ -356,9 +375,43 @@ async fn after_vote(
     let rules = crate::utils::standing::rules(data).await?;
     match resolve::community_outcome(tally, &rules) {
         Some(outcome) => {
-            resolve::resolve(ctx, data, review.id, outcome, None).await?;
+            let resolution = resolve::resolve(ctx, data, review.id, outcome, None).await?;
+            if resolution == Resolution::NeedsValidReplay {
+                // Say so once, when the vote first reaches the threshold.
+                if resolve::community_outcome(before, &rules).is_none() {
+                    notify_needs_replay(ctx, review).await;
+                }
+                super::publish::rerender_post(ctx, data, review.id).await;
+            }
         }
         None => super::publish::rerender_post(ctx, data, review.id).await,
+    }
+    Ok(())
+}
+
+/// Accepts a review that had the votes for it but was waiting for a valid replay. Called when a
+/// recording changes, and when an edit that held this up ends without changes.
+pub async fn accept_if_ready(ctx: &Context, data: &Data, review_id: i64) {
+    if let Err(e) = try_accept_if_ready(ctx, data, review_id).await {
+        tracing::warn!("Failed to check review {review_id} after a recording changed: {e:#}");
+    }
+}
+
+async fn try_accept_if_ready(ctx: &Context, data: &Data, review_id: i64) -> Result<()> {
+    let repo = ReviewRepository::new(data.db.pool());
+    let open = repo
+        .get(review_id)
+        .await?
+        .is_some_and(|review| review.status == ReviewStatus::Open);
+    if !open || repo.edit_session(review_id).await?.is_some() {
+        return Ok(());
+    }
+    let rules = crate::utils::standing::rules(data).await?;
+    let tally = repo.tally(review_id).await?;
+    if resolve::community_outcome(tally, &rules) == Some(Outcome::Accept)
+        && super::staff_ping::has_recorded_replay(data, review_id).await?
+    {
+        resolve::resolve(ctx, data, review_id, Outcome::Accept, None).await?;
     }
     Ok(())
 }

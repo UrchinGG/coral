@@ -48,6 +48,16 @@ impl Outcome {
     }
 }
 
+pub const NEEDS_VALID_REPLAY: &str = "This review can't be accepted: its replay doesn't exist or \
+     expired before it was recorded. Edit the review to add a valid replay or a clip.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resolution {
+    Resolved,
+    AlreadyResolved,
+    NeedsValidReplay,
+}
+
 pub fn community_outcome(tally: Tally, rules: &ReviewRules) -> Option<Outcome> {
     if tally.accept >= rules.accept_threshold && tally.reject == 0 {
         Some(Outcome::Accept)
@@ -68,9 +78,12 @@ pub async fn resolve(
     review_id: i64,
     outcome: Outcome,
     staff: Option<u64>,
-) -> Result<bool> {
+) -> Result<Resolution> {
     let repo = ReviewRepository::new(data.db.pool());
     let _closing = super::post::lock_closing(review_id).await;
+    if outcome == Outcome::Accept && lacks_valid_replay(ctx, data, review_id).await? {
+        return Ok(Resolution::NeedsValidReplay);
+    }
     let (review, votes) = match repo
         .resolve(
             review_id,
@@ -81,7 +94,7 @@ pub async fn resolve(
         .await
     {
         Ok(resolved) => resolved,
-        Err(ReviewError::WrongStatus(_)) => return Ok(false),
+        Err(ReviewError::WrongStatus(_)) => return Ok(Resolution::AlreadyResolved),
         Err(e) => return Err(anyhow::anyhow!("{e:?}")),
     };
     score(data, &review, &votes, outcome).await;
@@ -97,7 +110,17 @@ pub async fn resolve(
     finish(ctx, data, &review, !awaiting_confirmation).await;
     applied
         .with_context(|| format!("review {review_id} was accepted but its tag was not added"))?;
-    Ok(true)
+    Ok(Resolution::Resolved)
+}
+
+async fn lacks_valid_replay(ctx: &Context, data: &Data, review_id: i64) -> Result<bool> {
+    let repo = ReviewRepository::new(data.db.pool());
+    let review = repo.get(review_id).await?;
+    let Some(review) = review.filter(|review| review.status == ReviewStatus::Open) else {
+        return Ok(false);
+    };
+    let evidence = super::staff_ping::live_evidence(ctx, data, &review).await?;
+    super::staff_ping::only_invalid_replays(data, &evidence).await
 }
 
 pub async fn announce(ctx: &Context, data: &Data, review: &Review, verb: &str, staff: Option<u64>) {

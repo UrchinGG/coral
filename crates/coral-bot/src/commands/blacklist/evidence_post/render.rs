@@ -8,9 +8,10 @@ use crate::framework::Data;
 use crate::utils::{format_uuid_dashed, sanitize_reason, separator, text};
 
 const WATCH_LABEL: &str = "Watch";
-const REVIEW_TAGS: &[&str] = &["confirmed_cheater", "blatant_cheater", "closet_cheater"];
+pub const CHEATER_TAGS: &[&str] = &["confirmed_cheater", "blatant_cheater", "closet_cheater"];
 
 pub struct TagView {
+    pub tag_type: Option<String>,
     pub reason: String,
     pub added_line: Option<String>,
     pub reviewed_line: Option<String>,
@@ -20,11 +21,12 @@ pub async fn tag_view(ctx: &Context, data: &Data, post: &EvidencePost) -> anyhow
     let tags = BlacklistRepository::new(data.db.pool())
         .get_active_tags(&post.uuid)
         .await?;
-    let tag = REVIEW_TAGS
+    let tag = CHEATER_TAGS
         .iter()
         .find_map(|wanted| tags.iter().find(|t| t.tag_type.as_deref() == Some(*wanted)));
     if let Some(tag) = tag {
         return Ok(TagView {
+            tag_type: tag.tag_type.clone(),
             reason: tag.reason.clone().unwrap_or_default(),
             added_line: Some(format_added_line(ctx, tag).await),
             reviewed_line: format_reviewed_line(ctx, tag.reviewed_by.as_deref()).await,
@@ -33,12 +35,14 @@ pub async fn tag_view(ctx: &Context, data: &Data, post: &EvidencePost) -> anyhow
     if let Some(pending) = &post.pending {
         let name = super::super::channel::get_username(ctx, pending.by as u64).await;
         return Ok(TagView {
+            tag_type: Some(pending.tag_type.clone()),
             reason: pending.reason.clone(),
             added_line: Some(format!("> -# **\\- Added by `@{name}`**")),
             reviewed_line: None,
         });
     }
     Ok(TagView {
+        tag_type: None,
         reason: String::new(),
         added_line: None,
         reviewed_line: None,
@@ -52,7 +56,7 @@ pub fn live(
     refs: &Refs,
 ) -> Vec<CreateComponent<'static>> {
     let block = format_tag_block(
-        "confirmed_cheater",
+        tag.tag_type.as_deref().unwrap_or("confirmed_cheater"),
         &sanitize_reason(&tag.reason),
         "",
         tag.added_line.as_deref(),
@@ -251,4 +255,36 @@ pub fn notice(
         parts.push(text(format!("-# {line}")));
     }
     vec![CreateComponent::Container(CreateContainer::new(parts))]
+}
+
+#[cfg(test)]
+mod tests {
+    use uuid::Uuid;
+
+    use super::super::{MAX_EVIDENCE_ITEMS, MAX_POST_REPLAYS};
+    use super::*;
+    use crate::utils::component_limits::assert_sendable;
+
+    #[test]
+    fn a_full_post_fits_in_one_message() {
+        let uuid = "0".repeat(32);
+        let tag = TagView {
+            tag_type: Some("closet_cheater".into()),
+            reason: "reach".into(),
+            added_line: None,
+            reviewed_line: None,
+        };
+        let refs = Refs {
+            gallery: vec!["https://example.com/a.png".into(); MAX_EVIDENCE_ITEMS],
+            replays: (0..MAX_POST_REPLAYS)
+                .map(|_| PostReplay {
+                    replay_id: Uuid::new_v4(),
+                    timestamps: None,
+                })
+                .collect(),
+            face: format!("attachment://{FACE_FILENAME}"),
+        };
+        assert_sendable(&live("Hexze", &uuid, &tag, &refs));
+        assert_sendable(&archived("Hexze", &uuid, &refs));
+    }
 }
