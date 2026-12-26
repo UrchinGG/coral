@@ -4,7 +4,7 @@ use serenity::all::*;
 
 use database::{
     BlacklistRepository, ConfirmState, Evidence, EvidenceKind, EvidencePostRepository, PostReplay,
-    ReplayRecordingRepository, Review, ReviewGuideRepository, ReviewRepository,
+    ReplayRecordingRepository, Review, ReviewGuideRepository, ReviewRepository, ReviewStatus,
 };
 use uuid::Uuid;
 
@@ -31,13 +31,15 @@ enum PlayerState {
 }
 
 pub async fn ping_if_evidence(ctx: &Context, data: &Data, review: &Review) -> bool {
-    post_ping(ctx, data, review).await.unwrap_or_else(|e| {
-        tracing::warn!(
-            "Failed to post the confirm ping in review {}: {e}",
-            review.id
-        );
-        false
-    })
+    open_confirmation(ctx, data, review)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(
+                "Failed to offer the confirmation of review {}: {e:#}",
+                review.id
+            );
+            false
+        })
 }
 
 pub async fn handle_click(
@@ -177,10 +179,39 @@ pub async fn handle_dismiss(
     settle(ctx, data, &review, ConfirmState::Dismissed(staff as i64)).await
 }
 
-async fn post_ping(ctx: &Context, data: &Data, review: &Review) -> Result<bool> {
-    let Some(thread_id) = review.thread_id else {
-        return Ok(false);
+/// Offers the confirmation for a review that was accepted before any of its replays was recorded.
+pub async fn ping_late_recording(ctx: &Context, data: &Data, review_id: i64) {
+    if let Err(e) = try_ping_late_recording(ctx, data, review_id).await {
+        tracing::warn!("Failed to offer the late confirmation of review {review_id}: {e:#}");
+    }
+}
+
+async fn try_ping_late_recording(ctx: &Context, data: &Data, review_id: i64) -> Result<()> {
+    let Some(review) = ReviewRepository::new(data.db.pool()).get(review_id).await? else {
+        return Ok(());
     };
+    let (ReviewStatus::Accepted, None, Some(thread_id)) =
+        (review.status, review.confirm, review.thread_id)
+    else {
+        return Ok(());
+    };
+    let uuid = evidence_post::normalize(&review.player_uuid);
+    if !matches!(player_state(data, &uuid).await?, PlayerState::Ready)
+        || !needs_confirmation(data, &review).await?
+    {
+        return Ok(());
+    }
+    let thread = ThreadId::new(thread_id as u64);
+    set_thread_closed(ctx, thread, false).await;
+    if ping_if_evidence(ctx, data, &review).await {
+        rerender_post(ctx, data, review.id).await;
+    } else {
+        set_thread_closed(ctx, thread, true).await;
+    }
+    Ok(())
+}
+
+async fn needs_confirmation(data: &Data, review: &Review) -> Result<bool> {
     let repo = ReviewRepository::new(data.db.pool());
     let Some(revision) = repo.live_revision(review.id).await? else {
         return Ok(false);
@@ -201,7 +232,31 @@ async fn post_ping(ctx: &Context, data: &Data, review: &Review) -> Result<bool> 
     {
         return Ok(false);
     }
-    repo.open_confirm(review.id).await?;
+    Ok(true)
+}
+
+async fn open_confirmation(ctx: &Context, data: &Data, review: &Review) -> Result<bool> {
+    let Some(thread_id) = review.thread_id else {
+        return Ok(false);
+    };
+    if !needs_confirmation(data, review).await?
+        || !ReviewRepository::new(data.db.pool())
+            .open_confirm(review.id)
+            .await?
+    {
+        return Ok(false);
+    }
+    // The buttons are on the review's post, so staff can confirm even if this message fails.
+    if let Err(e) = post_ping(ctx, data, thread_id).await {
+        tracing::warn!(
+            "Failed to post the confirm ping in review {}: {e}",
+            review.id
+        );
+    }
+    Ok(true)
+}
+
+async fn post_ping(ctx: &Context, data: &Data, thread_id: i64) -> Result<()> {
     let mut lines: Vec<String> = confirm_role(data)
         .await
         .map(|id| format!("<@&{id}>"))
@@ -226,7 +281,7 @@ async fn post_ping(ctx: &Context, data: &Data, review: &Review) -> Result<bool> 
     ctx.http
         .send_message(thread, Vec::<CreateAttachment>::new(), &message)
         .await?;
-    Ok(true)
+    Ok(())
 }
 
 async fn settle(ctx: &Context, data: &Data, review: &Review, state: ConfirmState) -> Result<()> {

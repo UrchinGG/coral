@@ -109,6 +109,7 @@ async fn publish_session(ctx: &Context, data: &Data, loaded: &Loaded) -> Result<
     let staged = repo
         .staged_media(loaded.review.id, loaded.revision.revision)
         .await?;
+    let updating = super::post::lock(loaded.review.id).await;
     let channel_id = GenericChannelId::new(thread_id as u64);
     let message_id = MessageId::new(thread_id as u64);
     let existing = message_media(&ctx.http, channel_id, message_id).await?;
@@ -138,7 +139,14 @@ async fn publish_session(ctx: &Context, data: &Data, loaded: &Loaded) -> Result<
         &urls,
     );
     let mut attachments = EditAttachments::new();
-    for item in &existing {
+    // Files removed in this edit are dropped, since a message holds at most ten.
+    for item in existing.iter().filter(|m| {
+        !m.in_gallery
+            || loaded
+                .evidence
+                .iter()
+                .any(|e| e.attachment_id == Some(m.attachment_id.get() as i64))
+    }) {
         attachments = attachments.keep(item.attachment_id);
     }
     let uploads: Vec<CreateAttachment<'static>> = staged
@@ -148,22 +156,23 @@ async fn publish_session(ctx: &Context, data: &Data, loaded: &Loaded) -> Result<
     for upload in &uploads {
         attachments = attachments.add(upload.clone());
     }
-    ctx.http
-        .edit_message(
-            channel_id,
-            message_id,
-            &EditMessage::new()
-                .flags(MessageFlags::IS_COMPONENTS_V2)
-                .components(components)
-                .attachments(attachments),
-            uploads,
-        )
-        .await?;
+    super::post::edit_message(
+        ctx,
+        &loaded.review,
+        thread_id,
+        &EditMessage::new()
+            .flags(MessageFlags::IS_COMPONENTS_V2)
+            .components(components)
+            .attachments(attachments),
+        uploads,
+    )
+    .await?;
     let media = message_media(&ctx.http, channel_id, message_id).await?;
     let refs = published_attachments(&staged, &media, thread_id);
     repo.save_edit(loaded.review.id, &refs)
         .await
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    drop(updating);
     rerender_post(ctx, data, loaded.review.id).await;
     super::recorder_status::sync(ctx, data, loaded.review.id).await;
     Ok(())

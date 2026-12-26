@@ -585,12 +585,15 @@ impl<'a> ReviewRepository<'a> {
         .await
     }
 
-    pub async fn open_confirm(&self, id: i64) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE review SET confirm_state = 'pending' WHERE id = $1")
-            .bind(id)
-            .execute(self.pool)
-            .await?;
-        Ok(())
+    /// Returns false when the review was already offered for confirmation.
+    pub async fn open_confirm(&self, id: i64) -> Result<bool, sqlx::Error> {
+        let opened = sqlx::query(
+            "UPDATE review SET confirm_state = 'pending' WHERE id = $1 AND confirm_state IS NULL",
+        )
+        .bind(id)
+        .execute(self.pool)
+        .await?;
+        Ok(opened.rows_affected() > 0)
     }
 
     pub async fn settle_confirm(&self, id: i64, state: ConfirmState) -> Result<bool, sqlx::Error> {
@@ -2436,7 +2439,8 @@ mod tests {
                 .unwrap()
         );
 
-        repo.open_confirm(review.id).await.unwrap();
+        assert!(repo.open_confirm(review.id).await.unwrap());
+        assert!(!repo.open_confirm(review.id).await.unwrap());
         assert!(
             repo.settle_confirm(review.id, ConfirmState::Confirmed(2))
                 .await

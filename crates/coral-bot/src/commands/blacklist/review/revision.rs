@@ -19,6 +19,7 @@ const REASON_FIELD: &str = "reason";
 const UNCHANGED: &str = "Change the tag type or reason to suggest a revision.";
 const SUBMITTER_NO: &str =
     "Your No does nothing as the submitter. Press Yes to apply this revision yourself.";
+const OWN_REVIEW: &str = "This is your own review. Press Edit on the post to change it.";
 const OWN_REQUEST: &str = "You made this request.";
 const REQUEST_CLOSED: &str = "This revision is no longer open.";
 
@@ -129,7 +130,14 @@ async fn open(
     let Some(review) = repo.get(review_id).await? else {
         return Ok(());
     };
-    if let Some(refusal) = bounce(ctx, data, &review, component.user.id.get()).await? {
+    let user = component.user.id.get();
+    let refusal = if review.submitter_id as u64 == user {
+        let closed = state_bounce(ctx, data, &review).await?;
+        Some(closed.unwrap_or_else(|| OWN_REVIEW.into()))
+    } else {
+        bounce(ctx, data, &review, user).await?
+    };
+    if let Some(refusal) = refusal {
         return reply(ctx, component, render::simple(refusal)).await;
     }
     let requests = if new_only {
@@ -371,17 +379,16 @@ async fn edit_request_message(
     let Some(message_id) = request.message_id else {
         return Ok(());
     };
-    ctx.http
-        .edit_message(
-            thread_of(review)?,
-            MessageId::new(message_id as u64),
-            &EditMessage::new()
-                .flags(MessageFlags::IS_COMPONENTS_V2)
-                .components(render::revision_request(review.id, request, votable)),
-            Vec::new(),
-        )
-        .await?;
-    Ok(())
+    super::post::edit_message(
+        ctx,
+        review,
+        message_id,
+        &EditMessage::new()
+            .flags(MessageFlags::IS_COMPONENTS_V2)
+            .components(render::revision_request(review.id, request, votable)),
+        Vec::new(),
+    )
+    .await
 }
 
 fn refusal(error: ReviewError) -> Result<String> {

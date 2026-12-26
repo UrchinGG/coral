@@ -238,6 +238,7 @@ async fn console_mode(data: &Data, loaded: &Loaded) -> Result<ConsoleMode> {
     }
     let repo = ReviewRepository::new(data.db.pool());
     Ok(ConsoleMode::Edit {
+        expires_at: loaded.revision.last_activity_at + edit_idle_window(),
         can_withdraw: !repo.ever_voted(loaded.review.id).await?,
     })
 }

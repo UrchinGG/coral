@@ -324,6 +324,7 @@ pub async fn rerender_post(ctx: &Context, data: &Data, review_id: i64) {
 }
 
 pub async fn try_rerender_post(ctx: &Context, data: &Data, review_id: i64) -> Result<()> {
+    let _updating = super::post::lock(review_id).await;
     let Some(loaded) = load_live(ctx, data, review_id).await? else {
         return Ok(());
     };
@@ -373,18 +374,17 @@ pub async fn try_rerender_post(ctx: &Context, data: &Data, review_id: i64) -> Re
     for item in &media {
         keep = keep.keep(item.attachment_id);
     }
-    ctx.http
-        .edit_message(
-            channel_id,
-            message_id,
-            &EditMessage::new()
-                .flags(MessageFlags::IS_COMPONENTS_V2)
-                .components(components)
-                .attachments(keep),
-            Vec::new(),
-        )
-        .await?;
-    Ok(())
+    super::post::edit_message(
+        ctx,
+        &loaded.review,
+        thread_id,
+        &EditMessage::new()
+            .flags(MessageFlags::IS_COMPONENTS_V2)
+            .components(components)
+            .attachments(keep),
+        Vec::new(),
+    )
+    .await
 }
 
 pub async fn set_forum_tags(

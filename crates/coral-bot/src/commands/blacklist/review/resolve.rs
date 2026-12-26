@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use blacklist::lookup as lookup_tag;
 use coral_redis::BlacklistEvent;
 use serenity::all::*;
@@ -8,6 +8,7 @@ use database::{
     ReviewRules, ReviewStatus, Tally, Vote, VoteKind,
 };
 
+use super::super::evidence_post::reopen_if_idle;
 use super::publish::{rerender_post, set_forum_tags, thread_link};
 use crate::framework::Data;
 
@@ -69,7 +70,6 @@ pub async fn resolve(
     staff: Option<u64>,
 ) -> Result<bool> {
     let repo = ReviewRepository::new(data.db.pool());
-    let votes = repo.active_votes(review_id).await?;
     let review = match repo
         .resolve(
             review_id,
@@ -83,14 +83,21 @@ pub async fn resolve(
         Err(ReviewError::WrongStatus(_)) => return Ok(false),
         Err(e) => return Err(anyhow::anyhow!("{e:?}")),
     };
+    // Read after closing the review, so a vote cast at the last moment is scored too.
+    let votes = repo.active_votes(review_id).await?;
     score(data, &review, &votes, outcome).await;
     announce(ctx, data, &review, outcome.verb(), staff).await;
     let mut awaiting_confirmation = false;
+    let mut applied = Ok(());
     if outcome == Outcome::Accept {
-        apply_tag(data, &review, &votes, staff).await?;
-        awaiting_confirmation = super::staff_ping::ping_if_evidence(ctx, data, &review).await;
+        applied = apply_tag(data, &review, &votes, staff).await;
+        if applied.is_ok() {
+            awaiting_confirmation = super::staff_ping::ping_if_evidence(ctx, data, &review).await;
+        }
     }
     finish(ctx, data, &review, !awaiting_confirmation).await;
+    applied
+        .with_context(|| format!("review {review_id} was accepted but its tag was not added"))?;
     Ok(true)
 }
 
@@ -148,6 +155,9 @@ pub async fn close_out(ctx: &Context, data: &Data, review: &Review) {
 }
 
 async fn finish(ctx: &Context, data: &Data, review: &Review, close_thread: bool) {
+    if let Some(thread_id) = review.thread_id {
+        reopen_if_idle(ctx, thread_id).await;
+    }
     rerender_post(ctx, data, review.id).await;
     super::revision::close_requests(ctx, data, review).await;
     super::community::close_prompts(ctx, data, review).await;
