@@ -356,16 +356,12 @@ async fn media_sources(
     .await
     .map_err(|_| unreadable())?;
 
+    let matched = super::posted::match_media(evidence, &posted, &[]);
     let mut sources = Vec::new();
     let mut missing = Vec::new();
     for item in evidence.iter().filter(|e| e.kind == EvidenceKind::Media) {
         let name = item.filename.clone().unwrap_or_default();
-        let found = item.attachment_id.and_then(|id| {
-            posted
-                .iter()
-                .find(|m| m.in_gallery && m.attachment_id.get() == id as u64)
-        });
-        match found {
+        match matched.get(&item.id) {
             Some(media) => sources.push((name, media.url.clone())),
             None => missing.push(name),
         }

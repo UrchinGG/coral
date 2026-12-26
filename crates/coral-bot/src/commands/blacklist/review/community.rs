@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use anyhow::{Result, anyhow};
 use serenity::all::*;
 
@@ -9,9 +7,10 @@ use database::{
     ReviewRepository, ReviewStatus,
 };
 
-use super::render::{self, MediaUrls, PostState};
+use super::posted::{match_media, media_urls};
+use super::render::{self, PostState};
 use super::vote::bounce;
-use super::{ALLOWED_MEDIA_EXTENSIONS, EVIDENCE_VOTES_NEEDED, MAX_MEDIA, face_filename, load_live};
+use super::{ALLOWED_MEDIA_EXTENSIONS, EVIDENCE_VOTES_NEEDED, MAX_MEDIA, load_live};
 use crate::framework::Data;
 use crate::utils::discord_media::message_media;
 use crate::utils::text;
@@ -402,21 +401,9 @@ async fn attach_to_post(
     let channel_id = GenericChannelId::new(thread_id as u64);
     let message_id = MessageId::new(thread_id as u64);
     let existing = message_media(&ctx.http, channel_id, message_id).await?;
-    let by_attachment: HashMap<u64, String> = existing
-        .iter()
-        .map(|m| (m.attachment_id.get(), m.url.clone()))
-        .collect();
-    let urls = MediaUrls {
-        evidence: loaded
-            .evidence
-            .iter()
-            .filter_map(|e| Some((e.id, by_attachment.get(&(e.attachment_id? as u64))?.clone())))
-            .collect(),
-        face: existing
-            .iter()
-            .find(|m| !m.in_gallery && m.filename == face_filename(&loaded.review.player_uuid))
-            .map(|m| m.url.clone()),
-    };
+    let uploading: Vec<&str> = downloads.iter().map(|d| d.filename.as_str()).collect();
+    let matched = match_media(&loaded.evidence, &existing, &uploading);
+    let urls = media_urls(&matched, &existing, &loaded.review.player_uuid);
     let votes = repo.active_votes(review_id).await?;
     let components = render::public_post(
         &loaded,

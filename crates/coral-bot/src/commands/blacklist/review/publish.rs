@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use anyhow::Result;
 use blacklist::EMOTE_TAG;
 use serenity::all::*;
@@ -10,6 +8,7 @@ use database::{
 };
 
 use super::super::channel::player_snapshot;
+use super::posted::{match_media, media_urls};
 use super::render::{self, MediaUrls, PostState};
 use super::{ForumTags, Loaded, custom_id, deadline, face_attachment, face_filename, load_live};
 use crate::framework::Data;
@@ -342,24 +341,8 @@ pub async fn try_rerender_post(ctx: &Context, data: &Data, review_id: i64) -> Re
     let channel_id = GenericChannelId::new(thread_id as u64);
     let message_id = MessageId::new(thread_id as u64);
     let media = message_media(&ctx.http, channel_id, message_id).await?;
-    let by_attachment: HashMap<u64, String> = media
-        .iter()
-        .map(|m| (m.attachment_id.get(), m.url.clone()))
-        .collect();
-    let urls = MediaUrls {
-        evidence: loaded
-            .evidence
-            .iter()
-            .filter_map(|e| {
-                let url = by_attachment.get(&(e.attachment_id? as u64))?;
-                Some((e.id, url.clone()))
-            })
-            .collect(),
-        face: media
-            .iter()
-            .find(|m| !m.in_gallery && m.filename == face_filename(&loaded.review.player_uuid))
-            .map(|m| m.url.clone()),
-    };
+    let matched = match_media(&loaded.evidence, &media, &[]);
+    let urls = media_urls(&matched, &media, &loaded.review.player_uuid);
     let components = render::public_post(
         &loaded,
         &PostState {
