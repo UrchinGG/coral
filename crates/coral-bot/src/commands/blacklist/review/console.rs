@@ -778,15 +778,15 @@ fn extension(filename: &str) -> String {
 pub async fn guild_upload_limit(ctx: &Context, guild_id: Option<GuildId>) -> u64 {
     const MIB: u64 = 1024 * 1024;
     let Some(guild_id) = guild_id else {
-        return 10 * MIB;
+        return 20 * MIB;
     };
     match ctx.http.get_guild(guild_id).await.map(|g| g.premium_tier) {
         Ok(PremiumTier::Tier2) => 50 * MIB,
         Ok(PremiumTier::Tier3) => 100 * MIB,
-        Ok(_) => 10 * MIB,
+        Ok(_) => 20 * MIB,
         Err(e) => {
-            tracing::warn!("Could not resolve guild upload limit, assuming 10 MiB: {e}");
-            10 * MIB
+            tracing::warn!("Could not resolve guild upload limit, assuming 20 MiB: {e}");
+            20 * MIB
         }
     }
 }
