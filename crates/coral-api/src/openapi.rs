@@ -162,7 +162,7 @@ X-API-Key: <your-key>
 ?key=<your-key>
 ```
 
-A personal key is issued through the Discord bot and carries the access rank of your Urchin account. A developer key carries an explicit set of permissions: Player Data, Hypixel, All Sessions, Link Accounts, and Tags. Adding, removing, overwriting, and locking tags with a developer key requires the Tags permission, and the key then acts with the access rank of the account it belongs to. Tag writes with a personal key, a Minecraft sign-in, or a Starfish session also require the account to have a linked Minecraft account and to be in the Urchin Discord server. A developer key with the Tags permission does not. Each endpoint states the rank or permission it requires. An endpoint without such a note accepts any valid key. A locked key is rejected with a 403, and a missing or unknown key returns a 401.
+A personal key is issued through the Discord bot and carries the access rank of your Urchin account. A developer key carries an explicit set of permissions: Player Data, Hypixel, All Sessions, Link Accounts, Tags, and Replays. Adding, removing, overwriting, and locking tags with a developer key requires the Tags permission, and the key then acts with the access rank of the account it belongs to. Tag writes with a personal key, a Minecraft sign-in, or a Starfish session also require the account to have a linked Minecraft account and to be in the Urchin Discord server. A developer key with the Tags permission does not. Each endpoint states the rank or permission it requires. An endpoint without such a note accepts any valid key. A locked key is rejected with a 403, and a missing or unknown key returns a 401.
 
 ## User-Agent
 
