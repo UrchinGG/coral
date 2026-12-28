@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use database::{ReplayRecording, ReplayRecordingRepository, permissions};
+use database::{AccessRank, ReplayRecording, ReplayRecordingRepository, permissions};
 
 use crate::auth::{AuthenticatedMember, DeveloperKeyAuth, InternalAuth};
 use crate::error::{ApiError, ErrorResponse};
@@ -59,19 +59,23 @@ impl<S: Send + Sync> FromRequestParts<S> for ReplayCaller {
                 requested_by: CORAL_SERVICES,
             });
         }
-        match (
-            parts.extensions.get::<DeveloperKeyAuth>(),
-            parts.extensions.get::<AuthenticatedMember>(),
-        ) {
-            (Some(key), Some(AuthenticatedMember(member))) if key.has(permissions::REPLAYS) => {
-                Ok(Self {
-                    requested_by: member.discord_id,
-                })
-            }
-            _ => Err(ApiError::Forbidden(
-                "requires the Replays permission".into(),
-            )),
-        }
+        let developer_key = parts.extensions.get::<DeveloperKeyAuth>();
+        parts
+            .extensions
+            .get::<AuthenticatedMember>()
+            .filter(|AuthenticatedMember(member)| match developer_key {
+                Some(key) => key.has(permissions::REPLAYS),
+                None => AccessRank::from_level(member.access_level) >= AccessRank::Helper,
+            })
+            .map(|AuthenticatedMember(member)| Self {
+                requested_by: member.discord_id,
+            })
+            .ok_or_else(|| {
+                ApiError::Forbidden(
+                    "requires Helper or above, or a developer key with the Replays permission"
+                        .into(),
+                )
+            })
     }
 }
 
@@ -100,12 +104,12 @@ pub fn router() -> Router<AppState> {
 #[utoipa::path(
     post,
     path = "/v3/replays",
-    description = "Queues a Hypixel replay for recording by Urchin's bots and returns its recording. A replay is recorded once: submitting one that is already queued, recording or recorded returns that recording unchanged. Poll `/v3/replays/{replay_id}` until `state` is `ready` or `failed`. Requires the `Replays` permission.",
+    description = "Queues a Hypixel replay for recording by Urchin's bots and returns its recording. A replay is recorded once: submitting one that is already queued, recording or recorded returns that recording unchanged. Poll `/v3/replays/{replay_id}` until `state` is `ready` or `failed`. Requires a personal key of a Helper or above, or a developer key with the `Replays` permission.",
     request_body = ReplayRequest,
     responses(
         (status = 200, description = "The replay's recording", body = ReplayRecordingResponse),
         (status = 400, description = "Not a replay ID", body = ErrorResponse),
-        (status = 403, description = "Missing the Replays permission", body = ErrorResponse),
+        (status = 403, description = "Neither Helper or above nor a developer key with the Replays permission", body = ErrorResponse),
     ),
     tag = "Replays",
     security(("api_key" = []))
@@ -126,11 +130,11 @@ pub async fn submit_replay(
 #[utoipa::path(
     get,
     path = "/v3/replays/{replay_id}",
-    description = "Returns the recording of a replay that was submitted here or cited in a tag review. Requires the `Replays` permission.",
+    description = "Returns the recording of a replay that was submitted here or cited in a tag review. Requires a personal key of a Helper or above, or a developer key with the `Replays` permission.",
     params(("replay_id" = String, Path, description = "Hypixel replay ID")),
     responses(
         (status = 200, description = "The replay's recording", body = ReplayRecordingResponse),
-        (status = 403, description = "Missing the Replays permission", body = ErrorResponse),
+        (status = 403, description = "Neither Helper or above nor a developer key with the Replays permission", body = ErrorResponse),
         (status = 404, description = "Never submitted", body = ErrorResponse),
     ),
     tag = "Replays",
@@ -147,11 +151,11 @@ pub async fn replay_status(
 #[utoipa::path(
     get,
     path = "/v3/replays/{replay_id}/download",
-    description = "Downloads a recorded replay as a ReplayMod `.mcpr` archive: the full Minecraft 1.8.9 (protocol 47) packet stream Hypixel's replay viewer sent, from the start of the game to its end. Available once the recording's `state` is `ready`. Requires the `Replays` permission.",
+    description = "Downloads a recorded replay as a ReplayMod `.mcpr` archive: the full Minecraft 1.8.9 (protocol 47) packet stream Hypixel's replay viewer sent, from the start of the game to its end. Available once the recording's `state` is `ready`. Requires a personal key of a Helper or above, or a developer key with the `Replays` permission.",
     params(("replay_id" = String, Path, description = "Hypixel replay ID")),
     responses(
         (status = 200, description = "The `.mcpr` archive", content_type = "application/zip"),
-        (status = 403, description = "Missing the Replays permission", body = ErrorResponse),
+        (status = 403, description = "Neither Helper or above nor a developer key with the Replays permission", body = ErrorResponse),
         (status = 404, description = "Never submitted, or not recorded yet", body = ErrorResponse),
     ),
     tag = "Replays",
@@ -217,8 +221,7 @@ mod tests {
     use coral_redis::RedisPool;
     use coral_redis::web_session::{self, WebUser};
     use database::{
-        AccessRank, BlacklistRepository, Database, MemberRepository, ReplayLibrary, ReplayPlayer,
-        ReplaySummary,
+        BlacklistRepository, Database, MemberRepository, ReplayLibrary, ReplayPlayer, ReplaySummary,
     };
     use serde_json::{Value, json};
     use tower::ServiceExt;
@@ -413,6 +416,46 @@ mod tests {
         assert_eq!((status, archive.as_slice()), (200, ARCHIVE));
 
         std::fs::remove_dir_all(&directory).unwrap();
+        sqlx::query("DELETE FROM replay_recordings WHERE replay_id = $1")
+            .bind(replay_id)
+            .execute(api.state.db.pool())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn personal_keys_need_helper_and_developer_keys_need_the_permission() {
+        let Some(api) = api().await else {
+            return;
+        };
+        let members = MemberRepository::new(api.state.db.pool());
+        let replay_id = Uuid::new_v4();
+        let submission = json!({ "replay": replay_id });
+        for (rank, expected) in [
+            (AccessRank::Default, 403),
+            (AccessRank::Helper, 200),
+            (AccessRank::Moderator, 200),
+        ] {
+            let discord_id = api.person(rank).await;
+            let key = Uuid::new_v4().to_string();
+            members.set_api_key(discord_id, &key).await.unwrap();
+            let submitted = api.call(Method::POST, "/v3/replays", &key, submission.clone());
+            assert_eq!(submitted.await.0, expected, "{}", rank.label());
+        }
+
+        let key = api.developer(permissions::HYPIXEL).await;
+        sqlx::query(
+            "UPDATE members SET access_level = $2
+             WHERE id = (SELECT member_id FROM developer_keys WHERE api_key = $1)",
+        )
+        .bind(&key)
+        .bind(AccessRank::Helper.to_level())
+        .execute(api.state.db.pool())
+        .await
+        .unwrap();
+        let submitted = api.call(Method::POST, "/v3/replays", &key, submission);
+        assert_eq!(submitted.await.0, 403);
+
         sqlx::query("DELETE FROM replay_recordings WHERE replay_id = $1")
             .bind(replay_id)
             .execute(api.state.db.pool())
