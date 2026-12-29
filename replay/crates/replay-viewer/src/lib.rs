@@ -27,7 +27,7 @@ use objects::Objects;
 use players::Person;
 use replay_file::Recording;
 use replay_model::{Item, Replay};
-use replay_render::{Camera, Daylight, Renderer, Scene, SurfaceTarget, Tier, WHITE};
+use replay_render::{Camera, Daylight, Mark, Renderer, Scene, SurfaceTarget, Tier, WHITE};
 use replay_sim::{Origin, Particles, PlayerFrame, Players, Sounds};
 use replay_world::{BlockModels, Flags, Lighting, WorldState, mesh_section};
 use wasm_bindgen::prelude::*;
@@ -58,6 +58,7 @@ pub struct Viewer {
     duration: f64,
     speed: f64,
     playing: bool,
+    names: bool,
     heard: Vec<f32>,
 }
 
@@ -98,6 +99,7 @@ impl Viewer {
             duration: 0.0,
             speed: 1.0,
             playing: false,
+            names: true,
             heard: Vec::new(),
         })
     }
@@ -116,7 +118,6 @@ impl Viewer {
             .ok_or_else(|| JsError::new("assets are still loading"))?;
         let replay = replay_model::build(&Recording::open(bytes)?);
         let (people, skulls, skins) = allocate_skins(&replay, &mut self.renderer, assets);
-        let info = info::json(&replay, &skins);
         let sections = replay.world.initial.iter().map(|&(pos, _)| pos.into());
         self.controls.frame_map(Area::new(sections));
         self.renderer.clear_sections();
@@ -125,7 +126,9 @@ impl Viewer {
         let cracks = Cracks::new(&replay.events);
         let particles = Particles::new(&replay);
         let sounds = Sounds::new(&replay);
-        let world = WorldState::new(replay.world);
+        let mut world = WorldState::new(replay.world.clone());
+        let bridges = replay_sim::bridges(&players, &replay.world.changes, &mut world);
+        let info = info::json(&replay, &skins, &bridges);
         let lighting = Lighting::new(&assets.models);
         let mut session = Session {
             particles,
@@ -233,6 +236,26 @@ impl Viewer {
             Some(index) if on => self.watch(index, Mode::Follow),
             _ => self.controls.take_over(),
         }
+    }
+
+    #[wasm_bindgen(getter, js_name = followDistance)]
+    pub fn follow_distance(&self) -> f32 {
+        self.controls.follow_distance()
+    }
+
+    #[wasm_bindgen(setter, js_name = followDistance)]
+    pub fn set_follow_distance(&mut self, blocks: f32) {
+        self.controls.set_follow_distance(blocks);
+    }
+
+    #[wasm_bindgen(getter, js_name = nameTags)]
+    pub fn name_tags(&self) -> bool {
+        self.names
+    }
+
+    #[wasm_bindgen(setter, js_name = nameTags)]
+    pub fn set_name_tags(&mut self, shown: bool) {
+        self.names = shown;
     }
 
     #[wasm_bindgen(getter)]
@@ -376,6 +399,74 @@ impl Viewer {
             self.time = (self.time + dt * self.speed).min(self.duration);
             self.playing = self.time < self.duration;
         }
+        let camera = self.stage(dt, audible.then_some(from), MESH_BUDGET_MS);
+        self.renderer.render(&camera, &self.scene);
+    }
+
+    /// Draws the moment at `time` in full, moving the camera on by `dt` ms, however long that takes.
+    #[wasm_bindgen(js_name = renderAt)]
+    pub fn render_at(&mut self, time: f64, dt: f64) {
+        let camera = self.stage_at(time, dt);
+        self.renderer.render(&camera, &self.scene);
+    }
+
+    /// Makes `capture` draw at this size, stamped with an RGBA image at a spot in the picture.
+    #[wasm_bindgen(js_name = startCapture)]
+    pub fn start_capture(
+        &mut self,
+        width: u32,
+        height: u32,
+        mark: &[u8],
+        mark_width: u32,
+        mark_x: i32,
+        mark_y: i32,
+    ) -> Result<(), JsError> {
+        let mark = Mark {
+            rgba: mark,
+            size: [mark_width, mark.len() as u32 / 4 / mark_width.max(1)],
+            origin: [mark_x, mark_y],
+        };
+        Ok(self.renderer.start_capture([width, height], &mark)?)
+    }
+
+    #[wasm_bindgen(js_name = stopCapture)]
+    pub fn stop_capture(&mut self) {
+        self.renderer.stop_capture();
+    }
+
+    /// Like `renderAt`, but off screen, for `takeCaptured`. Also draws on screen if `shown`.
+    pub fn capture(&mut self, time: f64, dt: f64, shown: bool) {
+        let camera = self.stage_at(time, dt);
+        self.renderer.capture(&camera, &self.scene);
+        if shown {
+            self.renderer.render(&camera, &self.scene);
+        }
+    }
+
+    /// Copies the oldest captured picture not yet taken into an array as BT.709 I420. Says no until
+    /// the GPU is done with it.
+    #[wasm_bindgen(js_name = takeCaptured)]
+    pub fn take_captured(&mut self, into: &js_sys::Uint8Array) -> Result<bool, JsError> {
+        let picture = self.renderer.take_captured()?;
+        let Some(picture) = picture else {
+            return Ok(false);
+        };
+        if into.length() as usize != picture.len() {
+            return Err(JsError::new("the array must be as large as the picture"));
+        }
+        into.copy_from(&picture);
+        Ok(true)
+    }
+
+    fn stage_at(&mut self, time: f64, dt: f64) -> Camera {
+        let from = self.time.min(time);
+        self.seek(time);
+        self.playing = false;
+        self.last_frame = None;
+        self.stage(dt, Some(from), f64::INFINITY)
+    }
+
+    fn stage(&mut self, dt: f64, heard_from: Option<f64>, mesh_budget: f64) -> Camera {
         let subject = self.subject();
         let (session, assets) = (&self.session, &self.assets);
         let camera = self
@@ -404,23 +495,28 @@ impl Viewer {
                 self.renderer.set_daylight(daylight);
                 let [fog_start, fog_end] = self.controls.fog();
                 self.renderer.set_fog(fog_start, fog_end);
-                session.mesh(&assets.models, &mut self.renderer, camera.position);
+                session.mesh(
+                    &assets.models,
+                    &mut self.renderer,
+                    camera.position,
+                    mesh_budget,
+                );
                 session.draw(
                     &mut self.scene,
                     assets,
                     &camera,
                     daylight,
-                    self.time as f32,
                     hidden,
+                    self.names,
                 );
-                if audible {
+                if let Some(from) = heard_from {
                     let listener = self.controls.listener();
                     let span = [from as f32, self.time as f32];
                     session.hear(span, &listener, &assets.models, &mut self.heard);
                 }
             }
         }
-        self.renderer.render(&camera, &self.scene);
+        camera
     }
 
     fn watch(&mut self, index: u32, mode: Mode) {
@@ -532,7 +628,7 @@ impl Session {
             .map_or_else(Daylight::default, |&(_, tick)| Daylight::at(tick))
     }
 
-    fn mesh(&mut self, models: &BlockModels, renderer: &mut Renderer, eye: Vec3) {
+    fn mesh(&mut self, models: &BlockModels, renderer: &mut Renderer, eye: Vec3, budget: f64) {
         let distance = |&section: &[i32; 3]| {
             (IVec3::from(section).as_vec3() * 16.0 + 8.0).distance_squared(eye)
         };
@@ -543,7 +639,7 @@ impl Session {
         }
         let mut nearest: Vec<_> = self.pending.iter().copied().collect();
         nearest.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
-        let deadline = now() + MESH_BUDGET_MS;
+        let deadline = now() + budget;
         for section in nearest {
             self.lighting.prepare(&self.world, section);
             let mesh = mesh_section(&self.world, &self.lighting, models, section);
@@ -561,9 +657,10 @@ impl Session {
         assets: &Assets,
         camera: &Camera,
         daylight: Daylight,
-        t: f32,
         hidden: Option<usize>,
+        names: bool,
     ) {
+        let t = scene.time;
         let mut draw = Draw {
             scene,
             assets,
@@ -580,7 +677,7 @@ impl Session {
                 && let Some(frame) = self.player(index, t, &assets.models)
             {
                 draw.light_at(frame.position + Vec3::Y * EYE_HEIGHT);
-                players::draw(&mut draw, &frame, person);
+                players::draw(&mut draw, &frame, person, names);
             }
         }
         self.objects.draw(&mut draw, &self.world);

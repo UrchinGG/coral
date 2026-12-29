@@ -1,0 +1,386 @@
+---
+import Icon from "./Icon.astro";
+
+const options = [
+  {
+    name: "shape",
+    label: "Shape",
+    choices: [
+      ["wide", "Wide 16:9"],
+      ["square", "Square 1:1"],
+      ["tall", "Vertical 9:16"],
+    ],
+  },
+  {
+    name: "resolution",
+    label: "Resolution",
+    choices: [
+      ["1080", "1080p"],
+      ["720", "720p"],
+      ["1440", "1440p"],
+    ],
+  },
+  {
+    name: "fps",
+    label: "Frame Rate",
+    choices: [
+      ["60", "60 fps"],
+      ["30", "30 fps"],
+    ],
+  },
+  {
+    name: "speed",
+    label: "Speed",
+    choices: [
+      ["1", "Normal"],
+      ["0.5", "Half"],
+      ["0.25", "Quarter"],
+    ],
+  },
+  {
+    name: "limit",
+    label: "File Size",
+    choices: [
+      ["discord", "Under 10 MB"],
+      ["none", "Best quality"],
+    ],
+  },
+];
+---
+
+<aside id="clip" class="clip card" aria-label="Clip" inert>
+  <header>
+    <h2>Clip</h2>
+    <button
+      id="clip-close"
+      class="icon-button"
+      type="button"
+      aria-label="Close"
+    >
+      <Icon name="close" />
+    </button>
+  </header>
+
+  <form id="clip-form">
+    <section>
+      <label class="stack">
+        <span>Player</span>
+        <select id="clip-player" class="field"></select>
+      </label>
+    </section>
+
+    <section aria-labelledby="clip-bridges-title">
+      <div class="line">
+        <h3 id="clip-bridges-title">Bridges</h3>
+        <label class="check">
+          <input id="clip-everyone" type="checkbox" />
+          Everyone's
+        </label>
+      </div>
+      <div id="clip-bridges" class="bridges"></div>
+      <p id="clip-no-bridges" class="note" hidden></p>
+    </section>
+
+    <section>
+      <div class="times">
+        <label class="stack">
+          <span>Start</span>
+          <input
+            id="clip-start"
+            class="field"
+            inputmode="decimal"
+            autocomplete="off"
+          />
+        </label>
+        <button
+          id="clip-start-now"
+          class="button"
+          type="button"
+          data-tip="Start the clip at the current time"
+          data-key="I"
+        >
+          Now
+        </button>
+        <label class="stack">
+          <span>End</span>
+          <input
+            id="clip-end"
+            class="field"
+            inputmode="decimal"
+            autocomplete="off"
+          />
+        </label>
+        <button
+          id="clip-end-now"
+          class="button"
+          type="button"
+          data-tip="End the clip at the current time"
+          data-key="O"
+        >
+          Now
+        </button>
+      </div>
+      <div class="line">
+        <span id="clip-length" class="note"></span>
+        <button
+          id="clip-preview"
+          class="button"
+          type="button"
+          aria-pressed="false"
+        >
+          Preview
+        </button>
+      </div>
+    </section>
+
+    <section>
+      <div id="clip-follow" class="follow">
+        <label class="stack">
+          <span class="line">
+            Camera Distance
+            <output id="clip-distance-shown"></output>
+          </span>
+          <input
+            id="clip-distance"
+            type="range"
+            min="1.5"
+            max="32"
+            step="0.5"
+          />
+        </label>
+        <label class="check">
+          <input id="clip-auto" type="checkbox" />
+          Auto camera
+        </label>
+      </div>
+      <p id="clip-camera-note" class="note"></p>
+    </section>
+
+    <section class="options">
+      {options.map(({ name, label, choices }) => (
+        <label class="stack">
+          <span>{label}</span>
+          <select name={name} class="field">
+            {choices.map(([value, text]) => (
+              <option value={value}>{text}</option>
+            ))}
+          </select>
+        </label>
+      ))}
+      <div class="checks">
+        <label class="check">
+          <input name="sound" type="checkbox" checked />
+          Sound
+        </label>
+        <label class="check">
+          <input name="names" type="checkbox" checked />
+          Name tags
+        </label>
+      </div>
+    </section>
+
+    <button class="button primary" type="submit">
+      Render Clip
+    </button>
+  </form>
+</aside>
+
+<style>
+  .clip {
+    position: absolute;
+    z-index: 18;
+    top: calc(0.75rem + var(--bar-height) + 0.5rem);
+    left: 0.75rem;
+    display: flex;
+    flex-direction: column;
+    width: min(19rem, 100% - 1.5rem);
+    max-height: calc(
+      100% - var(--bar-height) - var(--transport-inset) - 2.25rem
+    );
+    overflow-y: auto;
+    border-radius: var(--radius-lg);
+    transition:
+      opacity var(--transition),
+      translate var(--transition),
+      visibility var(--transition);
+
+    &[inert] {
+      visibility: hidden;
+      opacity: 0;
+      translate: 0 -0.25rem;
+    }
+  }
+
+  header {
+    position: sticky;
+    z-index: 1;
+    top: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0.5rem 0.5rem 0.5rem 1rem;
+    border-bottom: 1px solid var(--color-divider);
+    background: var(--color-panel);
+  }
+
+  h3 {
+    font-size: var(--text-xs);
+    font-weight: 500;
+  }
+
+  form {
+    display: grid;
+    gap: 1rem;
+    padding: 0.875rem 1rem 1rem;
+  }
+
+  section {
+    display: grid;
+    gap: 0.5rem;
+    min-width: 0;
+  }
+
+  .stack {
+    display: grid;
+    gap: 0.25rem;
+    min-width: 0;
+    font-weight: 500;
+  }
+
+  .field {
+    width: 100%;
+    padding: 0 0.5rem;
+    font-weight: 400;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .line {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+
+  .check {
+    display: flex;
+    align-items: center;
+    gap: 0.375rem;
+    color: var(--color-text-secondary);
+    cursor: pointer;
+  }
+
+  input:is([type="checkbox"], [type="range"]) {
+    margin: 0;
+    accent-color: var(--color-info);
+  }
+
+  .times {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto;
+    align-items: end;
+    gap: 0.375rem;
+
+    & .button {
+      padding: 0 0.5rem;
+    }
+  }
+
+  #clip-preview[aria-pressed="true"] {
+    background: var(--color-surface-raised-hover);
+    color: var(--color-text);
+  }
+
+  .follow {
+    display: grid;
+    gap: 0.5rem;
+  }
+
+  output {
+    color: var(--color-text-muted);
+    font-weight: 400;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .options {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.625rem 0.5rem;
+  }
+
+  .checks {
+    display: grid;
+    align-content: center;
+    gap: 0.375rem;
+  }
+
+  .note {
+    color: var(--color-text-muted);
+    line-height: 1.5;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .primary {
+    border-color: transparent;
+    background: var(--color-text);
+    color: var(--color-background);
+
+    @media (hover: hover) {
+      &:hover {
+        border-color: transparent;
+        background: var(--color-text-secondary);
+        color: var(--color-background);
+      }
+    }
+  }
+
+  .bridges {
+    display: grid;
+    gap: 1px;
+    max-height: 9rem;
+    margin: 0 -0.5rem;
+    overflow-y: auto;
+
+    &:empty {
+      display: none;
+    }
+
+    & :global(button) {
+      display: grid;
+      grid-template-columns: 2.125rem minmax(0, 1fr) auto;
+      align-items: baseline;
+      gap: 0.5rem;
+      padding: 0.375rem 0.5rem;
+      border: 0;
+      border-radius: var(--radius-sm);
+      background: none;
+      color: var(--color-text-secondary);
+      font-variant-numeric: tabular-nums;
+      text-align: left;
+
+      @media (pointer: coarse) {
+        min-height: 2.75rem;
+        align-content: center;
+      }
+    }
+
+    & :global(button[aria-pressed="true"]) {
+      background: var(--color-border);
+    }
+
+    @media (hover: hover) {
+      & :global(button:hover) {
+        background: var(--color-surface-hover);
+      }
+    }
+
+    & :global(time) {
+      color: var(--color-text-muted);
+    }
+
+    & :global(.mc) {
+      overflow: hidden;
+      font-size: var(--text-2xs);
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+  }
+</style>

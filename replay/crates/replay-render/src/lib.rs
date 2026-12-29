@@ -1,4 +1,5 @@
 mod camera;
+mod capture;
 mod daylight;
 mod gpu;
 mod pipelines;
@@ -9,6 +10,7 @@ use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
 use camera::Frustum;
+use capture::Capture;
 use glam::{IVec3, Mat4, Vec3, Vec4};
 use pipelines::{Pipelines, pipeline_layouts};
 use replay_assets::GAMMA;
@@ -17,6 +19,7 @@ use texture::{SKIN_LEVELS, TILE_SIZE};
 use wgpu::util::DeviceExt;
 
 pub use camera::Camera;
+pub use capture::Mark;
 pub use daylight::Daylight;
 pub use gpu::{Gpu, Tier};
 pub use scene::{Billboard, Cuboid, MeshVertex, PLAIN, SHEET, Scene, WHITE, quad};
@@ -44,6 +47,8 @@ pub enum Error {
     UnsupportedSurface,
     #[error("textures exceed this GPU's limits or are malformed")]
     Textures,
+    #[error("the graphics driver stopped answering")]
+    Readback,
 }
 
 #[repr(C)]
@@ -98,10 +103,36 @@ impl GpuGeometry {
     }
 }
 
+#[derive(Clone, Copy)]
+struct View {
+    view_proj: Mat4,
+    camera_block: IVec3,
+    camera_fract: Vec3,
+}
+
 struct Section {
     bind_group: wgpu::BindGroup,
     opaque: Option<GpuGeometry>,
     translucent: Option<GpuGeometry>,
+}
+
+pub(crate) struct Attachments {
+    depth: wgpu::TextureView,
+    multisampled: Option<wgpu::TextureView>,
+}
+
+impl Attachments {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        size: [u32; 2],
+        format: wgpu::TextureFormat,
+        samples: u32,
+    ) -> Attachments {
+        Attachments {
+            depth: attachment(device, size, DEPTH_FORMAT, samples),
+            multisampled: (samples > 1).then(|| attachment(device, size, format, samples)),
+        }
+    }
 }
 
 pub struct Renderer {
@@ -111,8 +142,8 @@ pub struct Renderer {
     config: wgpu::SurfaceConfiguration,
     gpu: Gpu,
     samples: u32,
-    depth: wgpu::TextureView,
-    multisampled: Option<wgpu::TextureView>,
+    attachments: Attachments,
+    capture: Option<Capture>,
     globals: wgpu::Buffer,
     globals_layout: wgpu::BindGroupLayout,
     globals_bind_group: wgpu::BindGroup,
@@ -221,9 +252,13 @@ impl Renderer {
         );
 
         Ok(Self {
-            depth: attachment(&device, &config, DEPTH_FORMAT, samples),
-            multisampled: (samples > 1)
-                .then(|| attachment(&device, &config, target_format, samples)),
+            attachments: Attachments::new(
+                &device,
+                [config.width, config.height],
+                target_format,
+                samples,
+            ),
+            capture: None,
             pipelines: Pipelines::new(
                 &device,
                 &shader,
@@ -377,7 +412,57 @@ impl Renderer {
             _ => return,
         };
 
-        let view_proj = camera.view_proj(self.config.width as f32 / self.config.height as f32);
+        let target = frame.texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(self.config.format.add_srgb_suffix()),
+            ..Default::default()
+        });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let size = [self.config.width, self.config.height];
+        let view = self.prepare(camera, scene, size);
+        self.draw_scene(&mut encoder, &self.attachments, &target, view);
+        self.queue.submit([encoder.finish()]);
+        self.queue.present(frame);
+        if suboptimal {
+            self.configure();
+        }
+    }
+
+    /// Makes `capture` draw pictures of this size, each stamped with the mark.
+    pub fn start_capture(&mut self, size: [u32; 2], mark: &Mark) -> Result<(), Error> {
+        let format = self.config.format.add_srgb_suffix();
+        let capture = Capture::new(&self.device, &self.queue, size, format, self.samples, mark)?;
+        self.capture = Some(capture);
+        Ok(())
+    }
+
+    pub fn stop_capture(&mut self) {
+        self.capture = None;
+    }
+
+    /// Draws a picture off screen, for `take_captured` to return once the GPU is done with it.
+    pub fn capture(&mut self, camera: &Camera, scene: &Scene) {
+        let Some(mut capture) = self.capture.take() else {
+            return;
+        };
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let view = self.prepare(camera, scene, capture.size);
+        self.draw_scene(&mut encoder, &capture.attachments, &capture.picture, view);
+        let buffer = capture.pack(&self.device, &mut encoder);
+        self.queue.submit([encoder.finish()]);
+        capture.read(buffer);
+        self.capture = Some(capture);
+    }
+
+    /// The oldest captured picture not yet taken, as I420, or nothing while the GPU is still busy.
+    pub fn take_captured(&mut self) -> Result<Option<Vec<u8>>, Error> {
+        self.device
+            .poll(wgpu::PollType::Poll)
+            .map_err(|_| Error::Readback)?;
+        self.capture.as_mut().map_or(Ok(None), Capture::take)
+    }
+
+    fn prepare(&mut self, camera: &Camera, scene: &Scene, [width, height]: [u32; 2]) -> View {
+        let view_proj = camera.view_proj(width as f32 / height as f32);
         let camera_floor = camera.position.floor();
         let camera_block = camera_floor.as_ivec3();
         let camera_fract = camera.position - camera_floor;
@@ -399,26 +484,20 @@ impl Renderer {
         self.queue
             .write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
         self.upload(scene);
-
-        let far_to_near = self.visible_sections(view_proj, camera_block, camera_fract);
-        let target = frame.texture.create_view(&wgpu::TextureViewDescriptor {
-            format: Some(self.config.format.add_srgb_suffix()),
-            ..Default::default()
-        });
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        self.draw_scene(&mut encoder, &target, &far_to_near);
-        self.queue.submit([encoder.finish()]);
-        self.queue.present(frame);
-        if suboptimal {
-            self.configure();
+        View {
+            view_proj,
+            camera_block,
+            camera_fract,
         }
     }
 
     fn visible_sections(
         &self,
-        view_proj: Mat4,
-        camera_block: IVec3,
-        camera_fract: Vec3,
+        View {
+            view_proj,
+            camera_block,
+            camera_fract,
+        }: View,
     ) -> Vec<(f32, &Section)> {
         let frustum = Frustum::new(view_proj);
         let mut far_to_near: Vec<(f32, &Section)> = self
@@ -440,10 +519,12 @@ impl Renderer {
     fn draw_scene(
         &self,
         encoder: &mut wgpu::CommandEncoder,
+        attachments: &Attachments,
         target: &wgpu::TextureView,
-        far_to_near: &[(f32, &Section)],
+        view: View,
     ) {
-        let (view, resolve_target, store) = match &self.multisampled {
+        let far_to_near = self.visible_sections(view);
+        let (view, resolve_target, store) = match &attachments.multisampled {
             Some(multisampled) => (multisampled, Some(target), wgpu::StoreOp::Discard),
             None => (target, None, wgpu::StoreOp::Store),
         };
@@ -462,7 +543,7 @@ impl Renderer {
                 },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &self.depth,
+                view: &attachments.depth,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(0.0),
                     store: wgpu::StoreOp::Discard,
@@ -493,7 +574,7 @@ impl Renderer {
         pipelines.cracks.draw_quads(&mut pass);
 
         pass.set_pipeline(&pipelines.translucent);
-        for (_, section) in far_to_near {
+        for (_, section) in &far_to_near {
             if let Some(geometry) = &section.translucent {
                 geometry.draw(&mut pass, &section.bind_group);
             }
@@ -547,12 +628,12 @@ impl Renderer {
 
     fn configure(&mut self) {
         self.surface.configure(&self.device, &self.config);
-        self.depth = attachment(&self.device, &self.config, DEPTH_FORMAT, self.samples);
-        let format = self.config.format.add_srgb_suffix();
-        self.multisampled = self
-            .multisampled
-            .is_some()
-            .then(|| attachment(&self.device, &self.config, format, self.samples));
+        self.attachments = Attachments::new(
+            &self.device,
+            [self.config.width, self.config.height],
+            self.config.format.add_srgb_suffix(),
+            self.samples,
+        );
     }
 }
 
@@ -637,7 +718,7 @@ fn globals_bind_group(
 
 fn attachment(
     device: &wgpu::Device,
-    config: &wgpu::SurfaceConfiguration,
+    [width, height]: [u32; 2],
     format: wgpu::TextureFormat,
     samples: u32,
 ) -> wgpu::TextureView {
@@ -645,8 +726,8 @@ fn attachment(
         .create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d {
-                width: config.width,
-                height: config.height,
+                width,
+                height,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,

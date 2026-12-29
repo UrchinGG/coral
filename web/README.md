@@ -31,6 +31,10 @@ and not committed. CI builds it for every deploy. Without it the page loads but 
 viewer could not start. To run it locally, build the wasm with `npm run build:viewer`.
 The baked textures and sounds are in `sites/urchin/public/replay-assets`.
 
+Staff (Helper and up) can also make clips there: pick a player and a time range, or one of
+the bridges the viewer found, and the browser renders a watermarked video frame by frame with
+WebCodecs. Nothing is uploaded.
+
 ## Layout
 
 ```
