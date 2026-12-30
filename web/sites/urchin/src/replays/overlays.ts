@@ -87,6 +87,7 @@ export const bindTooltips = () => {
   const tip = $("#tooltip");
   const text = $("#tooltip-text");
   const key = $("#tooltip-key");
+  const stage = $("#stage");
   let target: HTMLElement | undefined;
   let timer = 0;
   let hiddenAt = 0;
@@ -98,11 +99,13 @@ export const bindTooltips = () => {
     tip.hidden = false;
     const rect = anchor.getBoundingClientRect();
     const above = rect.top - tip.offsetHeight - 8;
+    // The site header covers anything above the stage.
+    const ceiling = stage.getBoundingClientRect().top + 8;
     const left = Math.min(
       Math.max(rect.left + (rect.width - tip.offsetWidth) / 2, 8),
       innerWidth - tip.offsetWidth - 8,
     );
-    tip.style.translate = `${left}px ${above < 8 ? rect.bottom + 8 : above}px`;
+    tip.style.translate = `${left}px ${above < ceiling ? rect.bottom + 8 : above}px`;
   };
 
   const hide = () => {
