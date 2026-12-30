@@ -425,7 +425,7 @@ mod tests {
             queue.enqueue(replay, requester).await.unwrap();
             let minutes = 10 + index as i32;
             queue
-                .mark_ready(replay, minutes * 60_000, 1_000)
+                .mark_ready(replay, None, minutes * 60_000, 1_000)
                 .await
                 .unwrap();
             ReplayLibrary::new(pool)

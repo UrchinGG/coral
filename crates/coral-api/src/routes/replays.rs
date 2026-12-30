@@ -403,7 +403,7 @@ mod tests {
 
         std::fs::write(directory.join(format!("{replay_id}.mcpr")), ARCHIVE).unwrap();
         ReplayRecordingRepository::new(api.state.db.pool())
-            .mark_ready(replay_id, 714_000, ARCHIVE.len() as i64)
+            .mark_ready(replay_id, None, 714_000, ARCHIVE.len() as i64)
             .await
             .unwrap();
         let (status, body) = api
@@ -545,7 +545,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        recordings.mark_ready(ready, 60_000, 1).await.unwrap();
+        recordings.mark_ready(ready, None, 60_000, 1).await.unwrap();
         let uri = format!("/me/replays?q={map}");
 
         assert_eq!(api.signed_in_get(&uri, None).await.0, 401);
