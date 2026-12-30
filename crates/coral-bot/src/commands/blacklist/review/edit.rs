@@ -1,17 +1,19 @@
-use std::collections::HashMap;
-
 use anyhow::Result;
 use serenity::all::*;
 
-use database::{EvidenceKind, ReviewError, ReviewRepository, ReviewStatus, Tally, VoteKind};
+use database::{EvidenceKind, ReviewError, ReviewRepository, ReviewStatus};
 
+use super::posted::{match_media, media_urls};
 use super::publish::{published_attachments, rerender_post};
-use super::render::{self, MediaUrls, PostState};
-use super::{Loaded, custom_id, deadline, face_attachment, face_filename};
+use super::render::{self, PostState};
+use super::{Loaded, custom_id, deadline, face_attachment, load_working};
 use crate::framework::Data;
 use crate::interact;
-use crate::utils::discord_media::message_media;
+use crate::utils::discord_media::{MediaReadError, MessageMedia, message_media};
 use crate::utils::text;
+
+const READ_ATTEMPTS: usize = 3;
+const READ_AGAIN: std::time::Duration = std::time::Duration::from_secs(1);
 
 pub async fn handle_edit_click(
     ctx: &Context,
@@ -106,50 +108,44 @@ async fn publish_session(ctx: &Context, data: &Data, loaded: &Loaded) -> Result<
         .thread_id
         .ok_or_else(|| anyhow::anyhow!("review has no thread"))?;
     let repo = ReviewRepository::new(data.db.pool());
+    let updating = super::post::lock(loaded.review.id).await;
+    let edit = repo
+        .lock_edit(loaded.review.id)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    // Read again under the locks: media may have been added to the post since the button was pressed.
+    let mut loaded = load_working(ctx, data, loaded.review.id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("review has no working revision"))?;
     let staged = repo
         .staged_media(loaded.review.id, loaded.revision.revision)
         .await?;
     let channel_id = GenericChannelId::new(thread_id as u64);
     let message_id = MessageId::new(thread_id as u64);
     let existing = message_media(&ctx.http, channel_id, message_id).await?;
-    let by_attachment: HashMap<u64, String> = existing
-        .iter()
-        .map(|m| (m.attachment_id.get(), m.url.clone()))
-        .collect();
-    let urls = MediaUrls {
-        evidence: loaded
-            .evidence
-            .iter()
-            .filter_map(|e| Some((e.id, by_attachment.get(&(e.attachment_id? as u64))?.clone())))
-            .collect(),
-        face: existing
-            .iter()
-            .find(|m| !m.in_gallery && m.filename == face_filename(&loaded.review.player_uuid))
-            .map(|m| m.url.clone()),
-    };
-    let votes = repo.active_votes(loaded.review.id).await?;
-    let kept_votes: Vec<_> = votes
-        .into_iter()
-        .filter(|v| v.kind == VoteKind::Reject)
-        .collect();
-    let tally = Tally {
-        reject: kept_votes.len() as i64,
-        ..Default::default()
-    };
+    let uploading: Vec<&str> = staged.iter().map(|file| file.filename.as_str()).collect();
+    let matched = match_media(&loaded.evidence, &existing, &uploading);
+    let urls = media_urls(&matched, &existing, &loaded.review.player_uuid);
+    loaded.evidence.retain(|e| !matched.absent.contains(&e.id));
     let components = render::public_post(
-        loaded,
+        &loaded,
         &PostState {
-            tally,
             revise_supporters: repo.revise_supporters(loaded.review.id).await?,
-            votes: &kept_votes,
+            votes: &[],
             paused: false,
             edited_at: Some(chrono::Utc::now()),
-            rules: crate::utils::standing::rules(data).await?,
         },
         &urls,
     );
     let mut attachments = EditAttachments::new();
-    for item in &existing {
+    // Files removed in this edit are dropped, since a message holds at most ten.
+    for item in existing.iter().filter(|m| {
+        !m.in_gallery
+            || matched
+                .files
+                .values()
+                .any(|kept| kept.attachment_id == m.attachment_id)
+    }) {
         attachments = attachments.keep(item.attachment_id);
     }
     let uploads: Vec<CreateAttachment<'static>> = staged
@@ -159,25 +155,44 @@ async fn publish_session(ctx: &Context, data: &Data, loaded: &Loaded) -> Result<
     for upload in &uploads {
         attachments = attachments.add(upload.clone());
     }
-    ctx.http
-        .edit_message(
-            channel_id,
-            message_id,
-            &EditMessage::new()
-                .flags(MessageFlags::IS_COMPONENTS_V2)
-                .components(components)
-                .attachments(attachments),
-            uploads,
-        )
-        .await?;
-    let media = message_media(&ctx.http, channel_id, message_id).await?;
+    let posted = super::post::edit_message(
+        ctx,
+        &loaded.review,
+        thread_id,
+        &EditMessage::new()
+            .flags(MessageFlags::IS_COMPONENTS_V2)
+            .components(components)
+            .attachments(attachments),
+        uploads,
+    )
+    .await?;
+    anyhow::ensure!(posted, "the review's thread is closed");
+    let media = read_saved_media(ctx, channel_id, message_id).await?;
     let refs = published_attachments(&staged, &media, thread_id);
-    repo.save_edit(loaded.review.id, &refs)
+    edit.save(&refs)
         .await
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    drop(updating);
     rerender_post(ctx, data, loaded.review.id).await;
     super::recorder_status::sync(ctx, data, loaded.review.id).await;
     Ok(())
+}
+
+/// Reads the post back after it was edited. The files removed in the edit are already gone, so one
+/// failed request must not throw the edit away.
+async fn read_saved_media(
+    ctx: &Context,
+    channel_id: GenericChannelId,
+    message_id: MessageId,
+) -> Result<Vec<MessageMedia>, MediaReadError> {
+    for _ in 1..READ_ATTEMPTS {
+        match message_media(&ctx.http, channel_id, message_id).await {
+            Ok(media) => return Ok(media),
+            Err(e) => tracing::info!("Reading post {message_id} again: {e}"),
+        }
+        tokio::time::sleep(READ_AGAIN).await;
+    }
+    message_media(&ctx.http, channel_id, message_id).await
 }
 
 pub async fn withdraw_prompt(

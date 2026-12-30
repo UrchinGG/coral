@@ -1,4 +1,5 @@
 import { $ } from "./dom";
+import { bindRecorded } from "./recorded";
 
 export const bindLibrary = (open: (input: File) => void) => {
   const stage = $("#stage");
@@ -42,5 +43,6 @@ export const bindLibrary = (open: (input: File) => void) => {
     if (file) open(file);
   });
 
+  bindRecorded();
   return { setOpen };
 };

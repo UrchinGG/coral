@@ -15,6 +15,8 @@ pub mod render;
 
 pub const FACE_FILENAME: &str = "face.png";
 pub const MAX_EVIDENCE_ITEMS: usize = 9;
+/// Each replay takes three of a message's 40 components, and everything else on a post takes 14.
+pub const MAX_POST_REPLAYS: usize = 8;
 pub const MAX_FILES_PER_UPLOAD: u8 = 4;
 pub const ALLOWED_MEDIA_EXTENSIONS: &[&str] =
     &["png", "jpg", "jpeg", "gif", "webp", "mp4", "webm", "mov"];
@@ -91,7 +93,7 @@ pub async fn reopen_if_idle(ctx: &Context, thread_id: i64) -> ThreadState {
             .edit(&ctx.http, EditThread::new().archived(false))
             .await
     {
-        tracing::warn!("Could not reopen idle evidence thread {thread_id}: {e}");
+        tracing::warn!("Could not reopen idle thread {thread_id}: {e}");
     }
     ThreadState::Open
 }

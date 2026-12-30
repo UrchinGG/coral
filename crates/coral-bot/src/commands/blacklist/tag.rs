@@ -9,11 +9,13 @@ use database::{BlacklistRepository, MemberRepository, TagOp, TagOpError};
 use serenity::all::*;
 
 use super::channel::{COLOR_ERROR, evidence_indicator, format_added_line, format_tag_block};
+use super::tag_form::{self, Answers, TagEdit};
 use crate::framework::{AccessRank, AccessRankExt, Data};
 use crate::interact;
 use crate::interact::send_deferred_error;
 use crate::utils::{
-    format_tag_detail, format_uuid_dashed, resolve_username_or_fetch, sanitize_reason, text,
+    collapsible, format_tag_detail, format_uuid_dashed, resolve_username_or_fetch, sanitize_reason,
+    separator, text,
 };
 
 const FACE_SIZE: u32 = 128;
@@ -1331,12 +1333,14 @@ async fn build_manage_main(
     confirming: Option<i64>,
 ) -> Result<Vec<CreateComponent<'static>>> {
     let repo = BlacklistRepository::new(data.db.pool());
-    let (active, lock_state, username) = tokio::join!(
+    let (active, history, lock_state, username) = tokio::join!(
         repo.get_active_tags(uuid),
+        repo.get_tag_history(uuid),
         repo.get_lock_state(uuid),
         resolve_username_or_fetch(uuid, data)
     );
     let active = active?;
+    let history = history?;
     let lock_state = lock_state?;
     let username = username.unwrap_or_else(|| uuid.to_string());
     let dashed_uuid = format_uuid_dashed(uuid);
@@ -1434,35 +1438,25 @@ async fn build_manage_main(
                 ]),
             ));
         } else {
-            let mut buttons = vec![
-                CreateButton::new(format!("mt_remove:{uuid}:{}", tag.id))
-                    .label("Remove")
-                    .style(ButtonStyle::Danger),
-                CreateButton::new(format!("mt_edit:{uuid}:{}", tag.id))
-                    .label("Edit")
-                    .style(ButtonStyle::Secondary),
-            ];
-            if tag.author.is_some() {
-                let hidden = tag.hide_username.unwrap_or(false);
-                buttons.push(
-                    CreateButton::new(format!("mt_hide:{uuid}:{}:{}", tag.id, u8::from(!hidden)))
-                        .label(if hidden {
-                            "Show Username"
-                        } else {
-                            "Hide Username"
-                        })
-                        .style(ButtonStyle::Secondary),
-                );
-            }
             parts.push(CreateContainerComponent::ActionRow(
-                CreateActionRow::buttons(buttons),
+                CreateActionRow::buttons(vec![
+                    CreateButton::new(format!("mt_edit:{uuid}:{}", tag.id))
+                        .label("Edit")
+                        .style(ButtonStyle::Secondary),
+                    CreateButton::new(format!("mt_remove:{uuid}:{}", tag.id))
+                        .label("Remove")
+                        .style(ButtonStyle::Danger),
+                ]),
             ));
         }
     }
 
-    parts.push(CreateContainerComponent::Separator(CreateSeparator::new(
-        true,
-    )));
+    parts.push(
+        match super::channel::recent_history_item(ctx, uuid, &history).await {
+            Some(item) => collapsible(vec![item]),
+            None => separator(),
+        },
+    );
     let mut footer = format!("-# UUID: {dashed_uuid}");
     if let Some(url) = &evidence_url {
         footer.push_str(&format!(" | [Evidence]({url})"));
@@ -1472,9 +1466,6 @@ async fn build_manage_main(
     ));
     parts.push(CreateContainerComponent::ActionRow(
         CreateActionRow::buttons(vec![
-            CreateButton::new(format!("tag_history:{uuid}"))
-                .label("Tag History")
-                .style(ButtonStyle::Secondary),
             CreateButton::new(format!("mt_addbtn:{uuid}"))
                 .label("New Tag")
                 .style(ButtonStyle::Primary),
@@ -1579,38 +1570,6 @@ pub async fn handle_manage_confirm(
     }
 }
 
-pub async fn handle_manage_hide(
-    ctx: &Context,
-    component: &ComponentInteraction,
-    data: &Data,
-) -> Result<()> {
-    let payload = component
-        .data
-        .custom_id
-        .strip_prefix("mt_hide:")
-        .unwrap_or("");
-    let mut segments = payload.splitn(3, ':');
-    let uuid = segments.next().unwrap_or("");
-    let tag_id: i64 = segments.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let hide = segments.next() == Some("1");
-
-    let discord_id = component.user.id.get();
-    let rank = get_rank(data, discord_id).await?;
-
-    let ops = TagOp::new(data.db.pool());
-    match ops.set_hide_username(tag_id, hide, rank.to_level()).await {
-        Ok(tag) => {
-            if tag.tag_type.as_deref() == Some("confirmed_cheater")
-                && let Err(e) = super::evidence_post::ops::refresh_for_player(ctx, data, uuid).await
-            {
-                tracing::error!("Failed to refresh the evidence post for {uuid}: {e}");
-            }
-            update_manage_view(ctx, component, data, uuid).await
-        }
-        Err(e) => send_component_message(ctx, component, op_error_message(&e)).await,
-    }
-}
-
 pub async fn handle_manage_back(
     ctx: &Context,
     component: &ComponentInteraction,
@@ -1623,118 +1582,12 @@ pub async fn handle_manage_back(
 pub async fn handle_manage_add_button(
     ctx: &Context,
     component: &ComponentInteraction,
-    data: &Data,
 ) -> Result<()> {
-    let payload = component
-        .data
-        .custom_id
-        .strip_prefix("mt_addbtn:")
-        .unwrap_or("");
-    let (uuid, hide) = match payload.split_once(':') {
-        Some((uuid, hide)) => (uuid, hide == "1"),
-        None => (payload, false),
-    };
-    let type_options: Vec<CreateSelectMenuOption<'static>> = blacklist::all()
-        .iter()
-        .filter(|t| t.name != "confirmed_cheater")
-        .map(|t| CreateSelectMenuOption::new(t.display_name, t.name))
-        .collect();
-    let picker = CreateContainer::new(vec![
-        face_section(vec![format!(
-            "## {} Add Tag\nSelect a tag type to add:",
-            EMOTE_ADDTAG
-        )]),
-        CreateContainerComponent::ActionRow(CreateActionRow::SelectMenu(
-            CreateSelectMenu::new(
-                format!("mt_add:{uuid}:{}", u8::from(hide)),
-                CreateSelectMenuKind::String {
-                    options: type_options.into(),
-                },
-            )
-            .placeholder("Tag type..."),
-        )),
-        CreateContainerComponent::ActionRow(CreateActionRow::buttons(vec![
-            CreateButton::new(format!("mt_back:{uuid}"))
-                .label("Cancel")
-                .style(ButtonStyle::Secondary),
-            CreateButton::new(format!("mt_addbtn:{uuid}:{}", u8::from(!hide)))
-                .label(if hide {
-                    "Username: Hidden"
-                } else {
-                    "Username: Shown"
-                })
-                .style(if hide {
-                    ButtonStyle::Primary
-                } else {
-                    ButtonStyle::Secondary
-                }),
-        ])),
-    ]);
+    let uuid = parse_manage_uuid(&component.data.custom_id);
+    let form = tag_form::new_form(format!("mt_addform:{uuid}"));
     component
-        .create_response(
-            &ctx.http,
-            CreateInteractionResponse::UpdateMessage(
-                CreateInteractionResponseMessage::new()
-                    .flags(MessageFlags::IS_COMPONENTS_V2)
-                    .components(vec![CreateComponent::Container(picker)])
-                    .add_file(face_attachment(data, uuid).await),
-            ),
-        )
+        .create_response(&ctx.http, CreateInteractionResponse::Modal(form))
         .await?;
-    Ok(())
-}
-
-pub async fn handle_manage_add_select(
-    ctx: &Context,
-    component: &ComponentInteraction,
-    _data: &Data,
-) -> Result<()> {
-    let tag_type = match &component.data.kind {
-        ComponentInteractionDataKind::StringSelect { values } => {
-            values.first().map(|s| s.as_str()).unwrap_or("")
-        }
-        _ => return Ok(()),
-    };
-    let payload = component
-        .data
-        .custom_id
-        .strip_prefix("mt_add:")
-        .unwrap_or("");
-    let (uuid, hide) = payload.split_once(':').unwrap_or((payload, "0"));
-
-    if tag_type == "replays_needed" {
-        let input = CreateInputText::new(InputTextStyle::Short, "manage_days")
-            .placeholder("Days until expiry (0 = permanent)")
-            .max_length(3)
-            .required(true)
-            .value("14");
-        let modal = CreateModal::new(format!("mt_expiry:{uuid}:{hide}"), "Add Replays Needed Tag")
-            .components(vec![CreateModalComponent::Label(CreateLabel::input_text(
-                "Expiry (days)",
-                input,
-            ))]);
-        component
-            .create_response(&ctx.http, CreateInteractionResponse::Modal(modal))
-            .await?;
-    } else {
-        let input = CreateInputText::new(InputTextStyle::Paragraph, "manage_reason")
-            .placeholder("Reason for this tag")
-            .max_length(120)
-            .required(true);
-        let display = lookup_tag(tag_type)
-            .map(|d| d.display_name)
-            .unwrap_or(tag_type);
-        let modal = CreateModal::new(
-            format!("mt_reason:{uuid}:{hide}:{tag_type}"),
-            format!("Add {display} Tag"),
-        )
-        .components(vec![CreateModalComponent::Label(CreateLabel::input_text(
-            "Reason", input,
-        ))]);
-        component
-            .create_response(&ctx.http, CreateInteractionResponse::Modal(modal))
-            .await?;
-    }
     Ok(())
 }
 
@@ -1765,27 +1618,56 @@ async fn load_editable_tag(
     Ok(active.filter(|a| a.id == tag.id).map(|_| tag))
 }
 
-fn edit_type_targets(current: &str) -> Vec<&'static blacklist::TagDefinition> {
-    blacklist::all()
-        .iter()
-        .copied()
-        .filter(|t| {
-            t.name != current && t.name != "replays_needed" && t.name != "confirmed_cheater"
-        })
-        .collect()
-}
-
 const STALE_TAG_MESSAGE: &str = "That tag has changed since this menu was opened";
 
-fn edit_reason_modal(custom_id: String, title: &str, value: String) -> CreateModal<'static> {
-    let input = CreateInputText::new(InputTextStyle::Paragraph, "manage_edit_reason")
-        .placeholder("Reason for this tag")
-        .value(value)
-        .max_length(120)
-        .required(true);
-    CreateModal::new(custom_id, title.to_string()).components(vec![CreateModalComponent::Label(
-        CreateLabel::input_text("Reason", input),
-    )])
+/// Saves only what the form changed. The type and reason go first, since that is the step another
+/// tag or a missing permission can refuse.
+async fn apply_edit(
+    ctx: &Context,
+    data: &Data,
+    uuid: &str,
+    tag: &database::PlayerEvent,
+    edit: &TagEdit,
+    discord_id: u64,
+    rank: AccessRank,
+) -> Result<()> {
+    let retagged = tag.tag_type.as_deref() != Some(edit.tag_type.as_str())
+        || tag.reason.as_deref().unwrap_or_default().trim() != edit.reason.trim();
+    let tag_id = if retagged {
+        apply_tag_edit(
+            ctx,
+            data,
+            uuid,
+            tag,
+            &edit.tag_type,
+            &edit.reason,
+            discord_id,
+            rank,
+        )
+        .await?
+    } else {
+        tag.id
+    };
+    if edit.hide == tag.hide_username.unwrap_or(false) {
+        return Ok(());
+    }
+    TagOp::new(data.db.pool())
+        .set_hide_username(tag_id, edit.hide, rank.to_level())
+        .await
+        .map_err(|e| {
+            let saved = if retagged {
+                "The tag was changed, but the username setting wasn't: "
+            } else {
+                ""
+            };
+            anyhow::anyhow!("{saved}{}", op_error_message(&e))
+        })?;
+    if edit.tag_type == "confirmed_cheater"
+        && let Err(e) = super::evidence_post::ops::refresh_for_player(ctx, data, uuid).await
+    {
+        tracing::error!("Failed to refresh the evidence post for {uuid}: {e}");
+    }
+    Ok(())
 }
 
 async fn apply_tag_edit(
@@ -1797,7 +1679,7 @@ async fn apply_tag_edit(
     new_reason: &str,
     discord_id: u64,
     rank: AccessRank,
-) -> Result<()> {
+) -> Result<i64> {
     let old_tag_type = tag.tag_type.as_deref().unwrap_or("");
 
     let ops = TagOp::new(data.db.pool());
@@ -1835,7 +1717,7 @@ async fn apply_tag_edit(
         }
     }
 
-    Ok(())
+    Ok(new_tag.id)
 }
 
 pub async fn handle_manage_edit_button(
@@ -1847,228 +1729,86 @@ pub async fn handle_manage_edit_button(
     let Some(tag) = load_editable_tag(data, uuid, tag_id).await? else {
         return send_component_message(ctx, component, STALE_TAG_MESSAGE).await;
     };
-
-    let tag_type = tag.tag_type.as_deref().unwrap_or("");
-    let added_line = format_added_line(ctx, &tag).await;
-    let block = format_tag_block(
-        tag_type,
-        &format_tag_detail(&tag),
-        "",
-        Some(&added_line),
-        None,
-        false,
-    );
-
-    let mut options = Vec::new();
-    // replays_needed renders its expiry instead of a reason, so editing one would show nothing
-    if tag_type != "replays_needed" {
-        options.push(
-            CreateButton::new(format!("mt_ereason:{uuid}:{tag_id}"))
-                .label("Change Tag Reason")
-                .style(ButtonStyle::Primary),
-        );
-    }
-    options.push(
-        CreateButton::new(format!("mt_etype:{uuid}:{tag_id}"))
-            .label("Change Tag Type")
-            .style(ButtonStyle::Primary),
-    );
-
-    let container = CreateContainer::new(vec![
-        face_section(vec![format!(
-            "## {} Edit Tag\nChoose what to change:",
-            EMOTE_EDITTAG
-        )]),
-        CreateContainerComponent::Separator(CreateSeparator::new(true)),
-        CreateContainerComponent::TextDisplay(CreateTextDisplay::new(block)),
-        CreateContainerComponent::ActionRow(CreateActionRow::buttons(options)),
-        CreateContainerComponent::ActionRow(CreateActionRow::buttons(vec![
-            CreateButton::new(format!("mt_back:{uuid}"))
-                .label("Cancel")
-                .style(ButtonStyle::Secondary),
-        ])),
-    ]);
-
+    let own = tag.author == Some(component.user.id.get() as i64);
+    let form = tag_form::edit_form(format!("mt_editform:{uuid}:{tag_id}"), &tag, own);
     component
-        .create_response(
-            &ctx.http,
-            CreateInteractionResponse::UpdateMessage(
-                CreateInteractionResponseMessage::new()
-                    .flags(MessageFlags::IS_COMPONENTS_V2)
-                    .components(vec![CreateComponent::Container(container)])
-                    .add_file(face_attachment(data, uuid).await),
-            ),
-        )
+        .create_response(&ctx.http, CreateInteractionResponse::Modal(form))
         .await?;
     Ok(())
 }
 
-pub async fn handle_manage_edit_reason_button(
-    ctx: &Context,
-    component: &ComponentInteraction,
-    data: &Data,
-) -> Result<()> {
-    let (uuid, tag_id) = parse_manage_target(&component.data.custom_id, "mt_ereason:");
-    let Some(tag) = load_editable_tag(data, uuid, tag_id).await? else {
-        return send_component_message(ctx, component, STALE_TAG_MESSAGE).await;
-    };
-
-    let modal = edit_reason_modal(
-        format!("mt_ereason_m:{uuid}:{tag_id}"),
-        "Change Tag Reason",
-        tag.reason.clone().unwrap_or_default(),
-    );
-    component
-        .create_response(&ctx.http, CreateInteractionResponse::Modal(modal))
-        .await?;
-    Ok(())
-}
-
-pub async fn handle_manage_edit_reason_modal(
+pub async fn handle_manage_edit_form(
     ctx: &Context,
     modal: &ModalInteraction,
     data: &Data,
 ) -> Result<()> {
-    let (uuid, tag_id) = parse_manage_target(&modal.data.custom_id, "mt_ereason_m:");
-    let uuid = uuid.to_string();
-    let Some(tag) = load_editable_tag(data, &uuid, tag_id).await? else {
-        return manage_simple_response(ctx, modal, STALE_TAG_MESSAGE).await;
+    // Changing a Confirmed Cheater tag also updates its evidence post, which can outlast the
+    // three seconds Discord waits for an answer.
+    modal
+        .create_response(&ctx.http, CreateInteractionResponse::Acknowledge)
+        .await?;
+    let (uuid, tag_id) = parse_manage_target(&modal.data.custom_id, "mt_editform:");
+    let Some(tag) = load_editable_tag(data, uuid, tag_id).await? else {
+        return manage_followup(ctx, modal, STALE_TAG_MESSAGE).await;
     };
+    let edit = match Answers::read(&modal.data.components).into_edit(&tag) {
+        Ok(edit) => edit,
+        Err(problem) => return manage_followup(ctx, modal, problem).await,
+    };
+    let old_type = tag.tag_type.as_deref().unwrap_or_default();
+    if old_type == "confirmed_cheater" && edit.tag_type != old_type {
+        return confirm_type_change(ctx, modal, data, uuid, tag_id, edit).await;
+    }
 
-    let reason = interact::extract_modal_value(&modal.data.components, "manage_edit_reason");
-    let tag_type = tag.tag_type.clone().unwrap_or_default();
     let discord_id = modal.user.id.get();
     let rank = get_rank(data, discord_id).await?;
-
-    match apply_tag_edit(ctx, data, &uuid, &tag, &tag_type, &reason, discord_id, rank).await {
-        Ok(()) => refresh_manage_modal(ctx, modal, data, &uuid).await,
-        Err(e) => manage_simple_response(ctx, modal, &e.to_string()).await,
+    if let Err(e) = apply_edit(ctx, data, uuid, &tag, &edit, discord_id, rank).await {
+        return manage_followup(ctx, modal, &e.to_string()).await;
     }
-}
-
-pub async fn handle_manage_edit_type_button(
-    ctx: &Context,
-    component: &ComponentInteraction,
-    data: &Data,
-) -> Result<()> {
-    let (uuid, tag_id) = parse_manage_target(&component.data.custom_id, "mt_etype:");
-    let Some(tag) = load_editable_tag(data, uuid, tag_id).await? else {
-        return send_component_message(ctx, component, STALE_TAG_MESSAGE).await;
-    };
-
-    let options: Vec<CreateSelectMenuOption<'static>> =
-        edit_type_targets(tag.tag_type.as_deref().unwrap_or(""))
-            .into_iter()
-            .map(|t| CreateSelectMenuOption::new(t.display_name, t.name))
-            .collect();
-
-    let container = CreateContainer::new(vec![
-        face_section(vec![format!(
-            "## {} Change Tag Type\nThe reason stays the same:",
-            EMOTE_EDITTAG
-        )]),
-        CreateContainerComponent::ActionRow(CreateActionRow::SelectMenu(
-            CreateSelectMenu::new(
-                format!("mt_etypesel:{uuid}:{tag_id}"),
-                CreateSelectMenuKind::String {
-                    options: options.into(),
-                },
-            )
-            .placeholder("New tag type..."),
-        )),
-        CreateContainerComponent::ActionRow(CreateActionRow::buttons(vec![
-            CreateButton::new(format!("mt_back:{uuid}"))
-                .label("Cancel")
-                .style(ButtonStyle::Secondary),
-        ])),
-    ]);
-
-    component
-        .create_response(
+    let components = build_manage_main(ctx, data, uuid, None).await?;
+    modal
+        .edit_response(
             &ctx.http,
-            CreateInteractionResponse::UpdateMessage(
-                CreateInteractionResponseMessage::new()
-                    .flags(MessageFlags::IS_COMPONENTS_V2)
-                    .components(vec![CreateComponent::Container(container)])
-                    .add_file(face_attachment(data, uuid).await),
-            ),
+            EditInteractionResponse::new()
+                .flags(MessageFlags::IS_COMPONENTS_V2)
+                .components(components)
+                .new_attachment(face_attachment(data, uuid).await),
         )
         .await?;
     Ok(())
 }
 
-pub async fn handle_manage_edit_type_select(
-    ctx: &Context,
-    component: &ComponentInteraction,
-    data: &Data,
-) -> Result<()> {
-    let new_tag_type = match &component.data.kind {
-        ComponentInteractionDataKind::StringSelect { values } => {
-            values.first().map(|s| s.as_str()).unwrap_or("")
-        }
-        _ => return Ok(()),
-    };
-    let (uuid, tag_id) = parse_manage_target(&component.data.custom_id, "mt_etypesel:");
-    let Some(tag) = load_editable_tag(data, uuid, tag_id).await? else {
-        return send_component_message(ctx, component, STALE_TAG_MESSAGE).await;
-    };
-
-    let reason = tag.reason.clone().unwrap_or_default();
-    // replays_needed tags carry no reason, so the new type needs one typed in
-    if reason.trim().is_empty() {
-        let modal = edit_reason_modal(
-            format!("mt_etyper:{uuid}:{tag_id}:{new_tag_type}"),
-            "Change Tag Type",
-            String::new(),
-        );
-        component
-            .create_response(&ctx.http, CreateInteractionResponse::Modal(modal))
-            .await?;
-        return Ok(());
-    }
-
-    if tag.tag_type.as_deref() == Some("confirmed_cheater") {
-        return confirm_type_change(ctx, component, data, uuid, tag_id, new_tag_type).await;
-    }
-
-    let discord_id = component.user.id.get();
-    let rank = get_rank(data, discord_id).await?;
-
-    match apply_tag_edit(
-        ctx,
-        data,
-        uuid,
-        &tag,
-        new_tag_type,
-        &reason,
-        discord_id,
-        rank,
-    )
-    .await
-    {
-        Ok(()) => update_manage_view(ctx, component, data, uuid).await,
-        Err(e) => send_component_message(ctx, component, &e.to_string()).await,
-    }
+async fn manage_followup(ctx: &Context, modal: &ModalInteraction, message: &str) -> Result<()> {
+    modal
+        .create_followup(
+            &ctx.http,
+            CreateInteractionResponseFollowup::new()
+                .content(message.to_string())
+                .ephemeral(true),
+        )
+        .await?;
+    Ok(())
 }
 
 async fn confirm_type_change(
     ctx: &Context,
-    component: &ComponentInteraction,
+    modal: &ModalInteraction,
     data: &Data,
     uuid: &str,
     tag_id: i64,
-    new_tag_type: &str,
+    edit: TagEdit,
 ) -> Result<()> {
     let username = resolve_username_or_fetch(uuid, data)
         .await
         .unwrap_or_else(|| uuid.to_string());
-    let display = lookup_tag(new_tag_type).map_or(new_tag_type, |d| d.display_name);
+    let display = lookup_tag(&edit.tag_type).map_or(edit.tag_type.as_str(), |d| d.display_name);
+    let key = modal.id.get().to_string();
     let container = CreateContainer::new(vec![
         text(format!(
             "Change the Confirmed Cheater tag on `{username}` to {display}? This also archives the evidence post."
         )),
         CreateContainerComponent::ActionRow(CreateActionRow::buttons(vec![
-            CreateButton::new(format!("mt_etypego:{uuid}:{tag_id}:{new_tag_type}"))
+            CreateButton::new(format!("mt_etypego:{uuid}:{tag_id}:{key}"))
                 .label("Change Type")
                 .style(ButtonStyle::Danger),
             CreateButton::new(format!("mt_back:{uuid}"))
@@ -2076,14 +1816,23 @@ async fn confirm_type_change(
                 .style(ButtonStyle::Secondary),
         ])),
     ]);
-    component
-        .create_response(
+    data.pending_overwrites.lock().unwrap().insert(
+        key,
+        PendingOverwrite {
+            uuid: uuid.to_string(),
+            old_tag_type: "confirmed_cheater".to_string(),
+            tag_type: edit.tag_type,
+            reason: edit.reason,
+            hide: edit.hide,
+            silent: true,
+        },
+    );
+    modal
+        .edit_response(
             &ctx.http,
-            CreateInteractionResponse::UpdateMessage(
-                CreateInteractionResponseMessage::new()
-                    .flags(MessageFlags::IS_COMPONENTS_V2)
-                    .components(vec![CreateComponent::Container(container)]),
-            ),
+            EditInteractionResponse::new()
+                .flags(MessageFlags::IS_COMPONENTS_V2)
+                .components(vec![CreateComponent::Container(container)]),
         )
         .await?;
     Ok(())
@@ -2099,76 +1848,25 @@ pub async fn handle_manage_edit_type_go(
         .custom_id
         .strip_prefix("mt_etypego:")
         .unwrap_or("");
-    let mut segments = payload.splitn(3, ':');
-    let uuid = segments.next().unwrap_or("");
-    let tag_id: i64 = segments.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let new_tag_type = segments.next().unwrap_or("");
-    if !edit_type_targets("confirmed_cheater")
-        .iter()
-        .any(|t| t.name == new_tag_type)
-    {
-        return Ok(());
-    }
+    let (target, key) = payload.rsplit_once(':').unwrap_or(("", ""));
+    let (uuid, tag_id) = parse_manage_target(target, "");
+    let pending = data.pending_overwrites.lock().unwrap().remove(key);
+    let Some(pending) = pending else {
+        return send_component_message(ctx, component, "This change has expired").await;
+    };
     let Some(tag) = load_editable_tag(data, uuid, tag_id).await? else {
         return send_component_message(ctx, component, STALE_TAG_MESSAGE).await;
     };
+    let edit = TagEdit {
+        tag_type: pending.tag_type,
+        reason: pending.reason,
+        hide: pending.hide,
+    };
     let discord_id = component.user.id.get();
     let rank = get_rank(data, discord_id).await?;
-    let reason = tag.reason.clone().unwrap_or_default();
-    match apply_tag_edit(
-        ctx,
-        data,
-        uuid,
-        &tag,
-        new_tag_type,
-        &reason,
-        discord_id,
-        rank,
-    )
-    .await
-    {
+    match apply_edit(ctx, data, uuid, &tag, &edit, discord_id, rank).await {
         Ok(()) => update_manage_view(ctx, component, data, uuid).await,
         Err(e) => send_component_message(ctx, component, &e.to_string()).await,
-    }
-}
-
-pub async fn handle_manage_edit_type_modal(
-    ctx: &Context,
-    modal: &ModalInteraction,
-    data: &Data,
-) -> Result<()> {
-    let payload = modal
-        .data
-        .custom_id
-        .strip_prefix("mt_etyper:")
-        .unwrap_or("");
-    let mut segments = payload.splitn(3, ':');
-    let uuid = segments.next().unwrap_or("").to_string();
-    let tag_id: i64 = segments.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let new_tag_type = segments.next().unwrap_or("").to_string();
-
-    let Some(tag) = load_editable_tag(data, &uuid, tag_id).await? else {
-        return manage_simple_response(ctx, modal, STALE_TAG_MESSAGE).await;
-    };
-
-    let reason = interact::extract_modal_value(&modal.data.components, "manage_edit_reason");
-    let discord_id = modal.user.id.get();
-    let rank = get_rank(data, discord_id).await?;
-
-    match apply_tag_edit(
-        ctx,
-        data,
-        &uuid,
-        &tag,
-        &new_tag_type,
-        &reason,
-        discord_id,
-        rank,
-    )
-    .await
-    {
-        Ok(()) => refresh_manage_modal(ctx, modal, data, &uuid).await,
-        Err(e) => manage_simple_response(ctx, modal, &e.to_string()).await,
     }
 }
 
@@ -2305,25 +2003,17 @@ async fn show_manage_replace_prompt(
     Ok(())
 }
 
-pub async fn handle_manage_reason_modal(
+pub async fn handle_manage_add_form(
     ctx: &Context,
     modal: &ModalInteraction,
     data: &Data,
 ) -> Result<()> {
-    let payload = modal
-        .data
-        .custom_id
-        .strip_prefix("mt_reason:")
-        .unwrap_or("");
-    let mut segments = payload.splitn(3, ':');
-    let uuid = segments.next().unwrap_or("");
-    let hide = segments.next() == Some("1");
-    let tag_type = segments.next().unwrap_or("");
-    if uuid.is_empty() || tag_type.is_empty() {
-        return Ok(());
-    }
-
-    let reason = interact::extract_modal_value(&modal.data.components, "manage_reason");
+    let uuid = parse_manage_uuid(&modal.data.custom_id);
+    let new = match Answers::read(&modal.data.components).into_new() {
+        Ok(new) => new,
+        Err(problem) => return manage_simple_response(ctx, modal, problem).await,
+    };
+    let expires_at = new.days.map(|days| Utc::now() + Duration::days(days));
     let discord_id = modal.user.id.get();
     let rank = get_rank(data, discord_id).await?;
 
@@ -2331,68 +2021,18 @@ pub async fn handle_manage_reason_modal(
         data,
         uuid,
         modal.id.get(),
-        tag_type,
-        &reason,
-        discord_id,
-        rank,
-        None,
-        hide,
-    )
-    .await
-    {
-        Ok(ManagePlaceOutcome::Added) => refresh_manage_modal(ctx, modal, data, uuid).await,
-        Ok(ManagePlaceOutcome::NeedsConfirmation { conflict }) => {
-            show_manage_replace_prompt(ctx, modal, &conflict, tag_type, &reason).await
-        }
-        Err(e) => manage_simple_response(ctx, modal, &e.to_string()).await,
-    }
-}
-
-pub async fn handle_manage_expiry_modal(
-    ctx: &Context,
-    modal: &ModalInteraction,
-    data: &Data,
-) -> Result<()> {
-    let payload = modal
-        .data
-        .custom_id
-        .strip_prefix("mt_expiry:")
-        .unwrap_or("");
-    let (uuid, hide) = match payload.split_once(':') {
-        Some((uuid, hide)) => (uuid, hide == "1"),
-        None => (payload, false),
-    };
-    if uuid.is_empty() {
-        return Ok(());
-    }
-
-    let days_str = interact::extract_modal_value(&modal.data.components, "manage_days");
-    let days: i64 = days_str.trim().parse().unwrap_or(14);
-    let expires_at = if days == 0 {
-        None
-    } else {
-        Some(chrono::Utc::now() + chrono::Duration::days(days))
-    };
-
-    let discord_id = modal.user.id.get();
-    let rank = get_rank(data, discord_id).await?;
-
-    match manage_place_tag(
-        data,
-        uuid,
-        modal.id.get(),
-        "replays_needed",
-        "",
+        &new.tag_type,
+        &new.reason,
         discord_id,
         rank,
         expires_at,
-        hide,
+        new.hide,
     )
     .await
     {
         Ok(ManagePlaceOutcome::Added) => refresh_manage_modal(ctx, modal, data, uuid).await,
         Ok(ManagePlaceOutcome::NeedsConfirmation { conflict }) => {
-            show_manage_replace_prompt(ctx, modal, &conflict, "replays_needed", "").await
+            show_manage_replace_prompt(ctx, modal, &conflict, &new.tag_type, &new.reason).await
         }
         Err(e) => manage_simple_response(ctx, modal, &e.to_string()).await,
     }
@@ -2493,33 +2133,6 @@ mod tests {
     fn presets_are_valid_input() {
         for (_, value) in LOCK_PRESETS {
             assert!(parse_lock_duration(value).is_some(), "{value} must parse");
-        }
-    }
-
-    fn target_names(current: &str) -> Vec<&'static str> {
-        edit_type_targets(current).iter().map(|t| t.name).collect()
-    }
-
-    #[test]
-    fn edit_targets_drop_current_and_unassignable_types() {
-        let names = target_names("sniper");
-        assert!(
-            !names.contains(&"sniper"),
-            "current type must not be offered"
-        );
-        assert!(!names.contains(&"replays_needed"));
-        assert!(!names.contains(&"confirmed_cheater"));
-        assert!(names.contains(&"blatant_cheater"));
-        assert!(names.contains(&"caution"));
-    }
-
-    #[test]
-    fn edit_targets_stay_available_for_protected_types() {
-        for current in ["confirmed_cheater", "replays_needed"] {
-            assert!(
-                !target_names(current).is_empty(),
-                "{current} should still be changeable to something"
-            );
         }
     }
 

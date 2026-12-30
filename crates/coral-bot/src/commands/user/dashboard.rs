@@ -4,17 +4,20 @@ use anyhow::Result;
 use serenity::all::*;
 
 use database::{
-    BlacklistRepository, DeveloperKeyRepository, Member, MemberRepository, StrikeRepository,
+    BlacklistRepository, DeveloperKey, DeveloperKeyRepository, Member, MemberRepository,
+    StrikeRepository,
 };
 
 use crate::{
     framework::{AccessRank, AccessRankExt, Data},
     interact::{self, section_text},
     utils::{
-        format_number, generate_api_key, resolve_username_or_fetch, separator, standing_view, text,
+        collapsible, format_number, generate_api_key, item_text, resolve_username_or_fetch,
+        separator, standing_view, text,
     },
 };
 
+const PERSONAL_LIMIT: u32 = 600;
 const NAME_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub fn register() -> CreateCommand<'static> {
@@ -175,6 +178,11 @@ pub(crate) async fn build_dashboard_view(
 ) -> Vec<CreateComponent<'static>> {
     let discord_id = member.discord_id as u64;
     let rank = AccessRank::of(data, discord_id, Some(member));
+    let membership = format!(
+        "-# {} · Registered <t:{}:D>",
+        rank.label(),
+        member.join_date.timestamp()
+    );
     let mut parts: Vec<CreateContainerComponent> = vec![text("## Dashboard")];
     parts.push(separator());
     match &member.uuid {
@@ -187,7 +195,9 @@ pub(crate) async fn build_dashboard_view(
                     .flatten();
             let name = username.as_deref().unwrap_or(uuid);
             parts.push(CreateContainerComponent::Section(CreateSection::new(
-                vec![section_text(&format!("### Account\n**{name}**\n-# {uuid}"))],
+                vec![section_text(&format!(
+                    "### Account\n**{name}**\n-# {uuid}\n{membership}"
+                ))],
                 CreateSectionAccessory::Button(
                     CreateButton::new(format!("dashboard_accounts:{discord_id}"))
                         .label("Manage")
@@ -197,7 +207,9 @@ pub(crate) async fn build_dashboard_view(
         }
         None => {
             parts.push(CreateContainerComponent::Section(CreateSection::new(
-                vec![section_text("### Account\nNo account linked.")],
+                vec![section_text(&format!(
+                    "### Account\nNo account linked.\n{membership}"
+                ))],
                 CreateSectionAccessory::Button(
                     CreateButton::new(format!("dashboard_accounts:{discord_id}"))
                         .label("Link Account")
@@ -207,103 +219,31 @@ pub(crate) async fn build_dashboard_view(
         }
     }
 
-    parts.push(separator());
-    let personal_key_text = match (&member.key_locked, &member.api_key) {
-        (true, _) => "### Personal Key\nLocked".into(),
-        (_, Some(key)) => format!("### Personal Key (click to reveal)\n||```{key}```||"),
-        _ => "### Personal Key\nNone".into(),
-    };
-
-    parts.push(CreateContainerComponent::Section(CreateSection::new(
-        vec![section_text(&personal_key_text)],
-        CreateSectionAccessory::Button(
-            CreateButton::new("regenerate_key")
-                .label("Regenerate")
-                .style(ButtonStyle::Secondary)
-                .disabled(member.key_locked),
-        ),
-    )));
-
-    let personal_limit = 600;
-    parts.push(text(format!(
-        "-# {} · {} requests · {personal_limit} req/5min · Registered <t:{}:D>",
-        rank.label(),
-        format_number(member.request_count as u64),
-        member.join_date.timestamp()
-    )));
-
-    parts.push(separator());
-
     let dev_key = DeveloperKeyRepository::new(data.db.pool())
         .get_by_member_id(member.id)
         .await
         .ok()
         .flatten();
-
-    match dev_key {
-        Some(dk) => {
-            let dev_key_text = if dk.locked {
-                "### Developer Key\nLocked".into()
-            } else {
-                format!(
-                    "### Developer Key (click to reveal)\n||```{}```||",
-                    dk.api_key
-                )
-            };
-            parts.push(CreateContainerComponent::Section(CreateSection::new(
-                vec![section_text(&dev_key_text)],
-                CreateSectionAccessory::Button(
-                    CreateButton::new("regenerate_dev_key")
-                        .label("Regenerate")
-                        .style(ButtonStyle::Secondary)
-                        .disabled(dk.locked),
-                ),
-            )));
-            let perm_labels: Vec<&str> = database::permissions::ALL
-                .iter()
-                .filter(|&&p| dk.permissions & p != 0)
-                .map(|&p| database::permissions::label(p))
-                .collect();
-            let perm_display = if perm_labels.is_empty() {
-                "None".into()
-            } else {
-                perm_labels.join(", ")
-            };
-            parts.push(text(format!(
-                "-# {} requests · {} req/5min · {perm_display}",
-                format_number(dk.request_count as u64),
-                format_number(dk.rate_limit as u64),
-            )));
-        }
-        None => {
-            parts.push(text(
-                "### Developer Key\n\
-                 Need access to extended data or private endpoints?\n\
-                 Open a ticket to request a developer key with custom permissions.",
-            ));
-        }
-    }
-
-    parts.push(separator());
     let active_tags = BlacklistRepository::new(data.db.pool())
         .tag_outcomes(member.discord_id, None)
         .await
         .map(|o| o.active)
         .unwrap_or(0);
     let rules = crate::utils::standing::display_rules(data).await;
-    parts.push(standing_view::standing_section(member, rank, &rules));
-    parts.push(standing_view::public_record_section(member, active_tags));
+    let mut items = vec![
+        personal_key_item(member),
+        developer_key_item(dev_key.as_ref()),
+        standing_view::standing_item(member, active_tags, rank, &rules),
+    ];
     if rank < AccessRank::Helper {
         let strikes = StrikeRepository::new(data.db.pool())
             .list_for_member(member.discord_id)
             .await
             .unwrap_or_default();
-        if let Some(section) = standing_view::active_strikes_section(&strikes, &rules) {
-            parts.push(separator());
-            parts.push(section);
-        }
+        items.extend(standing_view::active_strikes_item(&strikes, &rules));
     }
-    parts.push(separator());
+
+    parts.push(collapsible(items));
     parts.push(CreateContainerComponent::ActionRow(
         CreateActionRow::buttons(vec![
             CreateButton::new("help_button")
@@ -316,4 +256,118 @@ pub(crate) async fn build_dashboard_view(
     ));
 
     vec![CreateComponent::Container(CreateContainer::new(parts))]
+}
+
+fn personal_key_item(member: &Member) -> CreateCollapsibleItem<'static> {
+    let (status, shown) = match (&member.api_key, member.key_locked) {
+        (_, true) => ("Locked", "Locked".to_string()),
+        (Some(key), _) => ("Active", format!("Click to reveal\n||```{key}```||")),
+        (None, _) => ("None", "None".to_string()),
+    };
+    CreateCollapsibleItem::new(
+        "Personal Key",
+        vec![
+            key_section(&shown, "regenerate_key", member.key_locked),
+            item_text(format!(
+                "-# {} requests · {PERSONAL_LIMIT} req/5min",
+                format_number(member.request_count as u64),
+            )),
+        ],
+    )
+    .description(status)
+}
+
+fn key_section(
+    shown: &str,
+    regenerate_id: &'static str,
+    locked: bool,
+) -> CreateCollapsibleItemComponent<'static> {
+    CreateCollapsibleItemComponent::Section(CreateSection::new(
+        vec![section_text(shown)],
+        CreateSectionAccessory::Button(
+            CreateButton::new(regenerate_id)
+                .label("Regenerate")
+                .style(ButtonStyle::Secondary)
+                .disabled(locked),
+        ),
+    ))
+}
+
+fn developer_key_item(dev_key: Option<&DeveloperKey>) -> CreateCollapsibleItem<'static> {
+    const LABEL: &str = "Developer Key";
+    let Some(key) = dev_key else {
+        return CreateCollapsibleItem::new(
+            LABEL,
+            vec![item_text(
+                "Need access to extended data or private endpoints?\n\
+                 Open a ticket to request a developer key with custom permissions.",
+            )],
+        )
+        .description("None");
+    };
+    let shown = if key.locked {
+        "Locked".to_string()
+    } else {
+        format!("Click to reveal\n||```{}```||", key.api_key)
+    };
+    let permissions: Vec<&str> = database::permissions::ALL
+        .iter()
+        .filter(|&&p| key.permissions & p != 0)
+        .map(|&p| database::permissions::label(p))
+        .collect();
+    let permissions = if permissions.is_empty() {
+        "None".to_string()
+    } else {
+        permissions.join(", ")
+    };
+    CreateCollapsibleItem::new(
+        LABEL,
+        vec![
+            key_section(&shown, "regenerate_dev_key", key.locked),
+            item_text(format!(
+                "-# {} requests · {} req/5min · {permissions}",
+                format_number(key.request_count as u64),
+                format_number(key.rate_limit as u64),
+            )),
+        ],
+    )
+    .description(if key.locked { "Locked" } else { "Active" })
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+
+    use super::*;
+    use crate::utils::component_limits::assert_sendable;
+
+    fn boxed(item: CreateCollapsibleItem<'static>) -> [CreateComponent<'static>; 1] {
+        [CreateComponent::Container(CreateContainer::new(vec![
+            collapsible(vec![item]),
+        ]))]
+    }
+
+    #[test]
+    fn a_developer_key_fits_discords_limits() {
+        let mut key = DeveloperKey {
+            id: 1,
+            member_id: 1,
+            api_key: "secret".into(),
+            label: "Developer Key".into(),
+            permissions: database::permissions::ALL.iter().fold(0, |all, p| all | p),
+            rate_limit: 600,
+            request_count: 12,
+            locked: false,
+            created_at: Utc::now(),
+        };
+        let shown = |key: &DeveloperKey| {
+            let view = boxed(developer_key_item(Some(key)));
+            assert_sendable(&view);
+            serde_json::to_string(&view).unwrap()
+        };
+        assert!(shown(&key).contains("secret"));
+        key.locked = true;
+        assert!(!shown(&key).contains("secret"));
+        assert_sendable(&boxed(developer_key_item(None)));
+    }
 }

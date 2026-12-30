@@ -348,7 +348,7 @@ async fn rejected_bodies_keep_a_labelled_prefix() {
     assert!(!detail.body_complete);
     assert_eq!(
         detail.body.as_deref().map(str::len),
-        Some(reqlog::STORED_BODY_BYTES)
+        Some(super::ANONYMOUS_BODY_BYTES)
     );
 
     let request = HttpRequest::post("/v3/players")
@@ -376,7 +376,7 @@ async fn oversized_bodies_record_their_full_size_and_a_prefix() {
     assert!(!detail.body_complete);
     assert_eq!(
         detail.body.as_deref().map(str::len),
-        Some(reqlog::STORED_BODY_BYTES)
+        Some(super::ANONYMOUS_BODY_BYTES)
     );
 }
 

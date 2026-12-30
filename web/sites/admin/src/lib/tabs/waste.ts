@@ -49,8 +49,10 @@ interface CallPage {
   block: Block | null;
   retention_days: number;
   clients: Client[] | null;
+  clients_sampled_from: number | null;
   items: Call[];
   next_cursor: string | null;
+  scanned_to: string | null;
 }
 
 const NO_LABELS: Labels = { discord: {}, minecraft: {} };
@@ -257,6 +259,9 @@ export function wasteTab(id: string) {
         items: page.items,
         next_cursor: page.next_cursor,
         labels: NO_LABELS,
+        note: page.scanned_to
+          ? `Searched back to ${moment(page.scanned_to)} so far. Load more to search further.`
+          : undefined,
       };
     };
     calls.replaceChildren(
@@ -306,7 +311,10 @@ export function wasteTab(id: string) {
 }
 
 function summaryText(page: CallPage) {
-  const kept = `Requests are kept for ${page.retention_days} days, with keys, tokens, passwords, cookies and IP addresses taken out.`;
+  const sampled = page.clients_sampled_from
+    ? ` Endpoints and user agents cover the latest ${FORMATS.number(page.clients_sampled_from)} requests.`
+    : "";
+  const kept = `Requests are kept for ${page.retention_days} days, with keys, tokens, passwords, cookies and IP addresses taken out.${sampled}`;
   if (!page.block) return `Not blocked for wasting Hypixel calls. ${kept}`;
   return (
     `Blocked for wasting Hypixel calls since ${moment(page.block.blocked_at)}, ` +

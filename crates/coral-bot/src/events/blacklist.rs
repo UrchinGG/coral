@@ -43,13 +43,16 @@ async fn handle_event(ctx: &Context, data: &Data, event: BlacklistEvent) -> anyh
         BlacklistEvent::TagAdded {
             uuid,
             tag_id,
+            added_by,
             silent,
             review_url,
-            ..
         } => {
             let tag = fetch_event(&repo, tag_id, "TagAdded").await?;
             if let (Some(tag_type), Some(expires_at)) = (tag.tag_type.clone(), tag.expires_at) {
                 schedule_expiry(data.clone(), uuid.clone(), tag_type, tag_id, expires_at);
+            }
+            if is_confirmed(&tag) {
+                settle_confirmed(ctx, data, &uuid, added_by).await;
             }
             let all_tags = repo.get_active_tags(&uuid).await.unwrap_or_default();
             let name = resolve_name(data, &uuid).await;
@@ -77,8 +80,17 @@ async fn handle_event(ctx: &Context, data: &Data, event: BlacklistEvent) -> anyh
         } => {
             let new_tag = fetch_event(&repo, new_tag_id, "TagOverwritten").await?;
             let old_tag = fetch_event(&repo, old_tag_id, "TagOverwritten").await?;
+            if let (Some(tag_type), Some(expires_at)) =
+                (new_tag.tag_type.clone(), new_tag.expires_at)
+            {
+                schedule_expiry(data.clone(), uuid.clone(), tag_type, new_tag_id, expires_at);
+            }
             if is_confirmed(&old_tag) && !is_confirmed(&new_tag) {
                 archive_evidence(ctx, data, &uuid).await;
+            }
+            sync_unconfirmed_evidence(ctx, data, &uuid).await;
+            if is_confirmed(&new_tag) {
+                settle_confirmed(ctx, data, &uuid, overwritten_by).await;
             }
             let all_tags = repo.get_active_tags(&uuid).await.unwrap_or_default();
             let name = resolve_name(data, &uuid).await;
@@ -121,9 +133,26 @@ async fn handle_event(ctx: &Context, data: &Data, event: BlacklistEvent) -> anyh
             if is_confirmed(&tag) {
                 archive_evidence(ctx, data, &uuid).await;
             }
+            sync_unconfirmed_evidence(ctx, data, &uuid).await;
             let name = resolve_name(data, &uuid).await;
-            channel::post_tag_removed(ctx, data, &uuid, &name, &tag, removed_by as u64, silent)
-                .await;
+            channel::post_tag_removed(
+                ctx,
+                data,
+                &uuid,
+                &name,
+                &tag,
+                Some(removed_by as u64),
+                silent,
+            )
+            .await;
+        }
+
+        BlacklistEvent::TagExpired { uuid, tag_id } => {
+            let tag = fetch_event(&repo, tag_id, "TagExpired").await?;
+            let name = resolve_name(data, &uuid).await;
+            // Mod log only: whether the tag was added silently isn't stored, so a public
+            // notice could reveal a tag that was never announced.
+            channel::post_tag_removed(ctx, data, &uuid, &name, &tag, None, true).await;
         }
 
         BlacklistEvent::PlayerLocked {
@@ -183,6 +212,16 @@ async fn handle_event(ctx: &Context, data: &Data, event: BlacklistEvent) -> anyh
     Ok(())
 }
 
+/// The tag may have been confirmed somewhere else than on the review.
+async fn settle_confirmed(ctx: &Context, data: &Data, uuid: &str, staff: i64) {
+    if let Err(e) =
+        crate::commands::blacklist::review::staff_ping::settle_confirmed(ctx, data, uuid, staff)
+            .await
+    {
+        tracing::error!("Closing the confirmation of {uuid} failed: {e}");
+    }
+}
+
 fn is_confirmed(tag: &PlayerEvent) -> bool {
     tag.tag_type.as_deref() == Some("confirmed_cheater")
 }
@@ -192,6 +231,14 @@ async fn archive_evidence(ctx: &Context, data: &Data, uuid: &str) {
         crate::commands::blacklist::evidence_post::ops::archive_for_player(ctx, data, uuid).await
     {
         tracing::error!("Archiving the evidence post for {uuid} failed: {e}");
+    }
+}
+
+async fn sync_unconfirmed_evidence(ctx: &Context, data: &Data, uuid: &str) {
+    if let Err(e) =
+        crate::commands::blacklist::evidence_post::ops::sync_unconfirmed(ctx, data, uuid).await
+    {
+        tracing::error!("Updating the evidence post for {uuid} failed: {e}");
     }
 }
 
@@ -221,20 +268,18 @@ fn schedule_expiry(
     tokio::spawn(async move {
         let delay = (expires_at - Utc::now()).to_std().unwrap_or_default();
         tokio::time::sleep(delay).await;
-        let repo = BlacklistRepository::new(data.db.pool());
-        if repo
-            .remove_event(&uuid, &tag_type, None)
-            .await
-            .unwrap_or(false)
-        {
-            data.event_publisher
-                .publish(&BlacklistEvent::TagRemoved {
-                    uuid,
-                    tag_id,
-                    removed_by: 0,
-                    silent: false,
-                })
-                .await;
+        let latest = BlacklistRepository::new(data.db.pool())
+            .latest_tag_event(&uuid, &tag_type)
+            .await;
+        // a removal or overwrite since scheduling means this tag never reached its expiry
+        match latest {
+            Ok(Some(event)) if event.id == tag_id => {
+                data.event_publisher
+                    .publish(&BlacklistEvent::TagExpired { uuid, tag_id })
+                    .await;
+            }
+            Ok(_) => {}
+            Err(e) => tracing::error!("failed to check expiry of tag {tag_id}: {e}"),
         }
     });
 }

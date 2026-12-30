@@ -14,6 +14,7 @@ pub use clock::ActionBar;
 pub use effect::{Effect, EffectKind};
 pub use item::{Item, Material};
 pub use object::{FireworkExplosion, FireworkShape, Look, Object, ObjectKind, Path};
+pub use scoreboard::is_emoji;
 pub use world::{BlockChanges, SectionLoads, World, section_index, section_local};
 
 pub struct Replay {

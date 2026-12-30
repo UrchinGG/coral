@@ -31,6 +31,7 @@ export const SECTIONS: Section[] = [
         needs: "reviews_manage",
       },
       { title: "Shared Accounts", path: "/urchin/shared", needs: "staff" },
+      { title: "Replays", path: "/urchin/replays", needs: "signed_in" },
       { title: "Replay Bots", path: "/urchin/recorder", needs: "staff" },
     ],
   },
@@ -48,6 +49,7 @@ export const SECTIONS: Section[] = [
   {
     name: "API",
     pages: [
+      { title: "Status", path: "/platform/status", needs: "status_read" },
       { title: "Traffic", path: "/platform/traffic", needs: "traffic" },
       { title: "Hypixel", path: "/platform/hypixel", needs: "owner" },
       {

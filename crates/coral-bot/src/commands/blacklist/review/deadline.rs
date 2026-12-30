@@ -65,6 +65,7 @@ pub fn after_edit_lapse(ctx: &Context, data: &Data, review_id: i64) {
     let (ctx, data) = (ctx.clone(), data.clone());
     tokio::spawn(async move {
         super::publish::rerender_post(&ctx, &data, review_id).await;
+        super::vote::accept_if_ready(&ctx, &data, review_id).await;
     });
 }
 
@@ -90,7 +91,7 @@ async fn enforce(ctx: &Context, data: &Data, review_id: i64, kind: Kind) -> anyh
         Kind::Edit => {
             let lapsed = repo.cancel_idle_edit(review_id, kind.window()).await?;
             if lapsed {
-                super::publish::rerender_post(ctx, data, review_id).await;
+                after_edit_lapse(ctx, data, review_id);
             }
             Ok(lapsed)
         }

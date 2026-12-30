@@ -4,14 +4,18 @@ import Container from "./Container.astro";
 interface Props {
   title: string;
   updated: string;
+  jurisdiction?: string;
 }
 
-const { title, updated } = Astro.props;
+const { title, updated, jurisdiction } = Astro.props;
 ---
 
 <Container width="narrow" class="legal">
   <h1>{title}</h1>
-  <p class="updated">Last updated: {updated}</p>
+  <div class="meta">
+    <p>Last updated: {updated}</p>
+    {jurisdiction && <p>Jurisdiction: {jurisdiction}</p>}
+  </div>
   <slot />
 </Container>
 
@@ -30,10 +34,13 @@ const { title, updated } = Astro.props;
     font-weight: 600;
   }
 
-  .updated {
+  .meta {
+    display: grid;
+    gap: 0.125rem;
     margin-top: -1rem;
     color: var(--color-text-muted);
     font-size: var(--text-sm);
+    line-height: 1.5;
   }
 
   .legal :global(section) {

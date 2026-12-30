@@ -37,6 +37,10 @@ pub enum BlacklistEvent {
         #[serde(default)]
         silent: bool,
     },
+    TagExpired {
+        uuid: String,
+        tag_id: i64,
+    },
     TagEdited {
         uuid: String,
         tag_id: i64,

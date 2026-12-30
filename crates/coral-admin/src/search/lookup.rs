@@ -33,7 +33,8 @@ pub enum Lookup {
 }
 
 impl Lookup {
-    /// Traffic, keys, IPs and Starfish stay with the owner, so other staff never probe them.
+    /// Traffic, key prefixes, IPs and Starfish stay with the owner, so other staff never probe
+    /// them. A full key is already a secret its holder has, so admins may look up its owner.
     pub fn permission(&self) -> Permission {
         match self {
             Self::Account(_)
@@ -46,9 +47,23 @@ impl Lookup {
             | Self::Request(_)
             | Self::Ip(_)
             | Self::NamedRequests(_) => Permission::Traffic,
-            Self::ApiKey(_) | Self::KeyPrefix(_) => Permission::KeysManage,
+            Self::ApiKey(_) => Permission::KeysLookup,
+            Self::KeyPrefix(_) => Permission::KeysManage,
             Self::StarfishNumber(_) | Self::Plugin(..) => Permission::Starfish,
         }
+    }
+
+    /// Lookups whose question or answer can hold an API key, an IP or a logged request.
+    pub fn is_private(&self) -> bool {
+        matches!(
+            self,
+            Self::ApiKey(_)
+                | Self::KeyPrefix(_)
+                | Self::Ip(_)
+                | Self::Request(_)
+                | Self::PlayerRequests(_)
+                | Self::NamedRequests(_)
+        )
     }
 
     pub fn kinds(&self) -> &'static [Kind] {
@@ -88,6 +103,36 @@ impl Lookup {
             Self::DiscordName(..) => "Discord username",
             Self::Plugin(..) => "plugin",
             Self::GuildName(..) => "guild by name",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::search::input::Input;
+
+    #[test]
+    fn apps_never_look_up_a_pasted_key_ip_or_request() {
+        for q in [
+            "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d",
+            "1b2c3d4e5f604a7b8c9d0e1f2a3b4c5d",
+            "1b2c3d4e",
+            "203.0.113.9",
+            "oJugg",
+        ] {
+            let open: Vec<Lookup> = Input::parse(q)
+                .lookups()
+                .into_iter()
+                .filter(|lookup| !lookup.is_private())
+                .collect();
+            let private = open.iter().any(|lookup| {
+                lookup
+                    .kinds()
+                    .iter()
+                    .any(|kind| matches!(kind, Kind::Key | Kind::Ip | Kind::Request | Kind::Name))
+            });
+            assert!(!private, "{q}: {open:?}");
         }
     }
 }

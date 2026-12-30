@@ -1,4 +1,5 @@
 use anyhow::Result;
+use blacklist::TagDefinition;
 use serenity::all::*;
 
 use crate::commands::blacklist::channel::COLOR_ERROR;
@@ -41,6 +42,41 @@ pub fn extract_modal_value(components: &[Component], field_id: &str) -> String {
         }
     }
     String::new()
+}
+
+/// The option picked in a form's select menu.
+pub fn extract_modal_choice(components: &[Component], field_id: &str) -> Option<String> {
+    components.iter().find_map(|component| match component {
+        Component::Label(label) => match &label.component {
+            LabelComponent::SelectMenu(menu) if menu.custom_id == field_id => {
+                menu.values.first().map(|v| v.to_string())
+            }
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+pub fn tag_type_field(
+    field_id: &'static str,
+    types: impl Iterator<Item = &'static TagDefinition>,
+    current: Option<&str>,
+) -> CreateModalComponent<'static> {
+    let options: Vec<CreateSelectMenuOption> = types
+        .map(|def| {
+            CreateSelectMenuOption::new(def.display_name, def.name)
+                .default_selection(current == Some(def.name))
+        })
+        .collect();
+    CreateModalComponent::Label(CreateLabel::select_menu(
+        "Tag type",
+        CreateSelectMenu::new(
+            field_id,
+            CreateSelectMenuKind::String {
+                options: options.into(),
+            },
+        ),
+    ))
 }
 
 pub async fn update_message(

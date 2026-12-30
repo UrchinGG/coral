@@ -1,8 +1,10 @@
 use std::io::{Cursor, Read};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::debug;
 
 use mc_proto::crypto::{Encryptor, ServerKey, server_hash};
@@ -15,20 +17,32 @@ const STATUS_NEXT_STATE: i32 = 1;
 const LOGIN_NEXT_STATE: i32 = 2;
 const VERIFY_TOKEN_LEN: usize = 4;
 const PROTOCOL_1_20_5: i32 = 766;
+const PROTOCOL_1_19: i32 = 759;
+const PROTOCOL_1_19_2: i32 = 760;
+const MAX_USERNAME_LEN: usize = 16;
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
+const SESSION_PERMIT_WAIT: Duration = Duration::from_secs(2);
 
 pub struct ServerState {
     pub key: ServerKey,
     pub http: reqwest::Client,
+    pub session_permits: Semaphore,
     pub codes: CodeStore,
     pub motd: String,
     pub server_icon: Option<String>,
     pub format_disconnect: FormatFn,
 }
 
-pub async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) {
+pub async fn handle_connection(
+    stream: TcpStream,
+    state: Arc<ServerState>,
+    _permit: OwnedSemaphorePermit,
+) {
     let addr = stream.peer_addr().ok();
-    if let Err(e) = run_login_flow(stream, state).await {
-        debug!("connection from {addr:?} ended: {e}");
+    match tokio::time::timeout(CONNECTION_TIMEOUT, run_login_flow(stream, state)).await {
+        Ok(Err(e)) => debug!("connection from {addr:?} ended: {e}"),
+        Err(_) => debug!("connection from {addr:?} timed out"),
+        Ok(Ok(())) => {}
     }
 }
 
@@ -48,13 +62,20 @@ async fn run_login_flow(
     let verify_token: [u8; VERIFY_TOKEN_LEN] = rand::random();
     send_encryption_request(&mut stream, &state.key, &verify_token, protocol).await?;
 
-    let shared_secret = read_encryption_response(&mut stream, &state.key).await?;
+    let shared_secret =
+        read_encryption_response(&mut stream, &state.key, &verify_token, protocol).await?;
     let mut cipher = Encryptor::new(&shared_secret);
 
     let hash = server_hash(b"", &shared_secret, &state.key.der_public_key);
-    let player = clients::has_joined(&state.http, &username, &hash)
-        .await?
-        .ok_or(ConnectionError::SessionRejected)?;
+    let player = {
+        let _permit = tokio::time::timeout(SESSION_PERMIT_WAIT, state.session_permits.acquire())
+            .await
+            .map_err(|_| ConnectionError::Busy)?
+            .map_err(|_| ConnectionError::Busy)?;
+        clients::has_joined(&state.http, &username, &hash)
+            .await?
+            .ok_or(ConnectionError::SessionRejected)?
+    };
 
     let code = state.codes.insert(&player.uuid, &player.username).await?;
     send_encrypted_disconnect(&mut stream, &mut cipher, &(state.format_disconnect)(&code)).await
@@ -114,7 +135,16 @@ async fn read_login_start(stream: &mut TcpStream) -> Result<String, ConnectionEr
         return Err(ConnectionError::UnexpectedPacket(id));
     }
     let mut cursor = Cursor::new(data.as_slice());
-    Ok(read_string(&mut cursor)?)
+    let username = read_string(&mut cursor)?;
+    if !is_valid_username(&username) {
+        return Err(ConnectionError::InvalidUsername);
+    }
+    Ok(username)
+}
+
+fn is_valid_username(name: &str) -> bool {
+    (1..=MAX_USERNAME_LEN).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 async fn send_encryption_request(
@@ -139,14 +169,30 @@ async fn send_encryption_request(
 async fn read_encryption_response(
     stream: &mut TcpStream,
     key: &ServerKey,
+    verify_token: &[u8; VERIFY_TOKEN_LEN],
+    protocol: i32,
 ) -> Result<[u8; 16], ConnectionError> {
     let (id, data) = read_packet(stream).await?;
     if id != 0x01 {
         return Err(ConnectionError::UnexpectedPacket(id));
     }
     let mut cursor = Cursor::new(data.as_slice());
-    let shared_secret = key
+    let encrypted_secret = read_byte_array(&mut cursor)?;
+    if (PROTOCOL_1_19..=PROTOCOL_1_19_2).contains(&protocol) {
+        let mut has_token = [0u8; 1];
+        Read::read_exact(&mut cursor, &mut has_token)?;
+        if has_token[0] == 0 {
+            return Err(ConnectionError::VerifyTokenMismatch);
+        }
+    }
+    let token = key
         .decrypt(&read_byte_array(&mut cursor)?)
+        .map_err(|_| ConnectionError::DecryptionFailed)?;
+    if token.as_slice() != verify_token.as_slice() {
+        return Err(ConnectionError::VerifyTokenMismatch);
+    }
+    let shared_secret = key
+        .decrypt(&encrypted_secret)
         .map_err(|_| ConnectionError::DecryptionFailed)?;
     shared_secret
         .try_into()
@@ -168,13 +214,6 @@ async fn send_encrypted_disconnect(
     stream.write_all(&packet).await?;
     stream.flush().await?;
     Ok(())
-}
-
-fn read_byte_array(cursor: &mut Cursor<&[u8]>) -> std::io::Result<Vec<u8>> {
-    let len = read_varint_sync(cursor)? as usize;
-    let mut buf = vec![0u8; len];
-    Read::read_exact(cursor, &mut buf)?;
-    Ok(buf)
 }
 
 fn build_raw_packet(packet_id: i32, payload: &[u8]) -> Vec<u8> {
@@ -203,6 +242,34 @@ pub enum ConnectionError {
     DecryptionFailed,
     #[error("shared secret must be 16 bytes")]
     InvalidSecretLength,
+    #[error("invalid username")]
+    InvalidUsername,
+    #[error("verify token mismatch")]
+    VerifyTokenMismatch,
+    #[error("session check capacity exhausted")]
+    Busy,
     #[error("code generation: {0}")]
     CodeGeneration(#[from] anyhow::Error),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usernames_must_be_1_to_16_word_chars() {
+        for name in ["a", "Notch", "jeb_", "abcdefghijklmnop", "A1_b2"] {
+            assert!(is_valid_username(name), "{name}");
+        }
+        for name in [
+            "",
+            "abcdefghijklmnopq",
+            "bad name",
+            "x-y",
+            "\u{e9}t\u{e9}",
+            "a\u{0}",
+        ] {
+            assert!(!is_valid_username(name), "{name:?}");
+        }
+    }
 }

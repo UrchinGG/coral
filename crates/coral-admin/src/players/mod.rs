@@ -33,7 +33,9 @@ pub use snapshots::{
 };
 pub use stream::{PlayerRequestRow, read_stream};
 pub use tagged::{RecentlyTagged, read_recently_tagged};
-pub use tags::{NewLock, NewTag, PlayerTags, add_tag, lock, read_tags, remove_tag, unlock};
+pub use tags::{
+    NewLock, NewTag, PlayerTags, TagLabel, add_tag, lock, read_tags, remove_tag, unlock,
+};
 
 pub fn parse_player(raw: &str) -> Result<Uuid, AdminError> {
     reqlog::parse_uuid(raw.trim())

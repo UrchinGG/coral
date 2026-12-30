@@ -85,6 +85,7 @@ struct Run {
 impl Run {
     fn searcher(&self) -> Searcher<'_> {
         Searcher {
+            for_app: false,
             db: &self.db,
             redis: &self.redis,
             names: &self.names,

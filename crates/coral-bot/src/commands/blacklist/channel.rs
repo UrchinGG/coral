@@ -16,7 +16,8 @@ use super::evidence_post::evidence_thread_url;
 
 use crate::framework::{AccessRank, Data};
 use crate::utils::{
-    format_tag_detail, format_uuid_dashed, resolve_username_or_fetch, sanitize_reason,
+    format_tag_detail, format_uuid_dashed, item_row, item_text, resolve_username_or_fetch,
+    sanitize_reason,
 };
 
 const FACE_SIZE: u32 = 128;
@@ -122,6 +123,8 @@ pub fn evidence_indicator(tag_type: &str, has_evidence: bool) -> String {
 }
 
 const HISTORY_PER_PAGE: usize = 8;
+const RECENT_HISTORY: usize = 5;
+const RECENT_HISTORY_MAX_CHARS: usize = 2000;
 
 fn reason_for_event(event: &PlayerEvent, all_events: &[PlayerEvent]) -> String {
     let reason = if event.kind == "tag_set" {
@@ -182,6 +185,78 @@ fn render_history_entry(
     lines.join("\n")
 }
 
+fn tag_changes(events: &[PlayerEvent]) -> Vec<&PlayerEvent> {
+    let mut changes: Vec<&PlayerEvent> = events
+        .iter()
+        .filter(|e| e.kind == "tag_set" || e.kind == "tag_clear")
+        .collect();
+    changes.sort_by(|a, b| b.ts.cmp(&a.ts).then(b.id.cmp(&a.id)));
+    changes
+}
+
+async fn render_changes(
+    ctx: &Context,
+    changes: &[&PlayerEvent],
+    events: &[PlayerEvent],
+    reveal_hidden: bool,
+) -> Vec<String> {
+    let authors: std::collections::HashSet<i64> = changes.iter().filter_map(|e| e.author).collect();
+    let names: std::collections::HashMap<i64, String> = futures::future::join_all(
+        authors
+            .into_iter()
+            .map(|id| async move { (id, get_username(ctx, id as u64).await) }),
+    )
+    .await
+    .into_iter()
+    .collect();
+    changes
+        .iter()
+        .map(|event| render_history_entry(event, events, &names, reveal_hidden))
+        .collect()
+}
+
+/// The latest changes for the staff tag menu, with hidden names shown.
+pub async fn recent_history_item(
+    ctx: &Context,
+    uuid: &str,
+    events: &[PlayerEvent],
+) -> Option<CreateCollapsibleItem<'static>> {
+    let changes = tag_changes(events);
+    let recent = &changes[..changes.len().min(RECENT_HISTORY)];
+    let entries = render_changes(ctx, recent, events, true).await;
+    history_item(uuid, entries, changes.len())
+}
+
+fn history_item(
+    uuid: &str,
+    entries: Vec<String>,
+    total: usize,
+) -> Option<CreateCollapsibleItem<'static>> {
+    let mut chars = 0;
+    let shown: Vec<String> = entries
+        .into_iter()
+        .take_while(|entry| {
+            chars += entry.chars().count();
+            chars <= RECENT_HISTORY_MAX_CHARS
+        })
+        .collect();
+    let mut parts = Vec::new();
+    if !shown.is_empty() {
+        parts.push(item_text(shown.join("\n\n")));
+    }
+    if shown.len() < total {
+        parts.push(item_row(CreateActionRow::buttons(vec![
+            CreateButton::new(format!("tag_history:{uuid}"))
+                .label("Full History")
+                .style(ButtonStyle::Secondary),
+        ])));
+    }
+    let changes = if total == 1 { "change" } else { "changes" };
+    (!parts.is_empty()).then(|| {
+        CreateCollapsibleItem::new("Tag History", parts).description(format!("{total} {changes}"))
+    })
+}
+
 async fn render_tag_history(
     ctx: &Context,
     username: &str,
@@ -190,31 +265,16 @@ async fn render_tag_history(
     reveal_hidden: bool,
 ) -> (String, usize) {
     let header = format!("## Tag History — `{username}`");
-    let mut tag_events: Vec<&PlayerEvent> = events
-        .iter()
-        .filter(|e| e.kind == "tag_set" || e.kind == "tag_clear")
-        .collect();
-    tag_events.sort_by(|a, b| b.ts.cmp(&a.ts).then(b.id.cmp(&a.id)));
-
-    let total = tag_events.len();
+    let changes = tag_changes(events);
+    let total = changes.len();
     if total == 0 {
         return (format!("{header}\n-# No tag history yet"), 1);
     }
     let total_pages = total.div_ceil(HISTORY_PER_PAGE);
     let page = page.min(total_pages - 1);
-    let slice = &tag_events[page * HISTORY_PER_PAGE..((page + 1) * HISTORY_PER_PAGE).min(total)];
-
-    let mut names: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
-    for id in slice.iter().filter_map(|e| e.author) {
-        if !names.contains_key(&id) {
-            names.insert(id, get_username(ctx, id as u64).await);
-        }
-    }
-
+    let slice = &changes[page * HISTORY_PER_PAGE..((page + 1) * HISTORY_PER_PAGE).min(total)];
     let mut out = vec![header];
-    for event in slice {
-        out.push(render_history_entry(event, events, &names, reveal_hidden));
-    }
+    out.extend(render_changes(ctx, slice, events, reveal_hidden).await);
     (out.join("\n\n"), total_pages)
 }
 
@@ -226,15 +286,15 @@ async fn respond_history(
     page: usize,
     update: bool,
 ) -> Result<()> {
-    let events = BlacklistRepository::new(data.db.pool())
-        .get_tag_history(uuid)
-        .await
-        .unwrap_or_default();
-    let username = resolve_username_or_fetch(uuid, data)
-        .await
-        .unwrap_or_else(|| uuid.to_string());
-    let reveal_hidden =
-        super::tag::get_rank(data, component.user.id.get()).await? >= AccessRank::Helper;
+    let blacklist = BlacklistRepository::new(data.db.pool());
+    let (events, username, rank) = tokio::join!(
+        blacklist.get_tag_history(uuid),
+        resolve_username_or_fetch(uuid, data),
+        super::tag::get_rank(data, component.user.id.get())
+    );
+    let events = events.unwrap_or_default();
+    let username = username.unwrap_or_else(|| uuid.to_string());
+    let reveal_hidden = rank? >= AccessRank::Helper;
     let (content, total_pages) =
         render_tag_history(ctx, &username, &events, page, reveal_hidden).await;
     let page = page.min(total_pages.saturating_sub(1));
@@ -390,9 +450,8 @@ pub async fn post_new_tag(
     silent: bool,
     review_url: Option<&str>,
 ) -> Option<MessageId> {
-    let notice = appeal::notify_tagged_player(ctx, data, uuid, name, tag, None).await;
     let ign = ign_line(data, uuid, name).await;
-    post_tag_to_log(
+    let log_message = post_tag_to_log(
         ctx,
         data,
         uuid,
@@ -401,9 +460,18 @@ pub async fn post_new_tag(
         "New Tag",
         EMOTE_ADDTAG,
         review_url,
-        Some(&notice),
+        Some(appeal::pending_log_line(tag)),
     )
     .await;
+    appeal::schedule_notice(
+        ctx.clone(),
+        data.clone(),
+        uuid.to_string(),
+        name.to_string(),
+        tag.clone(),
+        None,
+        log_message,
+    );
     if silent {
         return None;
     }
@@ -435,13 +503,8 @@ pub async fn post_overwritten_tag(
     notify: bool,
     review_url: Option<&str>,
 ) -> Option<MessageId> {
-    let notice = if notify {
-        Some(appeal::notify_tagged_player(ctx, data, uuid, name, tag, Some(previous)).await)
-    } else {
-        None
-    };
     let ign = ign_line(data, uuid, name).await;
-    post_tag_to_log(
+    let log_message = post_tag_to_log(
         ctx,
         data,
         uuid,
@@ -450,9 +513,20 @@ pub async fn post_overwritten_tag(
         "Tag Overwritten",
         EMOTE_EDITTAG,
         review_url,
-        notice.as_ref(),
+        notify.then(|| appeal::pending_log_line(tag)),
     )
     .await;
+    if notify {
+        appeal::schedule_notice(
+            ctx.clone(),
+            data.clone(),
+            uuid.to_string(),
+            name.to_string(),
+            tag.clone(),
+            Some(previous.clone()),
+            log_message,
+        );
+    }
     if silent {
         return None;
     }
@@ -497,12 +571,18 @@ pub async fn post_tag_removed(
     uuid: &str,
     name: &str,
     tag: &PlayerEvent,
-    removed_by: u64,
+    removed_by: Option<u64>,
     silent: bool,
 ) {
     let dashed_uuid = format_uuid_dashed(uuid);
     let ign = ign_line(data, uuid, name).await;
-    let username = get_username(ctx, removed_by).await;
+    let (title, removed_line) = match removed_by {
+        Some(id) => (
+            "Tag Removed",
+            format!("-# Removed by `@{}`\n", get_username(ctx, id).await),
+        ),
+        None => ("Tag Expired", String::new()),
+    };
     let detail = format_tag_detail(tag);
     let tag_type = tag.tag_type.as_deref().unwrap_or("");
 
@@ -510,13 +590,13 @@ pub async fn post_tag_removed(
         |added_line: String| format_tag_block(tag_type, &detail, "", Some(&added_line), None, true);
     let log_block = make_block(format_mod_added_line(ctx, tag).await);
     let pub_block = make_block(format_added_line(ctx, tag).await);
-    let log_footer = format!("-# Removed by `@{username}`\n-# UUID: {dashed_uuid}");
+    let log_footer = format!("{removed_line}-# UUID: {dashed_uuid}");
     let pub_footer = format!("-# UUID: {dashed_uuid}");
 
     let make_container = |block: String, footer: String| {
         CreateContainer::new(vec![
             face_section(vec![
-                format!("## {EMOTE_REMOVETAG} Tag Removed\n{ign}\n"),
+                format!("## {EMOTE_REMOVETAG} {title}\n{ign}\n"),
                 block,
                 footer,
             ]),
@@ -867,8 +947,8 @@ async fn post_tag_to_log(
     title: &str,
     emote: &str,
     review_url: Option<&str>,
-    notice: Option<&appeal::NoticeDelivery>,
-) {
+    notice_line: Option<&str>,
+) -> Option<MessageId> {
     let dashed_uuid = format_uuid_dashed(uuid);
     let added_line = format_mod_added_line(ctx, tag).await;
     let reviewed_line = format_reviewed_line(ctx, tag.reviewed_by.as_deref()).await;
@@ -889,15 +969,15 @@ async fn post_tag_to_log(
         face_section(vec![
             format!("## {emote} {title}\n{ign}\n"),
             block,
-            match notice {
-                Some(notice) => format!("{footer}\n{}", notice.log_line()),
+            match notice_line {
+                Some(line) => format!("{footer}\n{line}"),
                 None => footer,
             },
         ]),
         CreateContainerComponent::Separator(CreateSeparator::new(true)),
     ]);
 
-    send_to_mod_channel(ctx, data, container, vec![face]).await;
+    send_to_mod_channel(ctx, data, container, vec![face]).await
 }
 
 async fn send_to_mod_channel(
@@ -905,16 +985,13 @@ async fn send_to_mod_channel(
     data: &Data,
     container: CreateContainer<'static>,
     files: Vec<CreateAttachment<'static>>,
-) {
-    let Some(channel_id) = data.mod_channel_id else {
-        return;
-    };
-    if send_container(ctx, channel_id, container, files, &[])
-        .await
-        .is_none()
-    {
+) -> Option<MessageId> {
+    let channel_id = data.mod_channel_id?;
+    let message = send_container(ctx, channel_id, container, files, &[]).await;
+    if message.is_none() {
         tracing::warn!("Failed to post to mod channel {channel_id}");
     }
+    message
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1069,5 +1146,19 @@ mod tests {
         let expected = "> -# \\- Added by **`@aiden`** <t:1700000000:R>";
         assert_eq!(last_line(&tag_event(false), true), expected);
         assert_eq!(last_line(&tag_event(false), false), expected);
+    }
+
+    #[test]
+    fn recent_history_offers_the_rest_only_when_it_is_cut() {
+        let item = |entries: Vec<String>, total| {
+            serde_json::to_string(&history_item("uuid", entries, total)).unwrap()
+        };
+        assert_eq!(item(vec![], 0), "null");
+        assert!(!item(vec!["a".into()], 1).contains("Full History"));
+        assert!(item(vec!["a".into()], 9).contains("Full History"));
+        let long = item(vec!["a".repeat(1500), "b".repeat(1500)], 2);
+        assert!(
+            long.contains("Full History") && !long.contains('b'.to_string().repeat(9).as_str())
+        );
     }
 }

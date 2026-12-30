@@ -1,4 +1,5 @@
 use replay_model::{EventKind, Replay};
+use replay_sim::Bridge;
 use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
 
@@ -23,6 +24,7 @@ export interface ReplayInfo {
     time: string | null;
     players: ReplayPlayer[];
     chat: ChatLine[];
+    bridges: Bridge[];
     skins: string[];
 }
 
@@ -33,6 +35,13 @@ export interface ReplayPlayer {
     teamColor: string;
     skinHash: string | null;
     skinOwner: string | null;
+}
+
+export interface Bridge {
+    player: number;
+    startMs: number;
+    endMs: number;
+    blocks: number;
 }
 
 export interface ChatLine {
@@ -51,7 +60,7 @@ export interface ChatSegment {
 }
 "#;
 
-pub fn json(replay: &Replay, skins: &[String]) -> String {
+pub fn json(replay: &Replay, skins: &[String], bridges: &[Bridge]) -> String {
     let info = &replay.info;
     let players: Vec<Value> = replay
         .players
@@ -90,6 +99,17 @@ pub fn json(replay: &Replay, skins: &[String]) -> String {
             _ => None,
         })
         .collect();
+    let bridges: Vec<Value> = bridges
+        .iter()
+        .map(|bridge| {
+            json!({
+                "player": bridge.player,
+                "startMs": bridge.start,
+                "endMs": bridge.end,
+                "blocks": bridge.blocks,
+            })
+        })
+        .collect();
     json!({
         "durationMs": info.duration,
         "startMs": info.stable_start,
@@ -100,6 +120,7 @@ pub fn json(replay: &Replay, skins: &[String]) -> String {
         "time": info.time,
         "players": players,
         "chat": chat,
+        "bridges": bridges,
         "skins": skins,
     })
     .to_string()

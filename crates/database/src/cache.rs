@@ -546,7 +546,8 @@ fn read_zstd_or_json(
 }
 
 pub(crate) fn with_millis_tolerance(at: DateTime<Utc>) -> DateTime<Utc> {
-    at + chrono::Duration::milliseconds(1)
+    at.checked_add_signed(chrono::Duration::milliseconds(1))
+        .unwrap_or(at)
 }
 
 /// The delta that turns `old` into `new`, for showing what changed.

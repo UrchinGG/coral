@@ -1,5 +1,10 @@
-use redis::aio::{ConnectionManager, PubSub};
+use std::time::Duration;
+
+use redis::aio::{ConnectionManager, ConnectionManagerConfig, PubSub};
 use redis::{Client, RedisResult};
+
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct RedisPool {
@@ -10,7 +15,10 @@ pub struct RedisPool {
 impl RedisPool {
     pub async fn connect(url: &str) -> Result<Self, redis::RedisError> {
         let client = Client::open(url)?;
-        let manager = ConnectionManager::new(client.clone()).await?;
+        let config = ConnectionManagerConfig::new()
+            .set_response_timeout(RESPONSE_TIMEOUT)
+            .set_connection_timeout(CONNECTION_TIMEOUT);
+        let manager = ConnectionManager::new_with_config(client.clone(), config).await?;
         Ok(Self { client, manager })
     }
 

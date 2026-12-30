@@ -1,6 +1,6 @@
 //! Searching every cached player by their curated stats. `player_stats` holds
 //! one narrow row per `player_current` row, written by a trigger on
-//! `player_current` (migration 088), so the search never reads player JSON.
+//! `player_current` (migration 095), so the search never reads player JSON.
 
 use std::fmt;
 
@@ -133,7 +133,7 @@ pub struct Search {
     pub start: Start,
 }
 
-/// The boards migration 088 indexes.
+/// The boards migration 095 indexes.
 const INDEXED_SORTS: [&str; 5] = [
     "bw_stars",
     "bw_final_kills",
@@ -349,7 +349,7 @@ pub async fn backfill_player_stats(pool: &PgPool) -> Result<usize, sqlx::Error> 
     Ok(batches)
 }
 
-/// Column order matches migration 088.
+/// Column order matches migration 095.
 pub const STATS: [Stat; 143] = [
     Stat::count("achievementpoints"),
     Stat::count("karma"),

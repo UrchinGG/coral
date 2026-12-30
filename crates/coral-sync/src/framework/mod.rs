@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -39,6 +40,23 @@ pub struct Data {
 impl Data {
     pub fn is_owner(&self, user_id: u64) -> bool {
         self.owner_ids.contains(&user_id)
+    }
+}
+
+static STARTUP_DONE: AtomicBool = AtomicBool::new(false);
+
+struct InteractionGuard(Arc<AtomicUsize>);
+
+impl InteractionGuard {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for InteractionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -189,6 +207,9 @@ impl EventHandler for Handler {
                     Ok(cmds) => tracing::info!("Registered {} global commands", cmds.len()),
                     Err(e) => tracing::error!("Failed to register global commands: {}", e),
                 }
+                if STARTUP_DONE.swap(true, Ordering::SeqCst) {
+                    return;
+                }
                 let ctx = ctx.clone();
                 let data = self.data.clone();
                 crate::events::spawn_sync_subscriber(ctx.clone(), data.clone());
@@ -196,13 +217,8 @@ impl EventHandler for Handler {
                 tokio::spawn(async move { crate::service::startup_sync(ctx, data).await });
             }
             FullEvent::InteractionCreate { interaction, .. } => {
-                self.data
-                    .active_interactions
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let _guard = InteractionGuard::enter(&self.data.active_interactions);
                 self.handle_interaction(ctx, interaction.clone()).await;
-                self.data
-                    .active_interactions
-                    .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             }
             FullEvent::GuildMemberAddition { new_member, .. } => {
                 if let Err(e) =
@@ -218,12 +234,7 @@ impl EventHandler for Handler {
                     let guild_id = event.guild_id;
                     let user_id = event.user.id;
                     tokio::spawn(async move {
-                        match guild_id.member(&ctx.http, user_id).await {
-                            Ok(member) => {
-                                crate::service::handle_member_update(&ctx, &data, &member).await
-                            }
-                            Err(e) => tracing::debug!("Failed to fetch member for update: {e}"),
-                        }
+                        crate::service::handle_member_update(&ctx, &data, guild_id, user_id).await
                     });
                 }
             }

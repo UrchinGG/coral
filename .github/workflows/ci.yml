@@ -29,6 +29,9 @@ env:
   RUSTUP_HOME: /home/ci-runner/.rustup
   # Every cargo command holds this shared; .github/rust-toolchain.sh takes it exclusively.
   RUST_LOCK: /tmp/coral-ci-rustup.lock
+  # Each runner builds in its own folder here. Cargo tells what to rebuild by file times, so in a
+  # shared one it reuses what another runner built from a different branch.
+  BUILDS: /srv/ci/coral/builds
   REGISTRY: infra-vm:5000
   VM: debian@coral-vm.tailde25ae.ts.net
 
@@ -71,48 +74,90 @@ jobs:
           EVERYTHING: ${{ inputs.everything }}
           SITE: ${{ inputs.site }}
 
-  fmt:
-    needs: changes
-    if: needs.changes.outputs.rust == 'true'
+  policy:
+    if: github.event_name == 'pull_request'
     runs-on: [self-hosted, linux, coral]
     steps:
       - uses: actions/checkout@v6
-      - run: echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
-      - run: flock -s "$RUST_LOCK" cargo fmt --all -- --check
+        with:
+          fetch-depth: 0
+      - run: python3 .github/policy.py "${{ github.event.pull_request.base.sha }}"
 
   clippy:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: [self-hosted, linux, coral]
     env:
-      CARGO_TARGET_DIR: /srv/ci/coral/clippy
       PACKAGES: ${{ needs.changes.outputs.packages }}
     steps:
       - uses: actions/checkout@v6
       - run: echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
-      - run: mkdir -p web/sites/admin/dist
+      - run: echo "CARGO_TARGET_DIR=$BUILDS/$RUNNER_NAME/clippy" >> "$GITHUB_ENV"
+      - run: flock -s "$RUST_LOCK" cargo fmt --all -- --check
       - run: flock -s "$RUST_LOCK" cargo clippy --all-targets $(printf -- '-p %s ' $PACKAGES)
 
   test:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: [self-hosted, linux, coral]
+    # .github/fast-runner.sh sets TEST_RUNNER while the optional fast runner is on.
+    runs-on: ${{ fromJSON(vars.TEST_RUNNER || '["self-hosted","linux","coral"]') }}
+    # Tests that need a datastore return early without these, so they would pass without running.
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: coral
+          POSTGRES_PASSWORD: coral
+          POSTGRES_DB: coral
+        ports: ["5432"]
+        options: --health-cmd "pg_isready -U coral" --health-interval 2s --health-retries 30
+      redis:
+        image: redis:7-alpine
+        ports: ["6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 2s --health-retries 30
     env:
-      CARGO_TARGET_DIR: /srv/ci/coral/test
       PACKAGES: ${{ needs.changes.outputs.packages }}
     steps:
       - uses: actions/checkout@v6
       - run: echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+      - name: Update Rust here too, since the changes job may have run on another host
+        run: .github/rust-toolchain.sh
+      - run: echo "CARGO_TARGET_DIR=$BUILDS/$RUNNER_NAME/test" >> "$GITHUB_ENV"
+      - name: Point the tests at the datastores and apply the migrations
+        env:
+          POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
+          REDIS_PORT: ${{ job.services.redis.ports['6379'] }}
+        run: |
+          echo "DATABASE_URL=postgres://coral:coral@localhost:$POSTGRES_PORT/coral" | tee -a "$GITHUB_ENV"
+          echo "REDIS_URL=redis://localhost:$REDIS_PORT" | tee -a "$GITHUB_ENV"
+          export DATABASE_URL="postgres://coral:coral@localhost:$POSTGRES_PORT/coral"
+          command -v sqlx >/dev/null || flock -x "$RUST_LOCK" cargo install sqlx-cli --version 0.8.6 --no-default-features --features postgres,rustls --locked
+          sqlx migrate run --source migrations
       - uses: actions/setup-node@v6
         if: contains(env.PACKAGES, 'coral-admin')
         with:
           node-version: 22
-      - name: Build the admin site that coral-admin's tests serve
+      - name: Build the admin site that coral-admin's tests serve, or reuse the build of the same sources
         if: contains(env.PACKAGES, 'coral-admin')
         working-directory: web
-        run: npm ci && npm run build:admin
-      - run: mkdir -p web/sites/admin/dist
-      - run: flock -s "$RUST_LOCK" cargo test $(printf -- '-p %s ' $PACKAGES)
+        env:
+          ADMIN_SITES: /srv/ci/coral/admin-site
+        run: |
+          dist=sites/admin/dist
+          key=$(git ls-tree -r HEAD . | grep -v -e $'\tsites/urchin/' -e $'\tsites/starfish/' | sha256sum | cut -c1-32)
+          if [ -d "$ADMIN_SITES/$key" ]; then
+            mkdir -p "$dist"
+            cp -a "$ADMIN_SITES/$key/." "$dist/"
+            exit 0
+          fi
+          npm ci && npm run build:admin
+          mkdir -p "$ADMIN_SITES"
+          staging=$(mktemp -d "$ADMIN_SITES/.staging.XXXXXX")
+          cp -a "$dist/." "$staging/"
+          mv -T "$staging" "$ADMIN_SITES/$key" 2>/dev/null || rm -rf "$staging"
+          ls -1td "$ADMIN_SITES"/*/ | tail -n +11 | xargs -r rm -rf
+      # The datastore tests of a crate share fixtures and locks, so they have to run in one process.
+      - run: flock -s "$RUST_LOCK" cargo test --no-fail-fast $(printf -- '-p %s ' $PACKAGES)
 
   replay:
     needs: changes
@@ -121,11 +166,10 @@ jobs:
     defaults:
       run:
         working-directory: replay
-    env:
-      CARGO_TARGET_DIR: /srv/ci/coral/replay
     steps:
       - uses: actions/checkout@v6
       - run: echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+      - run: echo "CARGO_TARGET_DIR=$BUILDS/$RUNNER_NAME/replay" >> "$GITHUB_ENV"
       - run: flock -s "$RUST_LOCK" cargo fmt --all -- --check
       - run: flock -s "$RUST_LOCK" cargo clippy --workspace --exclude xtask --exclude replay-recorder --target wasm32-unknown-unknown
       - run: flock -s "$RUST_LOCK" cargo clippy -p xtask -p replay-recorder --all-targets
@@ -153,17 +197,34 @@ jobs:
       - run: npm ci
       - run: npx prettier --check .
       - run: echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
-      - name: Build the replay viewer
+      - name: Build the replay viewer, or reuse the build of the same replay sources
         env:
-          CARGO_TARGET_DIR: /srv/ci/coral/replay
+          CARGO_TARGET_DIR: ${{ env.BUILDS }}/${{ runner.name }}/replay
+          VIEWERS: /srv/ci/coral/viewer
         run: |
+          pkg=sites/urchin/src/viewer/pkg
+          key="$(git rev-parse HEAD:replay)-$(rustc -V | sha256sum | cut -c1-12)"
+          if [ -d "$VIEWERS/$key" ]; then
+            cp -a "$VIEWERS/$key/." "$pkg/"
+            exit 0
+          fi
           command -v wasm-pack >/dev/null || flock -x "$RUST_LOCK" cargo install wasm-pack --version 0.13.1 --locked
           flock -s "$RUST_LOCK" npm run build:viewer
+          mkdir -p "$VIEWERS"
+          staging=$(mktemp -d "$VIEWERS/.staging.XXXXXX")
+          cp -a "$pkg/." "$staging/"
+          mv -T "$staging" "$VIEWERS/$key" 2>/dev/null || rm -rf "$staging"
+          ls -1td "$VIEWERS"/*/ | tail -n +11 | xargs -r rm -rf
+      # The admin site ships inside coral-admin, whose test job checks and builds it.
       - name: Build
         env:
           URCHIN_URL: ${{ github.event_name == 'pull_request' && format('https://pr-{0}.urchin.gg', github.event.pull_request.number) || 'https://urchin.gg' }}
           STARFISH_URL: ${{ github.event_name == 'pull_request' && format('https://pr-{0}-starfish.urchin.gg', github.event.pull_request.number) || 'https://starfish.urchin.gg' }}
-        run: npm run build
+        run: |
+          npm run build:urchin &
+          urchin=$!
+          npm run build:starfish
+          wait "$urchin"
 
       - name: Publish
         if: env.LIVE == 'true'
@@ -234,7 +295,7 @@ jobs:
           docker push --all-tags "$REGISTRY/$RECORDER"
 
   deploy:
-    needs: [changes, fmt, clippy, test, web, images]
+    needs: [changes, clippy, test, web, images]
     if: >-
       !cancelled() && !contains(needs.*.result, 'failure')
       && github.event_name != 'pull_request' && github.ref == 'refs/heads/master'

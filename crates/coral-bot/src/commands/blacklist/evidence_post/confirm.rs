@@ -144,7 +144,7 @@ pub async fn confirm_flow(
     }
 }
 
-async fn create_post(
+pub async fn create_post(
     ctx: &Context,
     data: &Data,
     target: &Target,
@@ -157,6 +157,16 @@ async fn create_post(
     };
     let repo = EvidencePostRepository::new(data.db.pool());
     let mut tx = repo.begin_locked(&target.uuid).await?;
+    // Someone else may have made the post while this waited for the lock.
+    if let Some(post) = repo.canonical(&target.uuid).await?
+        && post.status == Some(PostStatus::Pending)
+    {
+        if let Some(pending) = &pending {
+            set_pending(&mut tx, post.thread_id, Some(pending)).await?;
+        }
+        tx.commit().await?;
+        return Ok(Reply::View(existing_post_reply(data, target, &post)));
+    }
     let title = thread_title(&target.username, &target.uuid);
     let draft = EvidencePost {
         thread_id: 0,

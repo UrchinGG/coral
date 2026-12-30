@@ -29,7 +29,12 @@ use probe::{Found, ProbeContext};
 pub const DEFAULT_HIT_LIMIT: u8 = 8;
 pub const MAX_HIT_LIMIT: u8 = 50;
 
+/// Marks a request made for a connected app, whose results leave for an AI provider.
+#[derive(Debug, Clone, Copy)]
+pub struct ForApp;
+
 pub struct Searcher<'a> {
+    for_app: bool,
     db: &'a Database,
     redis: &'a RedisPool,
     names: &'a NameService,
@@ -61,12 +66,17 @@ struct Outcomes {
 impl<'a> Searcher<'a> {
     pub fn new(state: &'a AppState) -> Self {
         Self {
+            for_app: false,
             db: &state.db,
             redis: &state.redis,
             names: &state.names,
             limits: &state.search,
             coverage: state.coverage.current(),
         }
+    }
+
+    pub fn for_app(self, for_app: bool) -> Self {
+        Self { for_app, ..self }
     }
 
     pub async fn search(
@@ -80,6 +90,7 @@ impl<'a> Searcher<'a> {
             .lookups()
             .into_iter()
             .filter(|lookup| viewer.can(lookup.permission()))
+            .filter(|lookup| !self.for_app || !lookup.is_private())
             .collect();
         let context = self.probe_context(limit);
         let results = join_all(

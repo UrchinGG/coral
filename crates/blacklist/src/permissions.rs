@@ -34,10 +34,6 @@ pub fn can_modify(tag_type: &str, level: i16, is_own: bool, age_minutes: i64) ->
     can_remove(tag_type, level, is_own, age_minutes)
 }
 
-pub fn can_change_to(new_type: &str, level: i16) -> bool {
-    can_add(new_type, level)
-}
-
 pub fn can_set_hide(level: i16) -> bool {
     level >= HELPER
 }

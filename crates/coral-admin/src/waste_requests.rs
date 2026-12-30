@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use coral_redis::RedisPool;
@@ -8,12 +9,27 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{FromRow, PgPool, Postgres, QueryBuilder};
 
-use crate::error::{AdminError, Context};
+use crate::error::{AdminError, Context, is_statement_timeout};
+use crate::query::begin_bounded;
 use crate::serde_ts;
 use crate::traffic::class::StatusClass;
 
 const PAGE_SIZE: i64 = 50;
 const TOP_CLIENTS: i64 = 50;
+/// The endpoint and user agent table counts this many of the account's newest requests,
+/// filtered afterwards, so a filter that matches little cannot walk the whole window.
+const CLIENT_SAMPLE: i64 = 50_000;
+/// How long one page of requests may spend walking back through the log. A busy key logs
+/// millions of rows in the window, so a filter matching few of them returns what it found
+/// in time with a cursor to keep looking.
+const SCAN_BUDGET: Duration = Duration::from_secs(3);
+/// The slice a page starts with, and what each slice aims to take once the rate is known.
+const FIRST_SLICE: TimeDelta = TimeDelta::hours(1);
+const SLICE_TARGET: Duration = Duration::from_millis(600);
+const MIN_SLICE: TimeDelta = TimeDelta::minutes(1);
+/// The longest one slice may run, so a slice that was too wide leaves time to retry smaller.
+const SLICE_CAP: Duration = Duration::from_millis(1_500);
+const TIMEOUT_SHRINK: i32 = 4;
 const HIDDEN: &str = "[hidden]";
 const SHORTEST_SECRET: usize = 8;
 const SECRET_NAME_PARTS: [&str; 11] = [
@@ -55,8 +71,12 @@ pub struct WasteRequests {
     block: Option<Block>,
     retention_days: u64,
     clients: Option<Vec<Client>>,
+    clients_sampled_from: Option<i64>,
     items: Vec<WasteRequest>,
     next_cursor: Option<String>,
+    /// Set when the page stopped early: nothing older than this was searched yet.
+    #[serde(serialize_with = "serde_ts::micros_opt")]
+    scanned_to: Option<DateTime<Utc>>,
 }
 
 #[derive(Serialize)]
@@ -78,6 +98,8 @@ struct Client {
     since_block: Option<i64>,
     #[serde(serialize_with = "serde_ts::micros")]
     last_seen: DateTime<Utc>,
+    #[serde(skip)]
+    sampled: i64,
 }
 
 #[derive(Serialize)]
@@ -153,18 +175,99 @@ pub async fn waste_requests(
         until: filter.to.map_or(now, |to| to.min(now)),
         filter: &filter,
     };
-    let clients = match before {
-        Some(_) => None,
-        None => Some(
-            clients(
+    let (clients, clients_sampled_from) = match before {
+        Some(_) => (None, None),
+        None => {
+            let (clients, capped) = clients(
                 pool,
                 &scope,
                 block.as_ref().map(|block| block.blocked_at),
                 &secrets,
             )
-            .await?,
-        ),
+            .await?;
+            (Some(clients), capped.then_some(CLIENT_SAMPLE))
+        }
     };
+    let top = before.map_or(scope.until, |before| before.min(scope.until));
+    let scan = scan(pool, &scope, top).await?;
+    let next_cursor = scan
+        .next_cursor
+        .map(|cursor| cursor.timestamp_micros().to_string());
+    Ok(WasteRequests {
+        block,
+        retention_days: LOG_RETENTION_DAYS,
+        clients,
+        clients_sampled_from,
+        items: scan
+            .records
+            .into_iter()
+            .map(|record| scrubbed(record, &secrets))
+            .collect(),
+        next_cursor,
+        scanned_to: scan.scanned_to,
+    })
+}
+
+struct Scanned {
+    records: Vec<RequestRecord>,
+    next_cursor: Option<DateTime<Utc>>,
+    scanned_to: Option<DateTime<Utc>>,
+}
+
+/// Reads the newest matching requests older than `top`, walking back in time slices sized
+/// from how fast the last one went, until the page is full, the window ends or the budget
+/// runs out.
+async fn scan(pool: &PgPool, scope: &Scope<'_>, top: DateTime<Utc>) -> Result<Scanned, AdminError> {
+    let started = Instant::now();
+    let mut records: Vec<RequestRecord> = Vec::new();
+    let mut hi = top;
+    let mut span = FIRST_SLICE;
+    while (records.len() as i64) < PAGE_SIZE && hi > scope.since {
+        let Some(left) = SCAN_BUDGET.checked_sub(started.elapsed()) else {
+            break;
+        };
+        let lo = (hi - span).max(scope.since);
+        let slice_started = Instant::now();
+        let budget = left.min(SLICE_CAP);
+        let wanted = PAGE_SIZE - records.len() as i64;
+        match slice(pool, scope, lo, hi, wanted, budget).await? {
+            Some(found) => {
+                records.extend(found);
+                span = next_span(hi - lo, slice_started.elapsed());
+                hi = lo;
+            }
+            None if span <= MIN_SLICE => break,
+            None => span = (span / TIMEOUT_SHRINK).max(MIN_SLICE),
+        }
+    }
+    if records.is_empty() && hi == top && hi > scope.since {
+        return Err(AdminError::Timeout(format!(
+            "no slice of the account's requests could be read within {} s",
+            SCAN_BUDGET.as_secs()
+        )));
+    }
+    let full = records.len() as i64 == PAGE_SIZE;
+    let next_cursor = match full {
+        true => records.last().map(|record| record.ts),
+        false => (hi > scope.since).then_some(hi),
+    };
+    Ok(Scanned {
+        records,
+        scanned_to: next_cursor.filter(|_| !full),
+        next_cursor,
+    })
+}
+
+/// The newest `limit` matching requests in `[lo, hi)`, or `None` when the slice did not
+/// finish within `budget`.
+async fn slice(
+    pool: &PgPool,
+    scope: &Scope<'_>,
+    lo: DateTime<Utc>,
+    hi: DateTime<Utc>,
+    limit: i64,
+    budget: Duration,
+) -> Result<Option<Vec<RequestRecord>>, AdminError> {
     let mut query = QueryBuilder::<Postgres>::new(
         "SELECT l.ts, l.method, l.route, l.path, l.query, l.status,
             l.outcome_status, l.key_kind, l.user_agent, l.latency_ms,
@@ -172,35 +275,30 @@ pub async fn waste_requests(
          FROM api_request_log l
          LEFT JOIN api_request_detail d ON d.ts = l.ts AND d.request_id = l.request_id",
     );
-    scope.push_where(&mut query);
-    if let Some(before) = before {
-        query.push(" AND l.ts < ").push_bind(before);
-    }
-    query
-        .push(" ORDER BY l.ts DESC LIMIT ")
-        .push_bind(PAGE_SIZE);
-    let records: Vec<RequestRecord> = query
-        .build_query_as()
-        .fetch_all(pool)
+    scope.push_window(&mut query, lo, hi);
+    scope.push_filters(&mut query);
+    query.push(" ORDER BY l.ts DESC LIMIT ").push_bind(limit);
+    let mut tx = begin_bounded(pool, budget).await?;
+    let records = match query.build_query_as().fetch_all(&mut *tx).await {
+        Ok(records) => records,
+        Err(error) if is_statement_timeout(&error) => return Ok(None),
+        Err(error) => return Err(error).context("read an account's requests"),
+    };
+    tx.commit()
         .await
-        .context("read an account's requests")?;
-    let next_cursor = (records.len() as i64 == PAGE_SIZE)
-        .then(|| {
-            records
-                .last()
-                .map(|record| record.ts.timestamp_micros().to_string())
-        })
-        .flatten();
-    Ok(WasteRequests {
-        block,
-        retention_days: LOG_RETENTION_DAYS,
-        clients,
-        items: records
-            .into_iter()
-            .map(|record| scrubbed(record, &secrets))
-            .collect(),
-        next_cursor,
-    })
+        .context("finish reading an account's requests")?;
+    Ok(Some(records))
+}
+
+/// The span the next slice should cover to take about `SLICE_TARGET`, given that `span`
+/// took `took`.
+fn next_span(span: TimeDelta, took: Duration) -> TimeDelta {
+    let rate = span.as_seconds_f64() / took.as_secs_f64().max(f64::EPSILON);
+    let seconds = (rate * SLICE_TARGET.as_secs_f64()).clamp(
+        MIN_SLICE.as_seconds_f64(),
+        (LOG_RETENTION_DAYS * 86_400) as f64,
+    );
+    TimeDelta::milliseconds((seconds * 1_000.0) as i64)
 }
 
 struct Scope<'a> {
@@ -211,15 +309,24 @@ struct Scope<'a> {
 }
 
 impl Scope<'_> {
-    fn push_where(&self, query: &mut QueryBuilder<'_, Postgres>) {
-        let filter = self.filter;
+    fn push_window(
+        &self,
+        query: &mut QueryBuilder<'_, Postgres>,
+        lo: DateTime<Utc>,
+        hi: DateTime<Utc>,
+    ) {
         query
             .push(" WHERE l.member_id = ")
             .push_bind(self.member_id)
             .push(" AND l.ts >= ")
-            .push_bind(self.since)
+            .push_bind(lo)
             .push(" AND l.ts < ")
-            .push_bind(self.until);
+            .push_bind(hi);
+    }
+
+    /// The filter's conditions, each starting with ` AND `, over the columns of `l`.
+    fn push_filters(&self, query: &mut QueryBuilder<'_, Postgres>) {
+        let filter = self.filter;
         if let Some(route) = &filter.route {
             query
                 .push(" AND coalesce(l.route, l.path) = ")
@@ -264,7 +371,7 @@ async fn clients(
     scope: &Scope<'_>,
     blocked_at: Option<DateTime<Utc>>,
     secrets: &[String],
-) -> Result<Vec<Client>, AdminError> {
+) -> Result<(Vec<Client>, bool), AdminError> {
     let mut query = QueryBuilder::<Postgres>::new(
         "SELECT l.method, coalesce(l.route, l.path) AS route, l.key_kind, l.user_agent,
             count(*) AS requests,
@@ -275,8 +382,19 @@ async fn clients(
         .push_bind(blocked_at)
         .push("::timestamptz IS NULL THEN NULL ELSE count(*) FILTER (WHERE l.ts >= ")
         .push_bind(blocked_at)
-        .push(") END AS since_block, max(l.ts) AS last_seen FROM api_request_log l");
-    scope.push_where(&mut query);
+        .push(
+            ") END AS since_block, max(l.ts) AS last_seen, max(l.sampled) AS sampled
+         FROM (SELECT recent.*, count(*) OVER () AS sampled
+               FROM (SELECT l.method, l.route, l.path, l.query, l.key_kind, l.user_agent,
+                       l.status, l.ts
+                     FROM api_request_log l",
+        );
+    scope.push_window(&mut query, scope.since, scope.until);
+    query
+        .push(" ORDER BY l.ts DESC LIMIT ")
+        .push_bind(CLIENT_SAMPLE)
+        .push(") AS recent) AS l WHERE TRUE");
+    scope.push_filters(&mut query);
     query
         .push(" GROUP BY 1, 2, 3, 4 ORDER BY count(*) DESC LIMIT ")
         .push_bind(TOP_CLIENTS);
@@ -285,13 +403,17 @@ async fn clients(
         .fetch_all(pool)
         .await
         .context("count the endpoints and user agents an account called")?;
-    Ok(clients
+    let capped = clients
+        .first()
+        .is_some_and(|client| client.sampled >= CLIENT_SAMPLE);
+    let clients = clients
         .into_iter()
         .map(|client| Client {
             route: client.route.map(|route| hide_secrets(&route, secrets)),
             ..client
         })
-        .collect())
+        .collect();
+    Ok((clients, capped))
 }
 
 fn scrubbed(record: RequestRecord, secrets: &[String]) -> WasteRequest {
@@ -698,6 +820,27 @@ mod tests {
         .unwrap();
         assert!(older.clients.is_none());
         assert_eq!(older.items[0].query.as_deref(), Some("uuid=first"));
+    }
+
+    #[test]
+    fn slices_grow_or_shrink_toward_the_target_and_stay_in_the_window() {
+        let half_target = SLICE_TARGET / 2;
+        assert_eq!(
+            next_span(TimeDelta::hours(1), half_target),
+            TimeDelta::hours(2)
+        );
+        assert_eq!(
+            next_span(TimeDelta::hours(1), SLICE_TARGET * 4),
+            TimeDelta::minutes(15)
+        );
+        assert_eq!(
+            next_span(TimeDelta::seconds(1), SLICE_TARGET * 100),
+            MIN_SLICE
+        );
+        assert_eq!(
+            next_span(TimeDelta::hours(1), Duration::ZERO),
+            TimeDelta::days(LOG_RETENTION_DAYS as i64)
+        );
     }
 
     #[test]

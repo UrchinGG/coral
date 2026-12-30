@@ -42,7 +42,7 @@ export const readMatch = async (
     tags: isIdentified(player) ? labelled(tags[player.uuid]) : [],
     suspect: isIdentified(player) && player.uuid === suspect,
   }));
-  const events = readEvents(info.chat, players);
+  const events = readEvents(info.chat, info.bridges, players);
   return {
     info,
     players,

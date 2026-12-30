@@ -19,8 +19,11 @@ const REASON_FIELD: &str = "reason";
 const UNCHANGED: &str = "Change the tag type or reason to suggest a revision.";
 const SUBMITTER_NO: &str =
     "Your No does nothing as the submitter. Press Yes to apply this revision yourself.";
+const OWN_REVIEW: &str = "This is your own review. Press Edit on the post to change it.";
 const OWN_REQUEST: &str = "You made this request.";
 const REQUEST_CLOSED: &str = "This revision is no longer open.";
+const APPLIED_NOT_SHOWN: &str =
+    "The revision was applied, but the post could not be updated. Staff can see the error.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
@@ -75,7 +78,7 @@ pub async fn handle_modal(
     let Some(review) = ReviewRepository::new(data.db.pool()).get(review_id).await? else {
         return Ok(());
     };
-    let tag_type = selected_type(&modal.data.components);
+    let tag_type = interact::extract_modal_choice(&modal.data.components, TYPE_FIELD);
     let reason = interact::extract_modal_value(&modal.data.components, REASON_FIELD);
     let message = submit(
         ctx,
@@ -129,7 +132,14 @@ async fn open(
     let Some(review) = repo.get(review_id).await? else {
         return Ok(());
     };
-    if let Some(refusal) = bounce(ctx, data, &review, component.user.id.get()).await? {
+    let user = component.user.id.get();
+    let refusal = if review.submitter_id as u64 == user {
+        let closed = state_bounce(ctx, data, &review).await?;
+        Some(closed.unwrap_or_else(|| OWN_REVIEW.into()))
+    } else {
+        bounce(ctx, data, &review, user).await?
+    };
+    if let Some(refusal) = refusal {
         return reply(ctx, component, render::simple(refusal)).await;
     }
     let requests = if new_only {
@@ -154,26 +164,16 @@ async fn open(
 }
 
 fn revision_modal(review_id: i64, live: &Revision) -> CreateModal<'static> {
-    let options: Vec<CreateSelectMenuOption> = blacklist::all()
+    let types = blacklist::all()
         .iter()
-        .filter(|def| REVISION_TAGS.contains(&def.name))
-        .map(|def| {
-            CreateSelectMenuOption::new(def.display_name, def.name)
-                .default_selection(def.name == live.tag_type)
-        })
-        .collect();
-    let tag_type = CreateSelectMenu::new(
-        TYPE_FIELD,
-        CreateSelectMenuKind::String {
-            options: options.into(),
-        },
-    );
+        .copied()
+        .filter(|def| REVISION_TAGS.contains(&def.name));
     let reason = CreateInputText::new(InputTextStyle::Paragraph, REASON_FIELD)
         .value(live.reason.clone())
         .max_length(REASON_MAX_CHARS)
         .required(true);
     CreateModal::new(custom_id(MODAL_ACTION, review_id), "Revision").components(vec![
-        CreateModalComponent::Label(CreateLabel::select_menu("Tag type", tag_type)),
+        interact::tag_type_field(TYPE_FIELD, types, Some(&live.tag_type)),
         CreateModalComponent::Label(CreateLabel::input_text("Reason", reason)),
     ])
 }
@@ -252,7 +252,24 @@ async fn vote(
     } else {
         voter_vote(ctx, data, &review, request_id, voter, yes).await?
     };
+    if message == REQUEST_CLOSED {
+        retire_request(ctx, data, &review, request_id).await;
+    }
     interact::edit_component(ctx, component, render::simple(message)).await
+}
+
+/// Takes the buttons off a request that was closed while its message could not be edited.
+async fn retire_request(ctx: &Context, data: &Data, review: &Review, request_id: i64) {
+    let retired = async {
+        let repo = ReviewRepository::new(data.db.pool());
+        match repo.revision_request(request_id).await? {
+            Some(request) => edit_request_message(ctx, review, &request, false).await,
+            None => Ok(()),
+        }
+    };
+    if let Err(e) = retired.await {
+        tracing::warn!("Failed to retire revision request {request_id}: {e:?}");
+    }
 }
 
 async fn submitter_vote(
@@ -328,9 +345,12 @@ async fn apply(
         Ok(request) => request,
         Err(e) => return refusal(e),
     };
-    super::publish::try_rerender_post(ctx, data, review.id).await?;
+    // The revision is saved by now, so a failed message must not stop the ones after it.
+    let shown = super::publish::try_rerender_post(ctx, data, review.id).await;
     super::recorder_status::sync(ctx, data, review.id).await;
-    edit_request_message(ctx, review, &request, false).await?;
+    if let Err(e) = edit_request_message(ctx, review, &request, false).await {
+        tracing::warn!("Failed to retire revision request {}: {e:?}", request.id);
+    }
     let by_submitter = applied_by == review.submitter_id as u64;
     let notice = CreateMessage::new()
         .flags(MessageFlags::IS_COMPONENTS_V2)
@@ -338,6 +358,10 @@ async fn apply(
     ctx.http
         .send_message(thread_of(review)?, Vec::<CreateAttachment>::new(), &notice)
         .await?;
+    if let Err(e) = shown {
+        tracing::error!("Failed to re-render review {}: {e:?}", review.id);
+        return Ok(APPLIED_NOT_SHOWN.into());
+    }
     Ok("The revision was applied.".into())
 }
 
@@ -371,16 +395,16 @@ async fn edit_request_message(
     let Some(message_id) = request.message_id else {
         return Ok(());
     };
-    ctx.http
-        .edit_message(
-            thread_of(review)?,
-            MessageId::new(message_id as u64),
-            &EditMessage::new()
-                .flags(MessageFlags::IS_COMPONENTS_V2)
-                .components(render::revision_request(review.id, request, votable)),
-            Vec::new(),
-        )
-        .await?;
+    super::post::edit_message(
+        ctx,
+        review,
+        message_id,
+        &EditMessage::new()
+            .flags(MessageFlags::IS_COMPONENTS_V2)
+            .components(render::revision_request(review.id, request, votable)),
+        Vec::new(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -393,18 +417,6 @@ fn refusal(error: ReviewError) -> Result<String> {
             "Voting is paused while the submitter revises this review.".into()
         }
         e => return Err(anyhow!("{e:?}")),
-    })
-}
-
-fn selected_type(components: &[Component]) -> Option<String> {
-    components.iter().find_map(|component| match component {
-        Component::Label(label) => match &label.component {
-            LabelComponent::SelectMenu(menu) if menu.custom_id == TYPE_FIELD => {
-                menu.values.first().map(|v| v.to_string())
-            }
-            _ => None,
-        },
-        _ => None,
     })
 }
 

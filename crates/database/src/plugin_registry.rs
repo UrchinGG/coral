@@ -3,10 +3,11 @@ use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool};
 
 const SEARCH_TERMS_MATCH: &str = "($1::text IS NULL OR NOT EXISTS (
-    SELECT 1 FROM regexp_split_to_table(trim($1), '\\s+') AS term
-    WHERE p.slug NOT ILIKE '%' || term || '%'
-      AND p.display_name NOT ILIKE '%' || term || '%'
-      AND p.description NOT ILIKE '%' || term || '%'
+    SELECT 1 FROM regexp_split_to_table(trim($1), '\\s+') AS raw(term),
+        LATERAL (SELECT '%' || replace(replace(replace(raw.term, '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '%' AS pattern) AS escaped
+    WHERE p.slug NOT ILIKE escaped.pattern
+      AND p.display_name NOT ILIKE escaped.pattern
+      AND p.description NOT ILIKE escaped.pattern
 ))";
 
 #[derive(Debug, Clone, FromRow, Serialize)]
@@ -87,17 +88,6 @@ pub struct PluginRating {
     pub plugin_id: i64,
     pub stars: i16,
     pub review: Option<String>,
-    pub updated_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone, FromRow)]
-pub struct PluginSortConfig {
-    pub id: i32,
-    pub velocity_weight: f32,
-    pub rating_weight: f32,
-    pub recency_weight: f32,
-    pub rating_prior_confidence: f32,
-    pub rating_prior_mean: f32,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -481,30 +471,6 @@ impl<'a> PluginRegistryRepository<'a> {
         Ok(())
     }
 
-    pub async fn list_releases_missing_content_hash(
-        &self,
-    ) -> Result<Vec<(i64, Vec<u8>)>, sqlx::Error> {
-        sqlx::query_as(
-            "SELECT id, body_cache FROM plugin_releases
-             WHERE content_sha256 IS NULL AND body_cache IS NOT NULL",
-        )
-        .fetch_all(self.pool)
-        .await
-    }
-
-    pub async fn set_release_content_hash(
-        &self,
-        release_id: i64,
-        content_sha256: &[u8],
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE plugin_releases SET content_sha256 = $2 WHERE id = $1")
-            .bind(release_id)
-            .bind(content_sha256)
-            .execute(self.pool)
-            .await?;
-        Ok(())
-    }
-
     pub async fn yank_release(
         &self,
         plugin_id: i64,
@@ -640,27 +606,6 @@ impl<'a> PluginRegistryRepository<'a> {
             .bind(user_id)
             .bind(plugin_id)
             .fetch_optional(self.pool)
-            .await
-    }
-
-    pub async fn list_plugin_ratings(
-        &self,
-        plugin_id: i64,
-        limit: i64,
-    ) -> Result<Vec<PluginRating>, sqlx::Error> {
-        sqlx::query_as(
-            "SELECT * FROM plugin_ratings WHERE plugin_id = $1 AND review IS NOT NULL
-             ORDER BY updated_at DESC LIMIT $2",
-        )
-        .bind(plugin_id)
-        .bind(limit)
-        .fetch_all(self.pool)
-        .await
-    }
-
-    pub async fn get_sort_config(&self) -> Result<PluginSortConfig, sqlx::Error> {
-        sqlx::query_as("SELECT * FROM plugin_sort_config WHERE id = 1")
-            .fetch_one(self.pool)
             .await
     }
 
@@ -964,29 +909,7 @@ mod tests {
             return;
         };
         let repo = PluginRegistryRepository::new(&pool);
-
-        let (visible_total, visible) = repo
-            .list_plugins(PluginSortMode::New, None, None, false, 200, 0)
-            .await
-            .expect("visible listing runs");
-        let (hidden_total, hidden) = repo
-            .list_plugins(PluginSortMode::New, None, None, true, 200, 0)
-            .await
-            .expect("hidden listing runs");
-
-        assert!(hidden_total >= visible_total);
-        assert!(hidden.len() >= visible.len());
-        assert!(visible.iter().all(|p| !p.disabled && !p.unlisted));
-    }
-
-    #[tokio::test]
-    async fn backfill_accessors_find_and_fill_missing_content_hashes() {
-        let Some(pool) = test_pool().await else {
-            return;
-        };
-        let repo = PluginRegistryRepository::new(&pool);
         let nonce = Utc::now().timestamp_nanos_opt().unwrap();
-        cleanup_rating_fixtures(&pool, nonce, nonce).await;
 
         let (user_id,): (i64,) =
             sqlx::query_as("INSERT INTO starfish_users (discord_id) VALUES ($1) RETURNING id")
@@ -995,65 +918,60 @@ mod tests {
                 .await
                 .unwrap();
 
-        let plugin = repo
-            .create_plugin(NewPlugin {
-                slug: &format!("test-backfill-plugin-{nonce}"),
-                owner_user_id: user_id,
-                repo: "test/backfill-repo",
-                github_repo_id: nonce,
-                display_name: "Test Backfill Plugin",
-                description: "fixture",
-                homepage: None,
-            })
-            .await
-            .unwrap();
-
-        let release = repo
-            .create_release(NewRelease {
+        let mut plugins = Vec::new();
+        for (offset, name) in ["visible", "unlisted", "disabled"].into_iter().enumerate() {
+            let plugin = repo
+                .create_plugin(NewPlugin {
+                    slug: &format!("test-listing-{nonce}-{name}"),
+                    owner_user_id: user_id,
+                    repo: "test/listing-repo",
+                    github_repo_id: nonce + offset as i64,
+                    display_name: "Listing Fixture",
+                    description: "fixture",
+                    homepage: None,
+                })
+                .await
+                .unwrap();
+            repo.create_release(NewRelease {
                 plugin_id: plugin.id,
                 version: "1.0.0",
-                git_sha: "0123456789abcdef0123456789abcdef01234567",
+                git_sha: "0000000000000000000000000000000000000000",
                 asset_url: "https://example.com/plugin.zip",
-                asset_sha256: b"asset-hash",
-                content_sha256: b"placeholder",
-                asset_size: 42,
-                body_cache: b"zip-bytes",
+                asset_sha256: &[0u8; 32],
+                content_sha256: &[0u8; 32],
+                asset_size: 1,
+                body_cache: b"zip",
                 manifest_json: &serde_json::json!({}),
                 changelog: None,
             })
             .await
             .unwrap();
+            plugins.push(plugin);
+        }
+        repo.set_unlisted(plugins[1].id, true).await.unwrap();
+        repo.set_disabled(plugins[2].id, true, None).await.unwrap();
 
-        sqlx::query("UPDATE plugin_releases SET content_sha256 = NULL WHERE id = $1")
-            .bind(release.id)
-            .execute(&pool)
+        // Searching for the nonce scopes both listings to this test's plugins,
+        // so plugins other tests create or delete concurrently can't skew them.
+        let query = nonce.to_string();
+        let (visible_total, visible) = repo
+            .list_plugins(PluginSortMode::New, Some(&query), None, false, 200, 0)
             .await
-            .unwrap();
-
-        let missing = repo.list_releases_missing_content_hash().await.unwrap();
-        let row = missing
-            .iter()
-            .find(|(id, _)| *id == release.id)
-            .expect("nulled release appears in backfill listing");
-        assert_eq!(row.1.as_slice(), b"zip-bytes");
-
-        repo.set_release_content_hash(release.id, b"computed-hash")
+            .expect("visible listing runs");
+        let (hidden_total, hidden) = repo
+            .list_plugins(PluginSortMode::New, Some(&query), None, true, 200, 0)
             .await
-            .unwrap();
+            .expect("hidden listing runs");
 
-        let missing = repo.list_releases_missing_content_hash().await.unwrap();
-        assert!(missing.iter().all(|(id, _)| *id != release.id));
+        assert_eq!(visible_total, 1);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].slug, plugins[0].slug);
+        assert_eq!(hidden_total, 3);
+        assert_eq!(hidden.len(), 3);
 
-        let refreshed = repo
-            .get_release_by_version(plugin.id, "1.0.0")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            refreshed.content_sha256.as_deref(),
-            Some(b"computed-hash".as_slice())
-        );
-
+        for plugin in &plugins {
+            repo.delete_plugin(plugin.id).await.unwrap();
+        }
         cleanup_rating_fixtures(&pool, nonce, nonce).await;
     }
 

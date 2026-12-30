@@ -3,6 +3,7 @@ use serde_json::Value;
 
 const MAX_DEPTH: usize = 16;
 const MAX_OUTPUT_LEN: usize = 256;
+const MAX_PRECISION: usize = 20;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Token {
@@ -31,8 +32,6 @@ enum Token {
     Comma,
     Colon,
 }
-
-const KEYWORDS: &[&str] = &["and", "or", "not", "if", "else"];
 
 fn tokenize(input: &str) -> Result<Vec<Token>> {
     let mut tokens = Vec::new();
@@ -462,7 +461,10 @@ impl std::fmt::Display for EvalResult {
 fn parse_format_spec(fmt: &str) -> Option<usize> {
     let fmt = fmt.trim();
     if fmt.starts_with('.') && fmt.ends_with('f') {
-        fmt[1..fmt.len() - 1].parse().ok()
+        fmt[1..fmt.len() - 1]
+            .parse::<usize>()
+            .ok()
+            .map(|p| p.min(MAX_PRECISION))
     } else {
         None
     }
@@ -633,7 +635,13 @@ pub fn render_template(template: &str, ctx: &Value) -> RenderedNickname {
         }
     }
 
-    output.truncate(MAX_OUTPUT_LEN);
+    if output.len() > MAX_OUTPUT_LEN {
+        let mut end = MAX_OUTPUT_LEN;
+        while !output.is_char_boundary(end) {
+            end -= 1;
+        }
+        output.truncate(end);
+    }
 
     match truncatable_segment {
         Some((start, len)) => {
@@ -660,85 +668,6 @@ pub fn eval_condition(condition: &str, ctx: &Value) -> Result<bool> {
 pub fn validate_condition(condition: &str) -> Result<()> {
     Parser::new(tokenize(condition)?).parse()?;
     Ok(())
-}
-
-/// Moves every field path whose root is not in `keep` under `prefix`:
-/// `stats.x > 1` becomes `hypixel.stats.x > 1` for prefix `hypixel`. String literals,
-/// numbers, keywords and the rest of a dotted path are left as written.
-pub fn prefix_fields(expression: &str, prefix: &str, keep: &[&str]) -> String {
-    let chars: Vec<char> = expression.chars().collect();
-    let mut out = String::with_capacity(expression.len() + prefix.len());
-    let mut after_dot = false;
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        let start = i;
-        if c == '"' {
-            i += 1;
-            while i < chars.len() && chars[i] != '"' {
-                i += 1;
-            }
-            i = (i + 1).min(chars.len());
-        } else if c.is_ascii_digit() {
-            while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') {
-                i += 1;
-            }
-        } else if c.is_ascii_alphanumeric() || c == '_' {
-            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
-                i += 1;
-            }
-            let word: String = chars[start..i].iter().collect();
-            let is_root = !after_dot && !KEYWORDS.contains(&word.as_str());
-            if is_root && word != prefix && !keep.contains(&word.as_str()) {
-                out.push_str(prefix);
-                out.push('.');
-            }
-        } else {
-            i += 1;
-        }
-        out.extend(&chars[start..i]);
-        if !c.is_whitespace() {
-            after_dot = c == '.';
-        }
-    }
-    out
-}
-
-/// [`prefix_fields`] applied to every `{…}` part of a nickname template, keeping the
-/// `..` truncation marker and any `:.Nf` format spec as written.
-pub fn prefix_template_fields(template: &str, prefix: &str, keep: &[&str]) -> String {
-    let chars: Vec<char> = template.chars().collect();
-    let mut out = String::with_capacity(template.len());
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] != '{' {
-            out.push(chars[i]);
-            i += 1;
-            continue;
-        }
-        let (inner, end) = extract_brace_content(&chars, i + 1);
-        let closed = end == i + 1 + inner.chars().count() + 1;
-        i = end;
-        let lead_len = inner.len() - inner.trim_start().len();
-        let (lead, body) = inner.split_at(lead_len);
-        let (marker, body) = match body.strip_prefix("..") {
-            Some(rest) => ("..", rest),
-            None => ("", body),
-        };
-        let (expression, spec) = match split_format_spec(body) {
-            (expression, Some(_)) => body.split_at(expression.len()),
-            (expression, None) => (expression, ""),
-        };
-        out.push('{');
-        out.push_str(lead);
-        out.push_str(marker);
-        out.push_str(&prefix_fields(expression, prefix, keep));
-        out.push_str(spec);
-        if closed {
-            out.push('}');
-        }
-    }
-    out
 }
 
 pub fn validate_template(template: &str) -> Result<()> {
@@ -802,62 +731,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn root_fields_move_under_the_prefix_and_nothing_else_does() {
-        let keep = ["discord", "bedwars"];
-        assert_eq!(
-            prefix_fields(
-                r#"stats.Bedwars.wins > 10 and discord.name == "stats.x" or not achievements.level"#,
-                "hypixel",
-                &keep
-            ),
-            r#"hypixel.stats.Bedwars.wins > 10 and discord.name == "stats.x" or not hypixel.achievements.level"#
-        );
-        assert_eq!(
-            prefix_fields(
-                "if level >= 1.5: (level + 2) * 3, else: 0",
-                "hypixel",
-                &keep
-            ),
-            "if hypixel.level >= 1.5: (hypixel.level + 2) * 3, else: 0"
-        );
-        assert_eq!(
-            prefix_fields("hypixel.level", "hypixel", &keep),
-            "hypixel.level"
-        );
-        assert_eq!(
-            prefix_fields("stats . Bedwars", "hypixel", &keep),
-            "hypixel.stats . Bedwars"
-        );
+    fn output_is_cut_on_a_char_boundary() {
+        let template = format!("{}{}", "a".repeat(MAX_OUTPUT_LEN - 1), "\u{e9}".repeat(4));
+        let rendered = render_template(&template, &json!({}));
+        assert_eq!(rendered.before.len(), MAX_OUTPUT_LEN - 1);
+        assert!(rendered.before.ends_with('a'));
     }
 
     #[test]
-    fn templates_keep_their_text_markers_and_format_specs() {
-        let keep = ["discord", "bedwars"];
+    fn format_precision_is_capped() {
+        let rendered = render_template("{x:.70000f}", &json!({ "x": 1.5 }));
         assert_eq!(
-            prefix_template_fields(
-                "{bedwars.bracket_open}{achievements.level}] { ..displayname } | {ratio:.2f} {discord.name}",
-                "hypixel",
-                &keep
-            ),
-            "{bedwars.bracket_open}{hypixel.achievements.level}] { ..hypixel.displayname } | {hypixel.ratio:.2f} {discord.name}"
-        );
-        assert_eq!(
-            prefix_template_fields("plain {", "hypixel", &keep),
-            "plain {"
-        );
-    }
-
-    #[test]
-    fn a_rewritten_template_renders_the_same_against_the_moved_context() {
-        let keep = ["discord", "bedwars"];
-        let root = json!({"displayname": "Nelly", "achievements": {"level": 120}, "ratio": 1.234});
-        let moved = json!({"hypixel": root.clone()});
-        let template = r#"[{if achievements.level >= 100: "★", else: ""}{achievements.level}] {..displayname} {ratio:.2f}"#;
-        let rewritten = prefix_template_fields(template, "hypixel", &keep);
-        assert!(validate_template(&rewritten).is_ok());
-        assert_eq!(
-            render_template(&rewritten, &moved).to_truncated(32),
-            render_template(template, &root).to_truncated(32)
+            rendered.before,
+            format!("1.5{}", "0".repeat(MAX_PRECISION - 1))
         );
     }
 

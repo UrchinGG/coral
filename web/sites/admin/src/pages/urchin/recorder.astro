@@ -169,7 +169,6 @@ import Admin from "@/layouts/Admin.astro";
 
   interface Recording {
     replay_id: string;
-    public: boolean;
     watch_url: string;
     state: string;
     state_detail: string;
@@ -412,14 +411,12 @@ import Admin from "@/layouts/Admin.astro";
         className: "dim",
         textContent: ago(recording.finished_at ?? recording.queued_at),
       }),
-      accessCell(recording),
+      linksCell(recording),
     );
   }
 
-  function accessCell(recording: Recording) {
-    const { replay_id, public: open, watch_url, state } = recording;
-    const access = (change: { public?: boolean; reset_link?: boolean }) =>
-      call(`/recorder/recordings/${replay_id}/access`, "POST", change);
+  function linksCell(recording: Recording) {
+    const { replay_id, watch_url, state } = recording;
     const watch = el("a", {
       className: "button small",
       href: watch_url,
@@ -433,10 +430,6 @@ import Admin from "@/layouts/Admin.astro";
     const sharing = [
       watch,
       action("Copy Link", () => navigator.clipboard.writeText(watch_url)),
-      action(open ? "Make Private" : "Make Public", () =>
-        access({ public: !open }),
-      ),
-      ...(open ? [] : [action("New Link", () => access({ reset_link: true }))]),
     ];
     return el(
       "span",
@@ -456,7 +449,7 @@ import Admin from "@/layouts/Admin.astro";
     table(
       "recordings",
       recordings.map((shown) => ({ ...shown, recorded_ms: [] })),
-      head("recording", ["Replay", "State", "Detail", "When", "Access"]),
+      head("recording", ["Replay", "State", "Detail", "When", "Links"]),
       recordings.map(recordingRow),
       "Nothing has been recorded yet.",
     );

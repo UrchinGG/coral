@@ -81,7 +81,7 @@ async fn link_github(
 }
 
 pub(crate) async fn fetch_github_user(access_token: &str) -> Result<GitHubUser, ApiError> {
-    let response = reqwest::Client::new()
+    let response = crate::http::client()
         .get(GITHUB_USER_URL)
         .bearer_auth(access_token)
         .header("Accept", "application/vnd.github+json")

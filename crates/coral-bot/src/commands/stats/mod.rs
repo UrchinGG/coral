@@ -8,7 +8,7 @@ pub use overall::bedwars_card;
 
 use std::collections::HashMap;
 use std::io::Cursor;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -39,7 +39,7 @@ const PERIODS: [Period; 4] = [
 pub trait GameStats: Sized + Send + 'static {
     type Stats: Clone + Send + 'static;
     type ModeSelection: Clone + Send + 'static;
-    type WinstreakSnapshot: Clone + Send + 'static;
+    type WinstreakSnapshot: Clone + Send + Sync + 'static;
 
     const GAME_NAME: &'static str;
     const ATTACHMENT_NAME: &'static str;
@@ -100,9 +100,9 @@ pub trait GameStats: Sized + Send + 'static {
 
 pub struct OverallCache<G: GameStats> {
     pub stats: G::Stats,
-    pub skin: Option<DynamicImage>,
+    pub skin: Option<Arc<DynamicImage>>,
     pub tag_icons: Vec<TagIcon>,
-    pub snapshots: Vec<(DateTime<Utc>, G::WinstreakSnapshot)>,
+    pub snapshots: Arc<Vec<(DateTime<Utc>, G::WinstreakSnapshot)>>,
     pub mode: G::ModeSelection,
     pub sender_id: u64,
     pub last_interaction: Instant,
@@ -124,9 +124,9 @@ pub struct SessionCacheEntry<G: GameStats> {
 pub struct SessionRenderData<G: GameStats> {
     pub current_stats: G::Stats,
     pub previous_stats: HashMap<String, (G::Stats, SessionType, DateTime<Utc>)>,
-    pub skin: Option<DynamicImage>,
+    pub skin: Option<Arc<DynamicImage>>,
     pub tag_icons: Vec<TagIcon>,
-    pub snapshots: Vec<(DateTime<Utc>, G::WinstreakSnapshot)>,
+    pub snapshots: Arc<Vec<(DateTime<Utc>, G::WinstreakSnapshot)>>,
     pub username: String,
     pub guild_info: Option<GuildInfo>,
 }
@@ -161,6 +161,55 @@ pub(super) fn extract_select_value(component: &ComponentInteraction) -> Option<&
         ComponentInteractionDataKind::StringSelect { values } => values.first().map(|s| s.as_str()),
         _ => None,
     }
+}
+
+pub(super) async fn render_blocking<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(job).await?
+}
+
+const SELECT_COOLDOWN: Duration = Duration::from_millis(1000);
+const SELECT_COOLDOWN_PRUNE_AT: usize = 1024;
+
+static SELECT_COOLDOWNS: LazyLock<Mutex<HashMap<u64, Instant>>> = LazyLock::new(Default::default);
+
+fn throttle(cooldowns: &mut HashMap<u64, Instant>, user_id: u64, now: Instant) -> bool {
+    if cooldowns
+        .get(&user_id)
+        .is_some_and(|at| now.duration_since(*at) < SELECT_COOLDOWN)
+    {
+        return true;
+    }
+    if cooldowns.len() >= SELECT_COOLDOWN_PRUNE_AT {
+        cooldowns.retain(|_, at| now.duration_since(*at) < SELECT_COOLDOWN);
+    }
+    cooldowns.insert(user_id, now);
+    false
+}
+
+pub(super) async fn reject_if_throttled(
+    ctx: &Context,
+    component: &ComponentInteraction,
+) -> Result<bool> {
+    let throttled = throttle(
+        &mut SELECT_COOLDOWNS.lock().unwrap(),
+        component.user.id.get(),
+        Instant::now(),
+    );
+    if throttled {
+        component
+            .create_response(
+                &ctx.http,
+                CreateInteractionResponse::Message(
+                    CreateInteractionResponseMessage::new()
+                        .content("You're switching too fast. Try again in a moment.")
+                        .ephemeral(true),
+                ),
+            )
+            .await?;
+    }
+    Ok(throttled)
 }
 
 pub fn encode_png(image: &RgbaImage) -> Result<Vec<u8>> {
@@ -532,4 +581,30 @@ fn create_session_dropdown<G: GameStats>(
         },
     )
     .placeholder(placeholder)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn throttle_blocks_repeat_clicks_within_cooldown() {
+        let mut cooldowns = HashMap::new();
+        let start = Instant::now();
+        assert!(!throttle(&mut cooldowns, 1, start));
+        assert!(throttle(&mut cooldowns, 1, start + SELECT_COOLDOWN / 2));
+        assert!(!throttle(&mut cooldowns, 2, start + SELECT_COOLDOWN / 2));
+        assert!(!throttle(&mut cooldowns, 1, start + SELECT_COOLDOWN));
+    }
+
+    #[test]
+    fn throttle_prunes_stale_entries() {
+        let mut cooldowns = HashMap::new();
+        let start = Instant::now();
+        for user in 0..SELECT_COOLDOWN_PRUNE_AT as u64 {
+            throttle(&mut cooldowns, user, start);
+        }
+        throttle(&mut cooldowns, u64::MAX, start + SELECT_COOLDOWN);
+        assert_eq!(cooldowns.len(), 1);
+    }
 }

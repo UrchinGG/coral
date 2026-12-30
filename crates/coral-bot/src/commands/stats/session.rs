@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Result;
@@ -14,8 +15,8 @@ use super::{
     AutoPreset, CACHE_TTL_SECS, GameStats, PERIODS, SessionCacheEntry, SessionRenderData,
     StatsError, create_session_dropdown, disable_components, evict_expired, extract_modal_field,
     extract_tag_icons, fetch_skin, image_gallery, map_api_error, period_session_type,
-    player_option, resolve_uuid, send_deferred_error, send_ephemeral_modal,
-    spawn_expiry_with_retain, update_original_components, v2_update,
+    player_option, reject_if_throttled, render_blocking, resolve_uuid, send_deferred_error,
+    send_ephemeral_modal, spawn_expiry_with_retain, update_original_components, v2_update,
 };
 use crate::framework::Data;
 
@@ -179,7 +180,7 @@ pub(super) async fn run_with_preferred_view<G: GameStats>(
                 .unwrap_or("daily");
             let initial_mode = G::default_mode(&session_cache.render_data.current_stats);
             let initial_png =
-                render_selected_png::<G>(&session_cache, initial_period, &initial_mode);
+                render_png(session_job(&session_cache, initial_period, &initial_mode)).await;
             let uuid = session_cache.uuid.clone();
 
             let is_owner = AccountRepository::new(data.db.pool())
@@ -301,6 +302,10 @@ pub(super) async fn handle_switch<G: GameStats>(
     }
     let (selection, cache_key, extra) = (parts[0], parts[1], parts.get(2).copied());
 
+    if reject_if_throttled(ctx, component).await? {
+        return Ok(());
+    }
+
     if selection == "create" {
         return handle_create_bookmark::<G>(ctx, component, data, cache_key).await;
     }
@@ -311,7 +316,7 @@ pub(super) async fn handle_switch<G: GameStats>(
         _ => selection.to_string(),
     };
 
-    match resolve_period_switch::<G>(data, cache_key, &period_key, component.user.id.get()) {
+    match resolve_period_switch::<G>(data, cache_key, &period_key, component.user.id.get()).await {
         SwitchResult::Ok(png, components) => {
             component
                 .create_response(&ctx.http, v2_update(components, Some(png)))
@@ -345,8 +350,11 @@ pub(super) async fn handle_mode_switch<G: GameStats>(
     let Some((cache_key, mode)) = G::parse_mode_interaction(component) else {
         return Ok(());
     };
+    if reject_if_throttled(ctx, component).await? {
+        return Ok(());
+    }
 
-    match resolve_mode_switch::<G>(data, &cache_key, mode, component.user.id.get()) {
+    match resolve_mode_switch::<G>(data, &cache_key, mode, component.user.id.get()).await {
         SwitchResult::Ok(png, components) => {
             component
                 .create_response(&ctx.http, v2_update(components, Some(png)))
@@ -426,7 +434,7 @@ async fn handle_create_bookmark<G: GameStats>(
         .ok()
         .flatten();
 
-    let (components, png, ephemeral_png) = {
+    let (components, job) = {
         let mut cache = G::session_cache(data).lock().unwrap();
         let Some(entry) = cache.get_mut(cache_key) else {
             return Ok(());
@@ -441,7 +449,7 @@ async fn handle_create_bookmark<G: GameStats>(
         };
 
         let key = format!("marker:{name}");
-        let mut bookmark_png = None;
+        let mut bookmark_job = None;
 
         if let Some(previous_stats) = to_stats(snapshot_data) {
             let session_type = SessionType::Custom(name.to_string());
@@ -460,7 +468,7 @@ async fn handle_create_bookmark<G: GameStats>(
             if is_sender {
                 entry.current_period = key.clone();
             }
-            bookmark_png = render_selected_png::<G>(entry, &key, &entry.current_mode.clone());
+            bookmark_job = session_job(entry, &key, &entry.current_mode);
         }
 
         entry.markers.push(SessionMarker {
@@ -475,11 +483,11 @@ async fn handle_create_bookmark<G: GameStats>(
             entry.last_interaction = Instant::now();
         }
 
-        let png = render_selected_png::<G>(
-            entry,
-            &entry.current_period.clone(),
-            &entry.current_mode.clone(),
-        );
+        let job = if is_sender {
+            session_job(entry, &entry.current_period, &entry.current_mode)
+        } else {
+            bookmark_job
+        };
         let components = build_session_components::<G>(
             cache_key,
             &entry.uuid,
@@ -491,8 +499,9 @@ async fn handle_create_bookmark<G: GameStats>(
             &entry.auto_presets,
             entry.is_owner,
         );
-        (components, png, bookmark_png)
+        (components, job)
     };
+    let png = render_png(job).await;
 
     if is_sender {
         component
@@ -502,7 +511,7 @@ async fn handle_create_bookmark<G: GameStats>(
         let mut msg = CreateInteractionResponseMessage::new()
             .content("Bookmark created!")
             .ephemeral(true);
-        if let Some(png) = ephemeral_png {
+        if let Some(png) = png {
             msg = msg.add_file(CreateAttachment::bytes(png, "session.png"));
         }
         component
@@ -620,7 +629,7 @@ pub(super) async fn handle_rename_modal<G: GameStats>(
         .await
         .unwrap_or_default();
 
-    let (components, png) = {
+    let (components, job) = {
         let mut cache = G::session_cache(data).lock().unwrap();
         let Some(entry) = cache.get_mut(cache_key) else {
             return Ok(());
@@ -650,11 +659,7 @@ pub(super) async fn handle_rename_modal<G: GameStats>(
             entry.last_interaction = Instant::now();
         }
 
-        let png = render_selected_png::<G>(
-            entry,
-            &entry.current_period.clone(),
-            &entry.current_mode.clone(),
-        );
+        let job = session_job(entry, &entry.current_period, &entry.current_mode);
         let components = build_session_components::<G>(
             cache_key,
             &entry.uuid,
@@ -666,8 +671,9 @@ pub(super) async fn handle_rename_modal<G: GameStats>(
             &entry.auto_presets,
             entry.is_owner,
         );
-        (components, png)
+        (components, job)
     };
+    let png = render_png(job).await;
 
     if is_sender {
         modal
@@ -717,7 +723,7 @@ pub(super) async fn handle_mgmt_delete_button<G: GameStats>(
         return Ok(());
     }
 
-    let (components, png) = {
+    let (components, job) = {
         let cache = G::session_cache(data).lock().unwrap();
         let Some(entry) = cache.get(cache_key) else {
             return Ok(());
@@ -728,16 +734,12 @@ pub(super) async fn handle_mgmt_delete_button<G: GameStats>(
             .find(|m| m.id == marker_id)
             .map(|m| m.name.as_str())
             .unwrap_or("Unknown");
-        let png = render_selected_png::<G>(
-            entry,
-            &entry.current_period.clone(),
-            &entry.current_mode.clone(),
-        );
         (
             build_confirm_delete_components::<G>(cache_key, uuid, marker_id, marker_name, entry),
-            png,
+            session_job(entry, &entry.current_period, &entry.current_mode),
         )
     };
+    let png = render_png(job).await;
 
     component
         .create_response(&ctx.http, v2_update(components, png))
@@ -814,11 +816,7 @@ pub(super) async fn handle_confirm_delete_button<G: GameStats>(
         entry.markers = fresh_markers;
         entry.last_interaction = Instant::now();
 
-        let png = render_selected_png::<G>(
-            entry,
-            &entry.current_period.clone(),
-            &entry.current_mode.clone(),
-        );
+        let job = session_job(entry, &entry.current_period, &entry.current_mode);
         let components = build_session_components::<G>(
             cache_key,
             &entry.uuid,
@@ -830,33 +828,48 @@ pub(super) async fn handle_confirm_delete_button<G: GameStats>(
             &entry.auto_presets,
             entry.is_owner,
         );
-        (components, png)
+        (components, job)
     };
+    let png = render_png(result.1).await;
 
     component
-        .create_response(&ctx.http, v2_update(result.0, result.1))
+        .create_response(&ctx.http, v2_update(result.0, png))
         .await?;
 
     Ok(())
 }
 
-fn render_selected_png<G: GameStats>(
+fn session_job<G: GameStats>(
     entry: &SessionCacheEntry<G>,
     period_key: &str,
     mode: &G::ModeSelection,
+) -> Option<impl FnOnce() -> Result<Vec<u8>> + Send + use<G>> {
+    let (previous, session_type, timestamp) =
+        entry.render_data.previous_stats.get(period_key)?.clone();
+    let render_data = &entry.render_data;
+    let current = render_data.current_stats.clone();
+    let skin = render_data.skin.clone();
+    let snapshots = render_data.snapshots.clone();
+    let tag_icons = render_data.tag_icons.clone();
+    let mode = mode.clone();
+    Some(move || {
+        G::render_session(
+            &current,
+            &previous,
+            session_type,
+            timestamp,
+            &mode,
+            skin.as_deref(),
+            &snapshots,
+            &tag_icons,
+        )
+    })
+}
+
+async fn render_png(
+    job: Option<impl FnOnce() -> Result<Vec<u8>> + Send + 'static>,
 ) -> Option<Vec<u8>> {
-    let (previous, session_type, timestamp) = entry.render_data.previous_stats.get(period_key)?;
-    G::render_session(
-        &entry.render_data.current_stats,
-        previous,
-        session_type.clone(),
-        *timestamp,
-        mode,
-        entry.render_data.skin.as_ref(),
-        &entry.render_data.snapshots,
-        &entry.render_data.tag_icons,
-    )
-    .ok()
+    render_blocking(job?).await.ok()
 }
 
 fn build_session_components<G: GameStats>(
@@ -963,103 +976,115 @@ fn build_confirm_delete_components<G: GameStats>(
     ))]
 }
 
-fn resolve_period_switch<G: GameStats>(
+async fn resolve_period_switch<G: GameStats>(
     data: &Data,
     cache_key: &str,
     period_key: &str,
     user_id: u64,
 ) -> SwitchResult {
-    let mut cache = G::session_cache(data).lock().unwrap();
-    let Some(entry) = cache.get_mut(cache_key) else {
-        return SwitchResult::Expired;
-    };
+    let (job, components) = {
+        let mut cache = G::session_cache(data).lock().unwrap();
+        let Some(entry) = cache.get_mut(cache_key) else {
+            return SwitchResult::Expired;
+        };
 
-    if entry.last_interaction.elapsed().as_secs() > CACHE_TTL_SECS {
-        cache.remove(cache_key);
-        return SwitchResult::Expired;
-    }
-
-    if entry.sender_id != user_id {
-        let is_restricted = period_key.strip_prefix("preset:").is_some_and(|pk| {
-            entry
-                .auto_presets
-                .iter()
-                .any(|p| p.key == pk && p.restricted)
-        });
-        if is_restricted {
+        if entry.last_interaction.elapsed().as_secs() > CACHE_TTL_SECS {
+            cache.remove(cache_key);
             return SwitchResult::Expired;
         }
-        return match render_selected_png::<G>(entry, period_key, &entry.current_mode.clone()) {
-            Some(png) => SwitchResult::Ephemeral(png),
-            None => SwitchResult::Expired,
-        };
-    }
 
-    let mode = entry.current_mode.clone();
-    let png = match render_selected_png::<G>(entry, period_key, &mode) {
-        Some(png) => png,
-        None => return SwitchResult::Expired,
+        if entry.sender_id != user_id {
+            let is_restricted = period_key.strip_prefix("preset:").is_some_and(|pk| {
+                entry
+                    .auto_presets
+                    .iter()
+                    .any(|p| p.key == pk && p.restricted)
+            });
+            if is_restricted {
+                return SwitchResult::Expired;
+            }
+            let Some(job) = session_job(entry, period_key, &entry.current_mode) else {
+                return SwitchResult::Expired;
+            };
+            (job, None)
+        } else {
+            let Some(job) = session_job(entry, period_key, &entry.current_mode) else {
+                return SwitchResult::Expired;
+            };
+            entry.current_period = period_key.to_string();
+            entry.last_interaction = Instant::now();
+
+            let components = build_session_components::<G>(
+                cache_key,
+                &entry.uuid,
+                &entry.current_period,
+                &entry.current_mode,
+                &entry.render_data.current_stats,
+                &entry.descriptions,
+                &entry.markers,
+                &entry.auto_presets,
+                entry.is_owner,
+            );
+            (job, Some(components))
+        }
     };
-    entry.current_period = period_key.to_string();
-    entry.last_interaction = Instant::now();
 
-    let components = build_session_components::<G>(
-        cache_key,
-        &entry.uuid,
-        &entry.current_period,
-        &entry.current_mode,
-        &entry.render_data.current_stats,
-        &entry.descriptions,
-        &entry.markers,
-        &entry.auto_presets,
-        entry.is_owner,
-    );
-    SwitchResult::Ok(png, components)
+    switch_result(job, components).await
 }
 
-fn resolve_mode_switch<G: GameStats>(
+async fn resolve_mode_switch<G: GameStats>(
     data: &Data,
     cache_key: &str,
     mode: G::ModeSelection,
     user_id: u64,
 ) -> SwitchResult {
-    let mut cache = G::session_cache(data).lock().unwrap();
-    let Some(entry) = cache.get_mut(cache_key) else {
-        return SwitchResult::Expired;
-    };
-
-    if entry.last_interaction.elapsed().as_secs() > CACHE_TTL_SECS {
-        cache.remove(cache_key);
-        return SwitchResult::Expired;
-    }
-
-    if entry.sender_id != user_id {
-        return match render_selected_png::<G>(entry, &entry.current_period.clone(), &mode) {
-            Some(png) => SwitchResult::Ephemeral(png),
-            None => SwitchResult::Expired,
+    let (job, components) = {
+        let mut cache = G::session_cache(data).lock().unwrap();
+        let Some(entry) = cache.get_mut(cache_key) else {
+            return SwitchResult::Expired;
         };
-    }
 
-    let period = entry.current_period.clone();
-    let png = match render_selected_png::<G>(entry, &period, &mode) {
-        Some(png) => png,
-        None => return SwitchResult::Expired,
+        if entry.last_interaction.elapsed().as_secs() > CACHE_TTL_SECS {
+            cache.remove(cache_key);
+            return SwitchResult::Expired;
+        }
+
+        let Some(job) = session_job(entry, &entry.current_period, &mode) else {
+            return SwitchResult::Expired;
+        };
+        if entry.sender_id != user_id {
+            (job, None)
+        } else {
+            entry.current_mode = mode;
+            entry.last_interaction = Instant::now();
+
+            let components = build_session_components::<G>(
+                cache_key,
+                &entry.uuid,
+                &entry.current_period,
+                &entry.current_mode,
+                &entry.render_data.current_stats,
+                &entry.descriptions,
+                &entry.markers,
+                &entry.auto_presets,
+                entry.is_owner,
+            );
+            (job, Some(components))
+        }
     };
-    entry.current_mode = mode;
-    entry.last_interaction = Instant::now();
 
-    let components = build_session_components::<G>(
-        cache_key,
-        &entry.uuid,
-        &entry.current_period,
-        &entry.current_mode,
-        &entry.render_data.current_stats,
-        &entry.descriptions,
-        &entry.markers,
-        &entry.auto_presets,
-        entry.is_owner,
-    );
-    SwitchResult::Ok(png, components)
+    switch_result(job, components).await
+}
+
+async fn switch_result(
+    job: impl FnOnce() -> Result<Vec<u8>> + Send + 'static,
+    components: Option<Vec<CreateComponent<'static>>>,
+) -> SwitchResult {
+    match (render_blocking(job).await, components) {
+        (Ok(png), Some(components)) => SwitchResult::Ok(png, components),
+        (Ok(png), None) => SwitchResult::Ephemeral(png),
+        (Err(_), _) => SwitchResult::Expired,
+    }
 }
 
 async fn precompute_session<G: GameStats>(
@@ -1084,13 +1109,10 @@ async fn precompute_session<G: GameStats>(
         .ok_or_else(|| StatsError::NoStats(username.clone()))?;
 
     let cache_repo = CacheRepository::new(data.db.pool());
-    let (session_snapshots, markers, auto_presets, ws_snapshots) = {
-        let (s, m, a) = fetch_snapshots::<G>(data, &uuid, discord_id, &current_stats).await;
-        let ws = cache_repo
-            .get_all_snapshots_mapped(&uuid, G::extract_winstreak_snapshot)
-            .await;
-        (s, m, a, ws)
-    };
+    let ((session_snapshots, markers, auto_presets), ws_snapshots) = tokio::join!(
+        fetch_snapshots::<G>(data, &uuid, discord_id, &current_stats),
+        cache_repo.get_all_snapshots_mapped(&uuid, G::extract_winstreak_snapshot)
+    );
 
     let tags = extract_tag_icons(&resp.tags);
     let default_mode = G::default_mode(&current_stats);
@@ -1116,9 +1138,9 @@ async fn precompute_session<G: GameStats>(
         render_data: SessionRenderData {
             current_stats,
             previous_stats,
-            skin: skin_image,
+            skin: skin_image.map(Arc::new),
             tag_icons: tags,
-            snapshots: ws_snapshots.unwrap_or_default(),
+            snapshots: Arc::new(ws_snapshots.unwrap_or_default()),
             username,
             guild_info,
         },

@@ -57,5 +57,3 @@ export function legacyRuns(text: string, base = palette.f): Run[] {
   }
   return runs;
 }
-
-export const stripLegacy = (text: string) => text.replace(/§./g, "");

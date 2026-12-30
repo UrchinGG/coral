@@ -6,6 +6,8 @@ export interface CursorPage<T> {
   items: T[];
   next_cursor: string | null;
   labels: Labels;
+  /** Shown under the list in place of the empty text, such as how far a search got. */
+  note?: string;
 }
 
 type Fetcher<T> = (cursor: string | null) => Promise<CursorPage<T>>;
@@ -40,7 +42,7 @@ export function pager<T>(
       list.append(...page.items.map((item) => render(item, page.labels)));
       cursor = page.next_cursor;
       more.hidden = cursor === null;
-      status.textContent = list.children.length ? "" : empty;
+      status.textContent = page.note ?? (list.children.length ? "" : empty);
     } catch (error) {
       status.textContent = "";
       status.append(problem((error as Error).message, next));

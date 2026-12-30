@@ -105,7 +105,10 @@ impl Leaderboard {
                        AND NOT (r.status IN ('accepted', 'rejected') AND EXISTS (
                            SELECT 1 FROM review_vote s
                            WHERE s.review_id = v.review_id AND s.voter_id = v.voter_id
-                             AND s.disposition = 'active' AND s.kind IN ('accept', 'reject')))
+                             AND s.disposition = 'active' AND s.kind IN ('accept', 'reject')
+                             AND (COALESCE(s.first_kind, s.kind) = s.kind
+                                  OR s.kind <> CASE r.status WHEN 'accepted' THEN 'accept'
+                                                             ELSE 'reject' END)))
                      GROUP BY v.voter_id
                  ) cast_votes
                  WHERE $1::timestamptz IS NOT NULL
@@ -405,12 +408,15 @@ mod tests {
         .await
         .unwrap();
         let votes = [
-            ("accepted", "accept", "active"),
-            ("open", "accept", "active"),
-            ("accepted", "revise", "active"),
-            ("open", "reject", "voided"),
+            ("accepted", "accept", "active", None),
+            ("open", "accept", "active", None),
+            ("accepted", "revise", "active", None),
+            ("open", "reject", "voided", None),
+            // A switch to the winning side is in neither counter; one to the losing side is.
+            ("accepted", "accept", "active", Some("reject")),
+            ("accepted", "reject", "active", Some("accept")),
         ];
-        for (i, (status, kind, disposition)) in votes.into_iter().enumerate() {
+        for (i, (status, kind, disposition, first)) in votes.into_iter().enumerate() {
             let (review_id,): (i64,) = sqlx::query_as(
                 "INSERT INTO review (player_uuid, submitter_id, status)
                  VALUES ($1, 1, $2) RETURNING id",
@@ -421,13 +427,15 @@ mod tests {
             .await
             .unwrap();
             sqlx::query(
-                "INSERT INTO review_vote (review_id, voter_id, revision, kind, reason, disposition)
-                 VALUES ($1, $2, 1, $3, CASE WHEN $3 = 'revise' THEN 'r' END, $4)",
+                "INSERT INTO review_vote
+                     (review_id, voter_id, revision, kind, reason, disposition, first_kind)
+                 VALUES ($1, $2, 1, $3, CASE WHEN $3 = 'revise' THEN 'r' END, $4, $5)",
             )
             .bind(review_id)
             .bind(voter)
             .bind(kind)
             .bind(disposition)
+            .bind(first)
             .execute(&pool)
             .await
             .unwrap();
@@ -443,8 +451,8 @@ mod tests {
                 .map(|row| row.total)
         };
 
-        assert_eq!(total(None).await, Some(14));
-        assert_eq!(total(Some(Utc::now() - Duration::days(7))).await, Some(3));
+        assert_eq!(total(None).await, Some(15));
+        assert_eq!(total(Some(Utc::now() - Duration::days(7))).await, Some(5));
     }
 
     #[test]

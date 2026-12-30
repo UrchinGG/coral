@@ -20,7 +20,8 @@
     "build:admin": "astro check --root sites/admin && astro build --root sites/admin"
   },
   "dependencies": {
-    "astro": "^7.4.2"
+    "astro": "^7.4.2",
+    "mediabunny": "^1.66.8"
   },
   "devDependencies": {
     "@astrojs/check": "^0.9.12",

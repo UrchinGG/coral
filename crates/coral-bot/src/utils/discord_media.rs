@@ -4,6 +4,7 @@ use serenity::http::{LightMethod, Request, Route};
 
 const MEDIA_GALLERY: u64 = 12;
 const THUMBNAIL: u64 = 11;
+const COLLAPSIBLE: u64 = 24;
 const LOADING_FAILED: u64 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +82,17 @@ fn collect_media(component: &Value, found: &mut Vec<MessageMedia>) -> Result<(),
                 component.get("media").unwrap_or(&Value::Null),
                 false,
             )?);
+        }
+        Some(COLLAPSIBLE) => {
+            for item in component
+                .get("items")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                // A folded item has no type of its own, only components.
+                collect_media(item, found)?;
+            }
         }
         _ => {}
     }
@@ -163,6 +175,21 @@ mod tests {
         assert_eq!(ids, vec![7, 8, 9]);
         assert_eq!(media[1].filename, "Hexze_1.mp4");
         assert!(!media[0].in_gallery && media[1].in_gallery);
+    }
+
+    #[test]
+    fn reads_media_inside_folded_items() {
+        let components = json!([{"type": 17, "components": [{"type": 24, "items": [
+            {"label": "Evidence", "components": [
+                {"type": 10, "content": "x"},
+                {"type": 12, "items": [{"media": {
+                    "url": "https://cdn.discordapp.com/attachments/1/8/Hexze_1.mp4"}}]}
+            ]},
+            {"label": "Votes", "components": [{"type": 10, "content": "y"}]}
+        ]}]}]);
+        let media = media_from_components(&components).unwrap();
+        assert_eq!(media.len(), 1);
+        assert!(media[0].in_gallery && media[0].filename == "Hexze_1.mp4");
     }
 
     #[test]

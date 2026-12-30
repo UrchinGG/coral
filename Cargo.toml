@@ -10,7 +10,6 @@ members = [
     "crates/coral-api",
     "crates/coral-bot",
     "crates/coral-admin",
-    "crates/migration",
     "crates/mc-verify",
     "crates/mc-proto",
     "crates/starfish-crypto",
@@ -23,7 +22,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 authors = ["Aiden"]
-license = "MIT"
+license = "AGPL-3.0-only"
 
 [workspace.dependencies]
 # Async runtime
@@ -35,22 +34,22 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 # HTTP client
-reqwest = { version = "0.12", features = ["json"] }
+reqwest = { version = "0.12", features = ["json", "stream"] }
 
 # Web framework
 axum = { version = "0.8", features = ["macros"] }
 tower = "0.5"
-tower-http = { version = "0.6", features = ["cors", "trace"] }
+tower-http = { version = "0.6", features = ["catch-panic", "cors", "timeout", "trace"] }
 
 # OpenAPI documentation
-utoipa = { version = "5", features = ["axum_extras"] }
-utoipa-axum = "0.2"
+utoipa = { version = "5", features = ["axum_extras", "preserve_path_order"] }
 
 # Database
 sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "json", "chrono", "uuid", "migrate"] }
 
 # Discord
-serenity = { git = "https://github.com/serenity-rs/serenity.git", branch = "next", features = ["gateway", "model", "cache", "framework", "builder", "http", "unstable"] }
+# Our serenity plus Collapsible and Overflow Menu. Go back to upstream once serenity-rs/serenity#3666 is released.
+serenity = { git = "https://github.com/UrchinGG/serenity.git", rev = "9ef1a2dac75047ffe02c19f447007c4e8f4f33f9", features = ["gateway", "model", "cache", "framework", "builder", "http", "unstable"] }
 
 # Image rendering
 image = "0.25"
@@ -69,9 +68,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 dotenvy = "0.15"
 
-# MongoDB (for migration only)
-mongodb = "3"
-
 # Internal crates
 hypixel = { path = "crates/hypixel" }
 blacklist = { path = "crates/blacklist" }
@@ -89,12 +85,14 @@ hex = "0.4"
 base64 = "0.22"
 
 # Minecraft protocol (mc-proto)
-bytes = "1"
 rand = "0.8"
-flate2 = "1.0"
 aes = "0.8"
 rsa = "0.9"
 sha1 = "0.10"
+
+# Panics keep file and line, but debuggers cannot show variables. Builds and links much faster.
+[profile.dev]
+debug = "line-tables-only"
 
 # Optimize rendering pipeline in debug builds
 [profile.dev.package.image]
@@ -105,3 +103,10 @@ opt-level = 3
 
 [profile.dev.package.render]
 opt-level = 3
+
+# Rebuild only what changed in release images. Rendering keeps full optimisation.
+[profile.release]
+incremental = true
+
+[profile.release.package.render]
+incremental = false

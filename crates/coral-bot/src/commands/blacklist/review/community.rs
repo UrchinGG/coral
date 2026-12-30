@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use anyhow::{Result, anyhow};
 use serenity::all::*;
 
@@ -9,9 +7,10 @@ use database::{
     ReviewRepository, ReviewStatus,
 };
 
-use super::render::{self, MediaUrls, PostState};
+use super::posted::{match_media, media_urls};
+use super::render::{self, PostState};
 use super::vote::bounce;
-use super::{ALLOWED_MEDIA_EXTENSIONS, EVIDENCE_VOTES_NEEDED, MAX_MEDIA, face_filename, load_live};
+use super::{ALLOWED_MEDIA_EXTENSIONS, EVIDENCE_VOTES_NEEDED, MAX_MEDIA, load_live};
 use crate::framework::Data;
 use crate::utils::discord_media::message_media;
 use crate::utils::text;
@@ -390,7 +389,8 @@ async fn attach_to_post(
     review_id: i64,
     downloads: &[Download],
 ) -> Result<()> {
-    let Some(loaded) = load_live(ctx, data, review_id).await? else {
+    let _updating = super::post::lock(review_id).await;
+    let Some(mut loaded) = load_live(ctx, data, review_id).await? else {
         anyhow::bail!("review has no live revision");
     };
     let thread_id = loaded
@@ -401,33 +401,20 @@ async fn attach_to_post(
     let channel_id = GenericChannelId::new(thread_id as u64);
     let message_id = MessageId::new(thread_id as u64);
     let existing = message_media(&ctx.http, channel_id, message_id).await?;
-    let by_attachment: HashMap<u64, String> = existing
-        .iter()
-        .map(|m| (m.attachment_id.get(), m.url.clone()))
-        .collect();
-    let urls = MediaUrls {
-        evidence: loaded
-            .evidence
-            .iter()
-            .filter_map(|e| Some((e.id, by_attachment.get(&(e.attachment_id? as u64))?.clone())))
-            .collect(),
-        face: existing
-            .iter()
-            .find(|m| !m.in_gallery && m.filename == face_filename(&loaded.review.player_uuid))
-            .map(|m| m.url.clone()),
-    };
+    let uploading: Vec<&str> = downloads.iter().map(|d| d.filename.as_str()).collect();
+    let matched = match_media(&loaded.evidence, &existing, &uploading);
+    let urls = media_urls(&matched, &existing, &loaded.review.player_uuid);
+    loaded.evidence.retain(|e| !matched.absent.contains(&e.id));
     let votes = repo.active_votes(review_id).await?;
     let components = render::public_post(
         &loaded,
         &PostState {
-            tally: repo.tally(review_id).await?,
             revise_supporters: repo.revise_supporters(review_id).await?,
             votes: &votes,
             paused: repo.edit_session(review_id).await?.is_some(),
             edited_at: (repo.revision_count(review_id).await? > 1)
                 .then_some(loaded.revision.published_at)
                 .flatten(),
-            rules: crate::utils::standing::rules(data).await?,
         },
         &urls,
     );
@@ -442,17 +429,18 @@ async fn attach_to_post(
     for upload in &uploads {
         attachments = attachments.add(upload.clone());
     }
-    ctx.http
-        .edit_message(
-            channel_id,
-            message_id,
-            &EditMessage::new()
-                .flags(MessageFlags::IS_COMPONENTS_V2)
-                .components(components)
-                .attachments(attachments),
-            uploads,
-        )
-        .await?;
+    let posted = super::post::edit_message(
+        ctx,
+        &loaded.review,
+        thread_id,
+        &EditMessage::new()
+            .flags(MessageFlags::IS_COMPONENTS_V2)
+            .components(components)
+            .attachments(attachments),
+        uploads,
+    )
+    .await?;
+    anyhow::ensure!(posted, "the review closed before the media was added");
     let media = message_media(&ctx.http, channel_id, message_id).await?;
     let refs: Vec<(String, i64)> = downloads
         .iter()

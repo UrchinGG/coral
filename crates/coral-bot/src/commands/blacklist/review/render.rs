@@ -7,22 +7,28 @@ use chrono::{DateTime, Utc};
 use serenity::all::*;
 
 use database::{
-    ConfirmState, Evidence, EvidenceKind, PromptTally, ReviewRules, ReviewStatus, RevisionRequest,
-    Tally, Vote, VoteKind,
+    ConfirmState, Evidence, EvidenceKind, PromptTally, Review, ReviewStatus, RevisionRequest, Vote,
+    VoteKind,
 };
 
 use super::super::channel::{format_ign, format_tag_block};
-use super::super::evidence_post::render::{replay_block, replay_label, watch_row};
+use super::super::evidence_post::render::{replay_block, replay_label, watch_section};
 use super::community::{ADD, DISMISS};
 use super::{
-    EVIDENCE_VOTES_NEEDED, Loaded, REVIEW_TAGS, REVISION_VOTES_NEEDED, custom_id, custom_id_with,
-    face_filename, media_label,
+    EVIDENCE_VOTES_NEEDED, Loaded, REVISION_VOTES_NEEDED, custom_id, custom_id_with, face_filename,
+    media_label,
 };
-use crate::utils::{format_uuid_dashed, sanitize_reason, separator, text};
+use crate::utils::{
+    collapsible, format_uuid_dashed, item_row, item_text, sanitize_reason, separator, text,
+};
 
 pub const ANONYMITY_NOTE: &str =
     "Be aware that users may still be able to determine who made this report with the replay.";
 const MAX_LISTED_REQUESTS: usize = 4;
+/// Keeps the evidence editor under Discord's limit of 40 components.
+const PIECES_PER_PAGE: usize = 5;
+const MAX_DESCRIPTION_CHARS: usize = 100;
+const VIDEO_EXTENSIONS: &[&str] = &["mp4", "webm", "mov"];
 const EVIDENCE_QUESTION: &str = "Add this to the review's evidence?";
 
 pub enum ConsoleMode {
@@ -30,7 +36,7 @@ pub enum ConsoleMode {
         expires_at: DateTime<Utc>,
     },
     Edit {
-        save_clears_votes: bool,
+        expires_at: DateTime<Utc>,
         can_withdraw: bool,
     },
 }
@@ -69,6 +75,7 @@ pub fn console(
     }
     parts.push(tag_card(
         loaded,
+        None,
         &format!("attachment://{}", face_filename(&loaded.review.player_uuid)),
     ));
     parts.push(CreateContainerComponent::ActionRow(
@@ -127,16 +134,15 @@ fn console_actions(
             )),
         ],
         ConsoleMode::Edit {
-            save_clears_votes,
+            expires_at,
             can_withdraw,
-            ..
         } => {
-            let mut parts = Vec::new();
-            if *save_clears_votes {
-                parts.push(text(
-                    "-# Saving will clear accept votes so that reviewers read what changed.",
-                ));
-            }
+            let mut parts = vec![text(format!(
+                "-# Saving will clear any accept votes so that reviewers read what changed. \
+                 Voting is paused until you finish. This edit is cancelled <t:{}:R> if left \
+                 untouched.",
+                expires_at.timestamp()
+            ))];
             parts.push(CreateContainerComponent::ActionRow(
                 CreateActionRow::buttons(vec![
                     CreateButton::new(custom_id("save", review_id))
@@ -167,100 +173,161 @@ fn console_actions(
     }
 }
 
-pub fn evidence_manager(loaded: &Loaded, selected: Option<i64>) -> Vec<CreateComponent<'static>> {
+/// `previews` holds a link for each file that can be shown.
+pub fn evidence_manager(
+    loaded: &Loaded,
+    page: usize,
+    previews: &HashMap<i64, String>,
+    notice: Option<&str>,
+) -> Vec<CreateComponent<'static>> {
     let review_id = loaded.review.id;
-    let mut parts = vec![text(format!("## {EMOTE_TAG} Edit `{}`", loaded.username))];
-    let current = selected
-        .and_then(|id| loaded.evidence.iter().find(|e| e.id == id))
-        .or_else(|| loaded.evidence.first());
-
-    if let Some(piece) = current {
-        parts.push(separator());
-        parts.push(text(format!(
-            "**{}**\n{}",
-            piece_label(&loaded.evidence, piece),
-            piece_line(piece)
-        )));
-        if loaded.evidence.len() > 1 {
-            let options: Vec<CreateSelectMenuOption> = loaded
-                .evidence
-                .iter()
-                .filter(|e| e.id != piece.id)
-                .map(|e| {
-                    CreateSelectMenuOption::new(piece_label(&loaded.evidence, e), e.id.to_string())
-                })
-                .collect();
-            parts.push(CreateContainerComponent::ActionRow(
-                CreateActionRow::SelectMenu(
-                    CreateSelectMenu::new(
-                        custom_id("evsel", review_id),
-                        CreateSelectMenuKind::String {
-                            options: options.into(),
-                        },
-                    )
-                    .placeholder("View another piece..."),
-                ),
-            ));
-        }
-        let edit_button = match piece.kind {
-            EvidenceKind::Replay => {
-                CreateButton::new(custom_id_with("evreplay", review_id, piece.id))
-                    .label("Edit Replay")
-            }
-            EvidenceKind::Media => {
-                CreateButton::new(custom_id_with("evnote", review_id, piece.id)).label("Edit Note")
-            }
-        };
-        parts.push(CreateContainerComponent::ActionRow(
-            CreateActionRow::buttons(vec![
-                edit_button.style(ButtonStyle::Secondary),
-                CreateButton::new(custom_id_with("evdel", review_id, piece.id))
-                    .label("Remove Evidence")
-                    .style(ButtonStyle::Danger),
-            ]),
-        ));
+    let pages = last_page(loaded) + 1;
+    let page = page.min(pages - 1);
+    let mut heading = format!("## {EMOTE_TAG} Edit `{}`", loaded.username);
+    if pages > 1 {
+        heading.push_str(&format!("\n-# Evidence page {} of {pages}", page + 1));
     }
-
-    parts.push(separator());
-    let type_options: Vec<CreateSelectMenuOption> = blacklist::all()
+    let tag = format_tag_block(
+        &loaded.revision.tag_type,
+        &sanitize_reason(&loaded.revision.reason),
+        "",
+        None,
+        None,
+        false,
+    );
+    let mut parts = vec![
+        text(heading),
+        CreateContainerComponent::Section(CreateSection::new(
+            vec![CreateSectionComponent::TextDisplay(CreateTextDisplay::new(
+                tag,
+            ))],
+            CreateSectionAccessory::Button(
+                CreateButton::new(custom_id("reason", review_id))
+                    .label("Edit Type or Reason")
+                    .style(ButtonStyle::Secondary),
+            ),
+        )),
+    ];
+    if let Some(notice) = notice {
+        parts.push(text(format!("-# {notice}")));
+    }
+    let items: Vec<CreateCollapsibleItem> = evidence_page(loaded, page)
         .iter()
-        .filter(|def| REVIEW_TAGS.contains(&def.name))
-        .map(|def| {
-            CreateSelectMenuOption::new(def.display_name, def.name)
-                .default_selection(def.name == loaded.revision.tag_type)
+        .map(|piece| {
+            piece_item(
+                review_id,
+                piece_label(&loaded.evidence, piece),
+                piece,
+                previews,
+            )
         })
         .collect();
+    if !items.is_empty() {
+        parts.push(collapsible(items));
+    }
+    let mut buttons = Vec::new();
+    if pages > 1 {
+        // Only one of the two can be disabled, so their IDs never match.
+        let turn = |label: &'static str, to: Option<usize>| {
+            CreateButton::new(custom_id_with(
+                "manage",
+                review_id,
+                to.unwrap_or(page) as i64,
+            ))
+            .label(label)
+            .style(ButtonStyle::Secondary)
+            .disabled(to.is_none())
+        };
+        buttons.push(turn("Previous", page.checked_sub(1)));
+        buttons.push(turn("Next", (page + 1 < pages).then_some(page + 1)));
+    }
+    buttons.push(
+        CreateButton::new(custom_id("done", review_id))
+            .label("Done")
+            .style(ButtonStyle::Primary),
+    );
     parts.push(CreateContainerComponent::ActionRow(
-        CreateActionRow::SelectMenu(
-            CreateSelectMenu::new(
-                custom_id("type", review_id),
-                CreateSelectMenuKind::String {
-                    options: type_options.into(),
-                },
-            )
-            .placeholder("Change tag type"),
-        ),
-    ));
-    parts.push(CreateContainerComponent::ActionRow(
-        CreateActionRow::buttons(vec![
-            CreateButton::new(custom_id("reason", review_id))
-                .label("Edit Reason")
-                .style(ButtonStyle::Secondary),
-            CreateButton::new(custom_id("done", review_id))
-                .label("Done")
-                .style(ButtonStyle::Primary),
-        ]),
+        CreateActionRow::buttons(buttons),
     ));
     vec![CreateComponent::Container(CreateContainer::new(parts))]
 }
 
+pub fn evidence_page(loaded: &Loaded, page: usize) -> &[Evidence] {
+    loaded
+        .evidence
+        .chunks(PIECES_PER_PAGE)
+        .nth(page)
+        .unwrap_or_default()
+}
+
+pub fn last_page(loaded: &Loaded) -> usize {
+    loaded.evidence.len().saturating_sub(1) / PIECES_PER_PAGE
+}
+
+/// The page a piece is on, for going back to it after a change.
+pub fn page_of(loaded: &Loaded, piece_id: i64) -> usize {
+    loaded
+        .evidence
+        .iter()
+        .position(|e| e.id == piece_id)
+        .map_or(0, |index| index / PIECES_PER_PAGE)
+}
+
+fn piece_item(
+    review_id: i64,
+    label: String,
+    piece: &Evidence,
+    previews: &HashMap<i64, String>,
+) -> CreateCollapsibleItem<'static> {
+    let (body, edit) = match piece.kind {
+        EvidenceKind::Replay => (
+            replay_block(
+                &replay_command(piece),
+                piece.note.as_deref(),
+                marked_timestamps(piece),
+            ),
+            CreateButton::new(custom_id_with("evreplay", review_id, piece.id)).label("Edit Replay"),
+        ),
+        EvidenceKind::Media => {
+            let name = piece.filename.as_deref().map(media_label);
+            let mut body = format!("`{}`", name.unwrap_or_default());
+            if let Some(note) = &piece.note {
+                body.push_str(&format!("\n> {}", sanitize_reason(note)));
+            }
+            (
+                body,
+                CreateButton::new(custom_id_with("evnote", review_id, piece.id)).label("Edit Note"),
+            )
+        }
+    };
+    let mut parts = vec![item_text(body)];
+    if let Some(url) = previews.get(&piece.id) {
+        parts.push(CreateCollapsibleItemComponent::MediaGallery(
+            CreateMediaGallery::new(vec![CreateMediaGalleryItem::new(
+                CreateUnfurledMediaItem::new(url.clone()),
+            )]),
+        ));
+    }
+    parts.push(item_row(CreateActionRow::buttons(vec![
+        edit.style(ButtonStyle::Secondary),
+        CreateButton::new(custom_id_with("evdel", review_id, piece.id))
+            .label("Remove")
+            .style(ButtonStyle::Danger),
+    ])));
+    let item = CreateCollapsibleItem::new(label, parts);
+    match piece.note.as_deref().map(str::trim) {
+        Some(note) if !note.is_empty() => {
+            item.description(note.chars().take(MAX_DESCRIPTION_CHARS).collect::<String>())
+        }
+        _ => item,
+    }
+}
+
 pub struct PostState<'a> {
-    pub tally: Tally,
     pub revise_supporters: i64,
     pub votes: &'a [Vote],
     pub paused: bool,
     pub edited_at: Option<DateTime<Utc>>,
-    pub rules: ReviewRules,
 }
 
 pub fn public_post(
@@ -273,32 +340,53 @@ pub fn public_post(
         .face
         .clone()
         .unwrap_or_else(|| format!("attachment://{}", face_filename(&review.player_uuid)));
-    let mut parts = vec![
-        text(format!("## {EMOTE_TAG} Tag Review")),
-        separator(),
-        text(format_ign(&loaded.username, review.player)),
-    ];
-    if let Some(gallery) = media_gallery(&loaded.evidence, urls) {
-        parts.push(gallery);
+    let open = review.status == ReviewStatus::Open;
+    let mut folded = false;
+    let ign = format_ign(&loaded.username, review.player);
+    let mut parts = vec![text(format!("## {EMOTE_TAG} Tag Review")), separator()];
+    if open {
+        parts.push(text(ign));
+        parts.extend(
+            media_gallery(&loaded.evidence, urls).map(CreateContainerComponent::MediaGallery),
+        );
+        parts.extend(
+            replay_rows(&loaded.evidence, &review.player_uuid)
+                .into_iter()
+                .map(CreateContainerComponent::Section),
+        );
+        parts.push(tag_card(loaded, None, &face));
+    } else {
+        parts.push(tag_card(loaded, Some(&ign), &face));
     }
-    parts.extend(replay_rows(&loaded.evidence, &review.player_uuid));
-    parts.push(tag_card(loaded, &face));
     if let Some(at) = state.edited_at {
         parts.push(text(format!("-# Edited <t:{}:R>", at.timestamp())));
     }
     parts.push(separator());
 
-    if review.status == ReviewStatus::Open {
+    if open {
         parts.extend(vote_sections(review.id, state));
     } else {
         parts.push(text(outcome_text(loaded, state.votes)));
+        let items: Vec<CreateCollapsibleItem> =
+            [evidence_item(loaded, urls), votes_item(review, state.votes)]
+                .into_iter()
+                .flatten()
+                .collect();
+        folded = !items.is_empty();
+        if folded {
+            parts.push(collapsible(items));
+        }
     }
+    // A folded list draws its own line below, so the next part only needs one without it.
     if review.confirm == Some(ConfirmState::Pending) {
-        parts.push(separator());
+        if !folded {
+            parts.push(separator());
+        }
         parts.extend(confirm_section(review.id));
+        parts.push(separator());
+    } else if !folded {
+        parts.push(separator());
     }
-
-    parts.push(separator());
     let submitted = if review.hide_username {
         "-# Tag submitted anonymously".to_string()
     } else {
@@ -336,37 +424,19 @@ fn confirm_line(state: ConfirmState) -> Option<String> {
 }
 
 fn vote_sections(review_id: i64, state: &PostState) -> Vec<CreateContainerComponent<'static>> {
-    let tally = state.tally;
-    let contested = tally.accept > 0 && tally.reject > 0;
     let revise_emote = lookup_tag("replays_needed").map_or("", |d| d.emote);
-    let accept_heading = if contested {
-        format!("### {EMOTE_EVIDENCE} Accept [{}]", tally.accept)
-    } else {
-        format!(
-            "### {EMOTE_EVIDENCE} Accept [{}/{}]",
-            tally.accept, state.rules.accept_threshold
-        )
-    };
-    let reject_heading = if contested {
-        format!("### {EMOTE_NO_EVIDENCE} Reject [{}]", tally.reject)
-    } else {
-        format!(
-            "### {EMOTE_NO_EVIDENCE} Reject [{}/{}]",
-            tally.reject, state.rules.reject_threshold
-        )
-    };
     let revise_heading = format!("### {revise_emote} Revise [{}]", state.revise_supporters);
 
     let mut parts = vec![
         vote_section(
-            accept_heading,
+            format!("### {EMOTE_EVIDENCE} Accept"),
             custom_id("accept", review_id),
             "Accept",
             ButtonStyle::Success,
             state.paused,
         ),
         vote_section(
-            reject_heading,
+            format!("### {EMOTE_NO_EVIDENCE} Reject"),
             custom_id("reject", review_id),
             "Reject",
             ButtonStyle::Danger,
@@ -381,15 +451,11 @@ fn vote_sections(review_id: i64, state: &PostState) -> Vec<CreateContainerCompon
         ),
     ];
     let status = if state.paused {
-        Some("Voting is paused while the submitter is editing.")
-    } else if contested {
-        Some("Votes disagree, so a staff member must resolve this.")
+        "Voting is paused while the submitter is editing."
     } else {
-        None
+        "Votes stay hidden until the review is resolved. Only your first vote earns credit."
     };
-    if let Some(status) = status {
-        parts.push(text(format!("-# {status}")));
-    }
+    parts.push(text(format!("-# {status}")));
     parts.push(CreateContainerComponent::ActionRow(
         CreateActionRow::buttons(vec![
             CreateButton::new(custom_id("editpost", review_id))
@@ -530,29 +596,27 @@ fn vote_section(
     ))
 }
 
+fn voters(votes: &[Vote], kind: VoteKind) -> Vec<String> {
+    votes
+        .iter()
+        .filter(|v| v.kind == kind)
+        .map(|v| format!("<@{}>", v.voter_id))
+        .collect()
+}
+
+fn counted(count: usize, noun: &str) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some(format!("1 {noun}")),
+        n => Some(format!("{n} {noun}s")),
+    }
+}
+
 fn outcome_text(loaded: &Loaded, votes: &[Vote]) -> String {
     let review = &loaded.review;
-    let voters = |kind: VoteKind| -> Vec<String> {
-        votes
-            .iter()
-            .filter(|v| v.kind == kind)
-            .map(|v| format!("<@{}>", v.voter_id))
-            .collect()
-    };
-    let resolved_by = review
-        .staff_resolved
-        .then_some(review.resolved_by)
-        .flatten()
-        .map(|id| format!("Resolved by <@{id}>."));
     match review.status {
-        ReviewStatus::Accepted => format!(
-            "### {EMOTE_EVIDENCE} Approved\n-# {}",
-            outcome_line(resolved_by, "Accepted by", voters(VoteKind::Accept))
-        ),
-        ReviewStatus::Rejected => format!(
-            "### {EMOTE_NO_EVIDENCE} Rejected\n-# {}",
-            outcome_line(resolved_by, "Rejected by", voters(VoteKind::Reject))
-        ),
+        ReviewStatus::Accepted => outcome(review, votes, &format!("{EMOTE_EVIDENCE} Approved")),
+        ReviewStatus::Rejected => outcome(review, votes, &format!("{EMOTE_NO_EVIDENCE} Rejected")),
         ReviewStatus::Voided if review.voided_by == Some(review.submitter_id) => {
             "### Voided\n-# Withdrawn by the submitter.".to_string()
         }
@@ -564,16 +628,92 @@ fn outcome_text(loaded: &Loaded, votes: &[Vote]) -> String {
     }
 }
 
-fn outcome_line(resolved_by: Option<String>, verb: &str, voters: Vec<String>) -> String {
-    let named = (!voters.is_empty()).then(|| format!("{verb} {}.", voters.join(", ")));
-    [resolved_by, named]
-        .into_iter()
+fn outcome(review: &Review, votes: &[Vote], verdict: &str) -> String {
+    let resolved_by = review
+        .staff_resolved
+        .then_some(review.resolved_by)
         .flatten()
-        .collect::<Vec<_>>()
-        .join(" ")
+        .map(|id| format!("Resolved by <@{id}>."));
+    let counts: Vec<String> = [
+        counted(voters(votes, VoteKind::Accept).len(), "accept"),
+        counted(voters(votes, VoteKind::Reject).len(), "reject"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let counts = (!counts.is_empty()).then(|| counts.join(", "));
+    let detail: Vec<String> = [resolved_by, counts].into_iter().flatten().collect();
+    if detail.is_empty() {
+        format!("### {verdict}")
+    } else {
+        format!("### {verdict}\n-# {}", detail.join(" "))
+    }
 }
 
-fn tag_card(loaded: &Loaded, face_url: &str) -> CreateContainerComponent<'static> {
+/// Starts open while staff still have to confirm the tag, since they need the evidence to decide.
+fn evidence_item(loaded: &Loaded, urls: &MediaUrls) -> Option<CreateCollapsibleItem<'static>> {
+    let mut parts: Vec<CreateCollapsibleItemComponent> =
+        replay_rows(&loaded.evidence, &loaded.review.player_uuid)
+            .into_iter()
+            .map(CreateCollapsibleItemComponent::Section)
+            .collect();
+    parts.extend(
+        media_gallery(&loaded.evidence, urls).map(CreateCollapsibleItemComponent::MediaGallery),
+    );
+    let of_kind = |kind| loaded.evidence.iter().filter(move |e| e.kind == kind);
+    let videos = of_kind(EvidenceKind::Media).filter(|e| is_video(e)).count();
+    let summary: Vec<String> = [
+        counted(of_kind(EvidenceKind::Replay).count(), "replay"),
+        counted(of_kind(EvidenceKind::Media).count() - videos, "image"),
+        counted(videos, "video"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!parts.is_empty()).then(|| {
+        CreateCollapsibleItem::new("Evidence", parts)
+            .description(summary.join(", "))
+            .expanded(loaded.review.confirm == Some(ConfirmState::Pending))
+    })
+}
+
+fn votes_item(review: &Review, votes: &[Vote]) -> Option<CreateCollapsibleItem<'static>> {
+    if !matches!(
+        review.status,
+        ReviewStatus::Accepted | ReviewStatus::Rejected
+    ) {
+        return None;
+    }
+    let sides = [
+        ("Accepted by", voters(votes, VoteKind::Accept)),
+        ("Rejected by", voters(votes, VoteKind::Reject)),
+    ];
+    let total = counted(sides.iter().map(|(_, names)| names.len()).sum(), "vote")?;
+    let lines: Vec<String> = sides
+        .iter()
+        .filter(|(_, names)| !names.is_empty())
+        .map(|(verb, names)| format!("**{verb}** {}", names.join(", ")))
+        .collect();
+    Some(CreateCollapsibleItem::new("Votes", vec![item_text(lines.join("\n"))]).description(total))
+}
+
+pub fn is_video(piece: &Evidence) -> bool {
+    piece
+        .filename
+        .as_deref()
+        .and_then(|name| name.rsplit_once('.'))
+        .is_some_and(|(_, extension)| {
+            VIDEO_EXTENSIONS
+                .iter()
+                .any(|video| extension.eq_ignore_ascii_case(video))
+        })
+}
+
+fn tag_card(
+    loaded: &Loaded,
+    ign: Option<&str>,
+    face_url: &str,
+) -> CreateContainerComponent<'static> {
     let added = (!loaded.review.hide_username)
         .then(|| format!("> -# **\\- Added by `@{}`**", loaded.submitter_name));
     let block = format_tag_block(
@@ -584,13 +724,14 @@ fn tag_card(loaded: &Loaded, face_url: &str) -> CreateContainerComponent<'static
         None,
         false,
     );
+    let ign = ign.map(|line| format!("{line}\n")).unwrap_or_default();
     let uuid_line = format!(
         "-# UUID: {}",
         format_uuid_dashed(&loaded.review.player_uuid)
     );
     CreateContainerComponent::Section(CreateSection::new(
         vec![CreateSectionComponent::TextDisplay(CreateTextDisplay::new(
-            format!("{block}\n{uuid_line}"),
+            format!("{ign}{block}\n{uuid_line}"),
         ))],
         CreateSectionAccessory::Thumbnail(CreateThumbnail::new(CreateUnfurledMediaItem::new(
             face_url.to_string(),
@@ -598,10 +739,7 @@ fn tag_card(loaded: &Loaded, face_url: &str) -> CreateContainerComponent<'static
     ))
 }
 
-fn media_gallery(
-    evidence: &[Evidence],
-    urls: &MediaUrls,
-) -> Option<CreateContainerComponent<'static>> {
+fn media_gallery(evidence: &[Evidence], urls: &MediaUrls) -> Option<CreateMediaGallery<'static>> {
     let items: Vec<CreateMediaGalleryItem> = evidence
         .iter()
         .filter(|e| e.kind == EvidenceKind::Media)
@@ -616,14 +754,10 @@ fn media_gallery(
             )))
         })
         .collect();
-    (!items.is_empty())
-        .then(|| CreateContainerComponent::MediaGallery(CreateMediaGallery::new(items)))
+    (!items.is_empty()).then(|| CreateMediaGallery::new(items))
 }
 
-fn replay_rows(
-    evidence: &[Evidence],
-    suspect_uuid: &str,
-) -> Vec<CreateContainerComponent<'static>> {
+fn replay_rows(evidence: &[Evidence], suspect_uuid: &str) -> Vec<CreateSection<'static>> {
     evidence
         .iter()
         .filter(|e| e.kind == EvidenceKind::Replay)
@@ -631,7 +765,7 @@ fn replay_rows(
             let replay_id = piece.replay_id.as_deref().unwrap_or_default();
             let timestamps = marked_timestamps(piece);
             let block = replay_block(&replay_command(piece), piece.note.as_deref(), timestamps);
-            watch_row(block, replay_id, suspect_uuid, timestamps)
+            watch_section(block, replay_id, suspect_uuid, timestamps)
         })
         .collect()
 }
@@ -691,19 +825,15 @@ fn with_note(line: String, note: Option<&str>) -> String {
 }
 
 fn piece_label(evidence: &[Evidence], piece: &Evidence) -> String {
+    let n = evidence
+        .iter()
+        .take_while(|e| e.id != piece.id)
+        .filter(|e| e.kind == piece.kind)
+        .count()
+        + 1;
     match piece.kind {
-        EvidenceKind::Media => piece
-            .filename
-            .as_deref()
-            .map(media_label)
-            .unwrap_or_default(),
-        EvidenceKind::Replay => {
-            let n = evidence
-                .iter()
-                .filter(|e| e.kind == EvidenceKind::Replay && e.position <= piece.position)
-                .count();
-            format!("Replay {n}")
-        }
+        EvidenceKind::Media => format!("Media {n}"),
+        EvidenceKind::Replay => format!("Replay {n}"),
     }
 }
 
@@ -715,18 +845,172 @@ pub fn simple(lines: impl Into<String>) -> Vec<CreateComponent<'static>> {
 
 #[cfg(test)]
 mod tests {
+    use database::Revision;
+
     use super::*;
+    use crate::utils::component_limits::assert_sendable;
+
+    fn piece(id: i64, kind: EvidenceKind) -> Evidence {
+        Evidence {
+            id,
+            review_id: 1,
+            revision: 1,
+            kind,
+            replay_id: (kind == EvidenceKind::Replay).then(|| format!("replay-{id}")),
+            replay_ts: None,
+            filename: (kind == EvidenceKind::Media).then(|| format!("Hexze_{id}.png")),
+            content_type: None,
+            attachment_message_id: None,
+            attachment_id: None,
+            note: Some("n".repeat(75)),
+            added_by: 1,
+            added_at: Utc::now(),
+            position: 0,
+        }
+    }
+
+    fn loaded(status: ReviewStatus, evidence: Vec<Evidence>) -> Loaded {
+        Loaded {
+            review: Review {
+                id: 1,
+                player_uuid: "0".repeat(32),
+                submitter_id: 1,
+                hide_username: false,
+                thread_id: Some(1),
+                status,
+                staff_resolved: true,
+                resolved_by: Some(9),
+                resolved_at: None,
+                voided_by: Some(9),
+                voided_at: None,
+                created_at: Utc::now(),
+                player: None,
+                confirm: None,
+            },
+            revision: Revision {
+                review_id: 1,
+                revision: 1,
+                reason: "autoblock".into(),
+                tag_type: "closet_cheater".into(),
+                created_at: Utc::now(),
+                last_activity_at: Utc::now(),
+                published_at: None,
+            },
+            evidence,
+            username: "Hexze".into(),
+            submitter_name: "submitter".into(),
+        }
+    }
+
+    fn vote(voter_id: i64, kind: VoteKind) -> Vote {
+        Vote {
+            id: voter_id,
+            review_id: 1,
+            voter_id,
+            revision: 1,
+            kind,
+            reason: None,
+            disposition: "active".into(),
+            cast_at: Utc::now(),
+            first_kind: kind,
+            after_dispute: false,
+        }
+    }
+
+    fn post(loaded: &Loaded, votes: &[Vote]) -> String {
+        let view = public_post(
+            loaded,
+            &PostState {
+                revise_supporters: 0,
+                votes,
+                paused: false,
+                edited_at: Some(Utc::now()),
+            },
+            &MediaUrls::attached(),
+        );
+        assert_sendable(&view);
+        serde_json::to_string(&view).unwrap()
+    }
+
+    fn evidence() -> Vec<Evidence> {
+        vec![
+            piece(1, EvidenceKind::Replay),
+            piece(2, EvidenceKind::Media),
+            piece(3, EvidenceKind::Replay),
+        ]
+    }
 
     #[test]
-    fn outcome_line_joins_resolver_and_voters() {
-        assert_eq!(
-            outcome_line(
-                Some("Resolved by <@1>.".into()),
-                "Accepted by",
-                vec!["<@2>".into()]
-            ),
-            "Resolved by <@1>. Accepted by <@2>."
+    fn a_resolved_post_folds_evidence_and_voters() {
+        let votes = [
+            vote(2, VoteKind::Accept),
+            vote(3, VoteKind::Accept),
+            vote(4, VoteKind::Reject),
+        ];
+        let shown = post(&loaded(ReviewStatus::Accepted, evidence()), &votes);
+        assert!(shown.contains("Resolved by <@9>. 2 accepts, 1 reject"));
+        assert!(shown.contains("2 replays, 1 image"));
+        assert!(shown.contains("**Accepted by** <@2>, <@3>"));
+        assert!(shown.contains("**Rejected by** <@4>"));
+        assert!(shown.contains("attachment://Hexze_2.png"));
+    }
+
+    #[test]
+    fn an_open_post_reveals_no_votes_and_folds_nothing() {
+        let shown = post(
+            &loaded(ReviewStatus::Open, evidence()),
+            &[vote(2, VoteKind::Accept)],
         );
-        assert_eq!(outcome_line(None, "Rejected by", vec![]), "");
+        assert!(!shown.contains("<@2>") && !shown.contains("\"type\":24"));
+    }
+
+    #[test]
+    fn a_voided_post_reveals_no_votes() {
+        let shown = post(
+            &loaded(ReviewStatus::Voided, evidence()),
+            &[vote(2, VoteKind::Accept)],
+        );
+        assert!(!shown.contains("<@2>") && shown.contains("Voided by <@9>"));
+    }
+
+    #[test]
+    fn evidence_starts_open_only_until_staff_confirm() {
+        let mut review = loaded(ReviewStatus::Accepted, evidence());
+        assert!(!post(&review, &[]).contains("\"expanded\":true"));
+        review.review.confirm = Some(ConfirmState::Pending);
+        assert!(post(&review, &[]).contains("\"expanded\":true"));
+    }
+
+    #[test]
+    fn the_editor_fits_discords_limits_on_every_page() {
+        for count in [0, 1, 5, 6, 12] {
+            let pieces: Vec<Evidence> = (0..count)
+                .map(|id| piece(id, EvidenceKind::Media))
+                .collect();
+            let previews = pieces
+                .iter()
+                .map(|p| (p.id, "https://example.com/a.png".to_string()))
+                .collect();
+            let loaded = loaded(ReviewStatus::Open, pieces);
+            for page in 0..4 {
+                let view = evidence_manager(&loaded, page, &previews, Some("notice"));
+                assert_sendable(&view);
+                let json = serde_json::to_string(&view).unwrap();
+                let mut ids: Vec<&str> = json.split("\"custom_id\":\"").skip(1).collect();
+                ids.iter_mut()
+                    .for_each(|id| *id = id.split('"').next().unwrap());
+                let total = ids.len();
+                ids.sort_unstable();
+                ids.dedup();
+                assert_eq!(ids.len(), total, "{count} pieces, page {page}");
+            }
+        }
+    }
+
+    #[test]
+    fn pieces_are_numbered_by_kind() {
+        let evidence = evidence();
+        let labels: Vec<String> = evidence.iter().map(|e| piece_label(&evidence, e)).collect();
+        assert_eq!(labels, ["Replay 1", "Media 1", "Replay 2"]);
     }
 }

@@ -6,7 +6,8 @@ use sqlx::{Postgres, QueryBuilder};
 use super::class::{RouteFilter, StatusClass};
 use super::range::{Source, TrafficRange};
 
-const ROW_COLUMNS: &str = "route, method, status, cause, requests, latency_max_ms, latency_buckets";
+const ROW_COLUMNS: &str =
+    "route, method, status, cause, key_kind, requests, latency_max_ms, latency_buckets";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct TrafficFilter {

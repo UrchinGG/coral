@@ -27,6 +27,9 @@ const LIMIT_HEADER: &str = "ratelimit-limit";
 const REMAINING_HEADER: &str = "ratelimit-remaining";
 const RESET_HEADER: &str = "ratelimit-reset";
 const RETRY_AFTER_HEADER: &str = "retry-after";
+const MAX_RETRY_SLEEP_SECS: i64 = 10;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub struct HypixelClient {
@@ -68,8 +71,12 @@ impl HypixelClient {
             return Err(ClientError::MissingApiKey);
         }
         let budget = RateBudget::new(redis.clone());
+        let http = Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
+            .build()?;
         Ok(Self {
-            http: Client::new(),
+            http,
             key,
             redis,
             budget,
@@ -125,17 +132,14 @@ impl HypixelClient {
     }
 
     pub async fn get_guild_by_id(&self, id: &str) -> Result<Option<Value>, ClientError> {
-        self.guild(
-            &format!("cache:hg:id:{id}"),
-            &format!("{HYPIXEL_API_BASE}/guild?id={id}"),
-        )
-        .await
+        self.guild(&format!("cache:hg:id:{id}"), &guild_url("id", id))
+            .await
     }
 
     pub async fn get_guild_by_name(&self, name: &str) -> Result<Option<Value>, ClientError> {
         self.guild(
             &format!("cache:hg:name:{}", name.to_lowercase()),
-            &format!("{HYPIXEL_API_BASE}/guild?name={name}"),
+            &guild_url("name", name),
         )
         .await
     }
@@ -175,7 +179,10 @@ impl HypixelClient {
                 if attempt == MAX_ATTEMPTS {
                     return Err(ClientError::RateLimited);
                 }
-                tokio::time::sleep(Duration::from_secs(retry.max(1) as u64)).await;
+                tokio::time::sleep(Duration::from_secs(
+                    retry.clamp(1, MAX_RETRY_SLEEP_SECS) as u64
+                ))
+                .await;
                 continue;
             }
 
@@ -282,6 +289,12 @@ fn observed_budget(headers: &HeaderMap, at: DateTime<Utc>) -> Option<HypixelBudg
         limit,
         at,
     })
+}
+
+fn guild_url(param: &str, value: &str) -> String {
+    reqwest::Url::parse_with_params(&format!("{HYPIXEL_API_BASE}/guild"), [(param, value)])
+        .map(String::from)
+        .unwrap_or_else(|_| format!("{HYPIXEL_API_BASE}/guild"))
 }
 
 fn header_i64(headers: &HeaderMap, name: &str) -> Option<i64> {

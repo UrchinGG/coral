@@ -296,15 +296,6 @@ impl<'a> RecorderRepository<'a> {
         .await
     }
 
-    pub async fn set_proxy_enabled(&self, id: i64, enabled: bool) -> Result<bool, sqlx::Error> {
-        let updated = sqlx::query("UPDATE recorder_proxies SET enabled = $2 WHERE id = $1")
-            .bind(id)
-            .bind(enabled)
-            .execute(self.pool)
-            .await?;
-        Ok(updated.rows_affected() == 1)
-    }
-
     pub async fn remove_proxy(&self, id: i64) -> Result<bool, sqlx::Error> {
         let deleted = sqlx::query("DELETE FROM recorder_proxies WHERE id = $1")
             .bind(id)

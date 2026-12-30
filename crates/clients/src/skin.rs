@@ -1,8 +1,9 @@
-use std::sync::{Arc, Mutex};
+use std::io::Cursor;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use image::{DynamicImage, RgbaImage};
+use image::{DynamicImage, ImageFormat};
 use redis::AsyncCommands;
 use redis::aio::ConnectionManager;
 use reqwest::Client;
@@ -78,7 +79,7 @@ impl LocalSkinProvider {
     async fn render(&self, skin: Skin, output: OutputType) -> Option<RenderOutput> {
         let renderer = Arc::clone(&self.renderer);
         tokio::task::spawn_blocking(move || {
-            let renderer = renderer.lock().ok()?;
+            let renderer = renderer.lock().unwrap_or_else(PoisonError::into_inner);
             renderer.render(&skin, &Pose::standing(), output).ok()
         })
         .await
@@ -114,32 +115,54 @@ impl LocalSkinProvider {
     }
 
     async fn cache_get(&self, uuid: &str, width: u32, height: u32) -> Option<SkinImage> {
-        let key = format!("cache:skin:{uuid}:{width}x{height}");
-        let data: Vec<u8> = self.redis.clone().get(&key).await.ok()?;
-        if data.is_empty() {
+        let data: Vec<u8> = self
+            .redis
+            .clone()
+            .get(cache_key(uuid, width, height))
+            .await
+            .ok()?;
+        let (&slim, png) = data.split_first()?;
+        let image = tokio::task::spawn_blocking({
+            let png = png.to_vec();
+            move || image::load_from_memory_with_format(&png, ImageFormat::Png).ok()
+        })
+        .await
+        .ok()
+        .flatten()?;
+        if image.width() != width || image.height() != height {
             return None;
         }
-
-        let slim = data[0] != 0;
-        let pixels = data[1..].to_vec();
-
-        let image = RgbaImage::from_raw(width, height, pixels)?;
         Some(SkinImage {
-            data: DynamicImage::ImageRgba8(image),
-            slim,
+            data: image,
+            slim: slim != 0,
         })
     }
 
     async fn cache_set(&self, uuid: &str, width: u32, height: u32, skin: &SkinImage) {
-        let key = format!("cache:skin:{uuid}:{width}x{height}");
-        let rgba = skin.data.to_rgba8();
-
-        let mut buf = Vec::with_capacity(1 + (width * height * 4) as usize);
-        buf.push(skin.slim as u8);
-        buf.extend_from_slice(rgba.as_raw());
-
-        let _: Result<(), _> = self.redis.clone().set_ex(&key, buf, CACHE_TTL_SECS).await;
+        let image = skin.data.clone();
+        let slim = skin.slim;
+        let encoded = tokio::task::spawn_blocking(move || {
+            let mut buf = Cursor::new(vec![slim as u8]);
+            buf.set_position(1);
+            image.write_to(&mut buf, ImageFormat::Png).ok()?;
+            Some(buf.into_inner())
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(encoded) = encoded else {
+            return;
+        };
+        let _: Result<(), _> = self
+            .redis
+            .clone()
+            .set_ex(cache_key(uuid, width, height), encoded, CACHE_TTL_SECS)
+            .await;
     }
+}
+
+fn cache_key(uuid: &str, width: u32, height: u32) -> String {
+    format!("cache:skin:png:{uuid}:{width}x{height}")
 }
 
 #[async_trait]
@@ -178,6 +201,9 @@ impl SkinProvider for LocalSkinProvider {
         skin.set_slim(profile.slim);
 
         let output = self.render(skin, OutputType::face(size)).await?;
-        output.to_png_bytes().ok()
+        tokio::task::spawn_blocking(move || output.to_png_bytes().ok())
+            .await
+            .ok()
+            .flatten()
     }
 }

@@ -13,7 +13,7 @@ pub use parsing::bedwars::{
     experience_for_level, extract as extract_bedwars_stats, extract_winstreak_snapshot,
     level_progress, nickname_bracket_glyphs, ratio,
 };
-pub use parsing::delta::{SessionPlayerStats, SessionStats};
+pub use parsing::delta::SessionStats;
 pub use parsing::duels::{
     DUELS_CATEGORIES, DUELS_MODES, DivisionTrack, DuelsBreakdownEntry, DuelsCategoryMeta,
     DuelsCategoryStats, DuelsDivision, DuelsModeMeta, DuelsModeStats, DuelsOverview, DuelsStats,

@@ -33,6 +33,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .merge(session::router())
         .merge(guild::router())
         .merge(winstreaks::router())
+        .merge(replays::router())
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             allow_key_or_starfish_session,
@@ -42,7 +43,6 @@ pub fn router(state: AppState) -> Router<AppState> {
         .merge(player::internal_router())
         .merge(hypixel::router())
         .merge(links::router())
-        .merge(replays::router())
         .merge(resolve::router())
         .merge(search::router())
         .merge(verify::router())

@@ -408,8 +408,6 @@ mod tests {
         ReplayRecording {
             replay_id: Uuid::new_v4(),
             requested_by: 0,
-            public: true,
-            share_key: String::new(),
             state: "recording".to_owned(),
             state_detail: String::new(),
             account_id: Some(FIRST),
