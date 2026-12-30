@@ -1,6 +1,6 @@
 //! Searching every cached player by their curated stats. `player_stats` holds
-//! one narrow row per `player_current` row, written by a trigger on
-//! `player_current` (migration 095), so the search never reads player JSON.
+//! one narrow row per `player_current` row, written with it (migrations 095 and
+//! 098), so the search never reads player JSON.
 
 use std::fmt;
 
@@ -329,24 +329,6 @@ fn push_value(query: &mut QueryBuilder<'_, Postgres>, value: StatValue) {
         StatValue::Count(value) => query.push_bind(value),
         StatValue::Ratio(value) => query.push_bind(value),
     };
-}
-
-/// Writes `player_stats` for players stored before its trigger existed, a
-/// short transaction per batch so live writes never wait long. Safe to stop and
-/// rerun: a row the trigger wrote meanwhile is newer and is kept.
-pub async fn backfill_player_stats(pool: &PgPool) -> Result<usize, sqlx::Error> {
-    let mut after = String::new();
-    let mut batches = 0;
-    while let Some(last) =
-        sqlx::query_scalar::<_, Option<String>>("SELECT backfill_player_stats($1, 500)")
-            .bind(&after)
-            .fetch_one(pool)
-            .await?
-    {
-        after = last;
-        batches += 1;
-    }
-    Ok(batches)
 }
 
 /// Column order matches migration 095.
@@ -1018,16 +1000,6 @@ mod tests {
                 .unwrap();
             rows.push((stats_row(&pool, &uuid).await, expected));
         }
-        sqlx::query("DELETE FROM player_stats WHERE uuid = $1")
-            .bind(&uuid)
-            .execute(&pool)
-            .await
-            .unwrap();
-        backfill_player_stats(&pool).await.unwrap();
-        rows.push((
-            stats_row(&pool, &uuid).await,
-            player_with_distinct_stats(5_000).1,
-        ));
         forget(&pool, std::slice::from_ref(&uuid)).await;
 
         for (row, expected) in rows {
@@ -1057,27 +1029,21 @@ mod tests {
         }
     }
 
-    /// Inserts players straight into player_current, the way coral-admin does,
-    /// at the top of the bw_wins and bw_fkdr boards and in large tie groups.
+    /// Players at the top of the bw_wins and bw_fkdr boards, in large tie groups.
     async fn tied_players(pool: &PgPool, count: usize, karma: i64) -> Vec<String> {
         let uuids = fresh_uuids(count);
-        sqlx::query(
-            "WITH new AS (
-                 INSERT INTO players (uuid) SELECT u FROM UNNEST($1::text[]) AS u RETURNING uuid
-             )
-             INSERT INTO player_current (uuid, updated_at, data)
-             SELECT uuid, now(), jsonb_build_object('karma', $2::bigint, 'stats', jsonb_build_object(
-                 'Bedwars', jsonb_build_object(
-                     'wins_bedwars', 2000000000 + n % 4,
-                     'final_kills_bedwars', 2000000000,
-                     'final_deaths_bedwars', (ARRAY[1, 2, 3, 6])[(n % 4)::int + 1])))
-             FROM (SELECT uuid, row_number() OVER (ORDER BY uuid) AS n FROM new) numbered",
-        )
-        .bind(&uuids)
-        .bind(karma)
-        .execute(pool)
-        .await
-        .unwrap();
+        let cache = CacheRepository::new(pool);
+        for (n, uuid) in uuids.iter().enumerate() {
+            let player = json!({"karma": karma, "stats": {"Bedwars": {
+                "wins_bedwars": 2_000_000_000 + n % 4,
+                "final_kills_bedwars": 2_000_000_000,
+                "final_deaths_bedwars": ([1, 2, 3, 6][n % 4]),
+            }}});
+            cache
+                .store_snapshot(uuid, &player, None, None)
+                .await
+                .unwrap();
+        }
         uuids
     }
 

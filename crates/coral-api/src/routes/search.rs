@@ -298,8 +298,8 @@ mod tests {
     use axum::http::Request;
     use clients::MojangClient;
     use coral_redis::RedisPool;
-    use database::{Database, StatKind};
-    use serde_json::Value;
+    use database::{CacheRepository, Database, StatKind};
+    use serde_json::{Value, json};
     use tower::ServiceExt;
 
     use super::*;
@@ -481,20 +481,16 @@ mod tests {
                 format!("{}4{}8{}", &hex[..12], &hex[13..16], &hex[17..])
             })
             .collect();
-        sqlx::query(
-            "WITH new AS (
-                 INSERT INTO players (uuid) SELECT u FROM UNNEST($1::text[]) AS u RETURNING uuid
-             )
-             INSERT INTO player_current (uuid, updated_at, data)
-             SELECT uuid, now(), jsonb_build_object('karma', $2::bigint, 'stats', jsonb_build_object(
-                 'Bedwars', jsonb_build_object('final_kills_bedwars', 10, 'final_deaths_bedwars', 3)))
-             FROM new",
-        )
-        .bind(&uuids)
-        .bind(marker)
-        .execute(state.db.pool())
-        .await
-        .unwrap();
+        let cache = CacheRepository::new(state.db.pool());
+        for uuid in &uuids {
+            let player = json!({"karma": marker, "stats": {"Bedwars": {
+                "final_kills_bedwars": 10, "final_deaths_bedwars": 3,
+            }}});
+            cache
+                .store_snapshot(uuid, &player, None, None)
+                .await
+                .unwrap();
+        }
 
         let query = format!("/v3/player/search?sort=bw_fkdr&filter=karma%3D{marker}&limit=2");
         let unauthorized = get(&router, &query, None).await;
@@ -524,11 +520,13 @@ mod tests {
         )
         .await;
         let unknown = get(&router, "/v3/player/search?sort=uuid", Some(INTERNAL_KEY)).await;
-        sqlx::query("DELETE FROM players WHERE uuid = ANY($1)")
-            .bind(&uuids)
-            .execute(state.db.pool())
-            .await
-            .unwrap();
+        for table in ["player_history", "players"] {
+            sqlx::query(&format!("DELETE FROM {table} WHERE uuid = ANY($1)"))
+                .bind(&uuids)
+                .execute(state.db.pool())
+                .await
+                .unwrap();
+        }
 
         assert_eq!(unauthorized.0, 401);
         assert_eq!(first.0, 200);

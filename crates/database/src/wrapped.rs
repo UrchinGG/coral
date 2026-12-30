@@ -344,9 +344,8 @@ impl<'a> WrappedRepository<'a> {
     ) -> Result<Vec<(String, i64)>, sqlx::Error> {
         convert_pending(self.pool, uuids).await?;
         sqlx::query_as(
-            "SELECT uuid, (data->'stats'->'Bedwars'->>'Experience')::numeric::bigint
-             FROM player_current
-             WHERE uuid = ANY($1) AND data->'stats'->'Bedwars'->>'Experience' IS NOT NULL",
+            "SELECT uuid, bw_experience::bigint FROM player_stats
+             WHERE uuid = ANY($1) AND bw_experience > 0",
         )
         .bind(uuids)
         .fetch_all(self.pool)

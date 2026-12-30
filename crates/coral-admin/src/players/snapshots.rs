@@ -273,7 +273,7 @@ mod tests {
         sqlx::query(
             "WITH player AS (INSERT INTO players (uuid) VALUES ($1))
              INSERT INTO player_current (uuid, updated_at, data)
-             VALUES ($1, $2, '{\"stats\":{\"wins\":999},\"name\":\"Snap\"}')",
+             VALUES ($1, $2, convert_to('{\"stats\":{\"wins\":999},\"name\":\"Snap\"}', 'UTF8'))",
         )
         .bind(&uuid)
         .bind(next_month)

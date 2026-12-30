@@ -4,7 +4,7 @@
 
 use crate::cache::{
     CHECKPOINT_EVERY, calculate_undo, deep_merge_mut, pack_undo, pack_whole, read_current,
-    split_quests, unpack_undo,
+    unpack_undo, write_current,
 };
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
@@ -226,19 +226,7 @@ async fn convert_player(conn: &mut PgConnection, uuid: &str) -> Result<(), sqlx:
     }
 
     if let Some(latest) = &previous {
-        let (rest, quests) = split_quests(latest);
-        sqlx::query(
-            "INSERT INTO player_current (uuid, updated_at, data, quests)
-             VALUES ($1, $2, $3, $4)
-             ON CONFLICT (uuid) DO UPDATE SET updated_at = EXCLUDED.updated_at,
-                 data = EXCLUDED.data, quests = EXCLUDED.quests",
-        )
-        .bind(uuid)
-        .bind(updated_at)
-        .bind(rest)
-        .bind(quests)
-        .execute(&mut *conn)
-        .await?;
+        write_current(conn, uuid, updated_at, latest).await?;
     }
     Ok(())
 }

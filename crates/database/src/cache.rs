@@ -2,7 +2,7 @@ use crate::legacy_snapshots::convert_pending;
 use chrono::{DateTime, Utc};
 use futures_util::{StreamExt, TryStreamExt};
 use serde_json::{Map, Value};
-use sqlx::{PgExecutor, PgPool};
+use sqlx::{PgConnection, PgExecutor, PgPool};
 use std::sync::LazyLock;
 use zstd_safe::{CCtx, CDict, DCtx, DDict};
 
@@ -131,18 +131,7 @@ impl<'a> CacheRepository<'a> {
         .await?;
         let checkpoint = (since_checkpoint >= CHECKPOINT_EVERY).then(|| pack_whole(data));
         insert_change(&mut *tx, uuid, &undo, checkpoint, source, username).await?;
-        let (rest, quests) = split_quests(data);
-        sqlx::query(
-            "INSERT INTO player_current (uuid, updated_at, data, quests)
-             VALUES ($1, clock_timestamp(), $2, $3)
-             ON CONFLICT (uuid) DO UPDATE SET updated_at = EXCLUDED.updated_at,
-                 data = EXCLUDED.data, quests = EXCLUDED.quests",
-        )
-        .bind(uuid)
-        .bind(rest)
-        .bind(quests)
-        .execute(&mut *tx)
-        .await?;
+        write_current(&mut tx, uuid, None, data).await?;
         tx.commit().await?;
         Ok(SnapshotResult::Stored { first })
     }
@@ -289,14 +278,19 @@ impl<'a> CacheRepository<'a> {
         .fetch_all(self.pool)
         .await?;
         convert_pending(self.pool, &legacy).await?;
-        sqlx::query_as(
-            "SELECT c.uuid, c.data->>'displayname' FROM player_current c
-             WHERE LOWER(c.data->'socialMedia'->'links'->>'DISCORD') = LOWER($1)
-               AND c.data->>'displayname' IS NOT NULL",
+        let players: Vec<(String, Vec<u8>)> = sqlx::query_as(
+            "SELECT uuid, data FROM player_current WHERE LOWER(discord) = LOWER($1)",
         )
         .bind(discord_username)
         .fetch_all(self.pool)
-        .await
+        .await?;
+        let mut named = Vec::new();
+        for (uuid, packed) in players {
+            if let Some(name) = unpack_whole(&packed)?["displayname"].as_str() {
+                named.push((uuid, name.to_string()));
+            }
+        }
+        Ok(named)
     }
 
     pub async fn get_username(&self, uuid: &str) -> Result<Option<String>, sqlx::Error> {
@@ -471,8 +465,8 @@ const QUESTS: &str = "quests";
 // takes 15 ms to save another 6% and level 3 leaves a third more.
 const WHOLE_ZSTD_LEVEL: i32 = 15;
 
-/// Quests or a checkpoint as stored: a zstd frame of the JSON, or the JSON
-/// itself when that is shorter.
+/// Latest stats, quests or a checkpoint as stored: a zstd frame of the JSON, or
+/// the JSON itself when that is shorter.
 pub(crate) fn pack_whole(value: &Value) -> Vec<u8> {
     zstd_or_json(value, |packed, json| {
         zstd_safe::compress(packed, json, WHOLE_ZSTD_LEVEL)
@@ -484,6 +478,7 @@ pub(crate) fn unpack_whole(stored: &[u8]) -> Result<Value, sqlx::Error> {
 }
 
 /// `player` without its quests, and the quests packed for `player_current`.
+/// Packed apart, the two come out about 5% smaller than as one frame.
 pub(crate) fn split_quests(player: &Value) -> (Value, Option<Vec<u8>>) {
     let mut rest = player.clone();
     let quests = rest
@@ -499,17 +494,47 @@ pub(crate) fn join_quests(mut data: Value, quests: Option<&[u8]>) -> Result<Valu
     Ok(data)
 }
 
+/// Stores `player` as their latest object, seen now unless `updated_at` says
+/// otherwise, and their searchable stats with it.
+pub(crate) async fn write_current(
+    conn: &mut PgConnection,
+    uuid: &str,
+    updated_at: Option<DateTime<Utc>>,
+    player: &Value,
+) -> Result<(), sqlx::Error> {
+    let (rest, quests) = split_quests(player);
+    sqlx::query(
+        "INSERT INTO player_current (uuid, updated_at, discord, data, quests)
+         VALUES ($1, coalesce($2, clock_timestamp()), $3, $4, $5)
+         ON CONFLICT (uuid) DO UPDATE SET updated_at = EXCLUDED.updated_at,
+             discord = EXCLUDED.discord, data = EXCLUDED.data, quests = EXCLUDED.quests",
+    )
+    .bind(uuid)
+    .bind(updated_at)
+    .bind(rest["socialMedia"]["links"]["DISCORD"].as_str())
+    .bind(pack_whole(&rest))
+    .bind(quests)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("INSERT INTO player_stats_input (uuid, data) VALUES ($1, $2)")
+        .bind(uuid)
+        .bind(rest)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// A player's latest object, with their quests put back.
 pub(crate) async fn read_current(
     conn: impl PgExecutor<'_>,
     uuid: &str,
 ) -> Result<Option<Value>, sqlx::Error> {
-    let row: Option<(Value, Option<Vec<u8>>)> =
+    let row: Option<(Vec<u8>, Option<Vec<u8>>)> =
         sqlx::query_as("SELECT data, quests FROM player_current WHERE uuid = $1")
             .bind(uuid)
             .fetch_optional(conn)
             .await?;
-    row.map(|(data, quests)| join_quests(data, quests.as_deref()))
+    row.map(|(data, quests)| join_quests(unpack_whole(&data)?, quests.as_deref()))
         .transpose()
 }
 
@@ -878,6 +903,46 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(earliest, Some(json!({"wins": 0})));
+    }
+
+    #[tokio::test]
+    async fn a_packed_player_is_found_by_their_current_discord_name() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let uuid = format!("{:032x}", Utc::now().timestamp_nanos_opt().unwrap());
+        let repo = CacheRepository::new(&pool);
+        let discord = format!("Tag-{uuid}");
+        let player = |discord: &str| {
+            json!({
+                "displayname": "Packed",
+                "achievementsOneTime": vec!["bedwars_first_win"; 50],
+                "socialMedia": {"links": {"DISCORD": discord}},
+            })
+        };
+        repo.store_snapshot(&uuid, &player(&discord), Some(TEST_SOURCE), None)
+            .await
+            .unwrap();
+        let found = repo
+            .find_by_discord_username(&discord.to_lowercase())
+            .await
+            .unwrap();
+        let latest = repo.get_latest_snapshot(&uuid).await.unwrap();
+        let stored: Vec<u8> = sqlx::query_scalar("SELECT data FROM player_current WHERE uuid = $1")
+            .bind(&uuid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        repo.store_snapshot(&uuid, &player("someone-else"), Some(TEST_SOURCE), None)
+            .await
+            .unwrap();
+        let after_relink = repo.find_by_discord_username(&discord).await.unwrap();
+        forget_player(&pool, &uuid).await;
+
+        assert_eq!(found, [(uuid, "Packed".to_string())]);
+        assert_eq!(latest, Some(player(&discord)));
+        assert!(stored.starts_with(&ZSTD_MAGIC));
+        assert!(after_relink.is_empty());
     }
 
     #[tokio::test]
