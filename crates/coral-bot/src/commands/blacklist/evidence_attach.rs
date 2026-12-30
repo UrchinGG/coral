@@ -228,7 +228,7 @@ async fn add_to(
                 post.thread_id,
                 &evidence.media,
                 actor,
-                Credit::Confirmer,
+                Some(Credit::Confirmer),
             )
             .await,
         );

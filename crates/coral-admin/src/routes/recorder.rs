@@ -25,7 +25,6 @@ const PROXY_ADD_ACTION: &str = "recorder_proxy_add";
 const PROXY_REMOVE_ACTION: &str = "recorder_proxy_remove";
 const RECORD_ACTION: &str = "replay_recording_request";
 const RETRY_ACTION: &str = "replay_recording_retry";
-const ACCESS_ACTION: &str = "replay_recording_access";
 const RECORDINGS_SHOWN_AT_LEAST: i64 = 10;
 const ONLINE_STATES: [RecorderState; 2] = [RecorderState::Ready, RecorderState::Busy];
 const MAX_ADDRESS_CHARS: usize = 255;
@@ -77,7 +76,6 @@ struct RecordingView {
     replay_id: Uuid,
     #[serde(serialize_with = "serde_id::discord_id")]
     requested_by: i64,
-    public: bool,
     watch_url: String,
     state: String,
     state_detail: String,
@@ -92,13 +90,6 @@ struct RecordingView {
 #[derive(Deserialize)]
 struct NewRecordingBody {
     replay: String,
-}
-
-#[derive(Deserialize)]
-struct RecordingAccessBody {
-    public: Option<bool>,
-    #[serde(default)]
-    reset_link: bool,
 }
 
 #[derive(Deserialize)]
@@ -161,7 +152,6 @@ impl From<ReplayRecording> for RecordingView {
         RecordingView {
             replay_id: recording.replay_id,
             requested_by: recording.requested_by,
-            public: recording.public,
             watch_url: recording.watch_url(),
             state: recording.state,
             state_detail: recording.state_detail,
@@ -182,8 +172,8 @@ pub fn router() -> Router<AppState> {
         .route("/proxies", get(list_proxies).post(add_proxy))
         .route("/proxies/{id}", delete(remove_proxy))
         .route("/recordings", get(list_recordings).post(request_recording))
-        .route("/recordings/{replay_id}/access", post(set_recording_access))
         .route("/recordings/{replay_id}/retry", post(retry_recording))
+        .nest("/replays", super::replays::router())
 }
 
 async fn list_accounts(
@@ -377,7 +367,7 @@ async fn request_recording(
             AdminError::BadRequest("Paste a /replay command or a replay ID.".to_owned())
         })?;
     let repo = ReplayRecordingRepository::new(state.db.pool());
-    if repo.enqueue(replay_id, actor.discord_id, false).await? {
+    if repo.enqueue(replay_id, actor.discord_id).await? {
         let target = replay_id.to_string();
         audit::log(&state, actor.discord_id, RECORD_ACTION, &target, json!({})).await;
     }
@@ -402,29 +392,6 @@ async fn retry_recording(
     let target = replay_id.to_string();
     audit::log(&state, actor.discord_id, RETRY_ACTION, &target, json!({})).await;
     Ok(Json(()))
-}
-
-async fn set_recording_access(
-    State(state): State<AppState>,
-    Extension(actor): Extension<AdminActor>,
-    Path(replay_id): Path<Uuid>,
-    Json(body): Json<RecordingAccessBody>,
-) -> Result<Json<RecordingView>, AdminError> {
-    let repo = ReplayRecordingRepository::new(state.db.pool());
-    if let Some(public) = body.public {
-        repo.set_public(replay_id, public).await?;
-    }
-    if body.reset_link {
-        repo.reset_share_key(replay_id).await?;
-    }
-    let recording = repo
-        .get(replay_id)
-        .await?
-        .ok_or_else(|| AdminError::NotFound(format!("No recording of {replay_id}.")))?;
-    let change = json!({ "public": body.public, "reset_link": body.reset_link });
-    let target = replay_id.to_string();
-    audit::log(&state, actor.discord_id, ACCESS_ACTION, &target, change).await;
-    Ok(Json(recording.into()))
 }
 
 async fn managed_account(

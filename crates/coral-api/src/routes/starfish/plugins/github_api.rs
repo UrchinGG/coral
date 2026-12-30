@@ -8,8 +8,6 @@ const GITHUB_API: &str = "https://api.github.com";
 pub struct Repo {
     pub id: i64,
     pub full_name: String,
-    pub default_branch: String,
-    pub html_url: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -19,7 +17,6 @@ pub struct PermissionResponse {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Release {
-    pub tag_name: String,
     pub target_commitish: String,
     pub assets: Vec<Asset>,
     pub body: Option<String>,
@@ -27,7 +24,6 @@ pub struct Release {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Asset {
-    pub id: i64,
     pub name: String,
     pub size: i32,
     pub url: String,

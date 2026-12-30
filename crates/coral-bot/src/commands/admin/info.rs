@@ -10,7 +10,7 @@ use database::{
 
 use crate::{
     framework::Data,
-    utils::{format_number, separator, text},
+    utils::{collapsible, format_number, item_text, text},
 };
 
 const CACHE_TTL: Duration = Duration::from_secs(300);
@@ -124,32 +124,47 @@ async fn build_statistics(ctx: &Context, data: &Data) -> Vec<CreateComponent<'st
 
     let parts = vec![
         header,
-        separator(),
-        text(format!(
-            "### Members\n**{}** registered\n**{}** trusted\n**{}** lifetime requests",
-            format_number(registered.unwrap_or(0) as u64),
-            format_number(trusted.unwrap_or(0) as u64),
-            format_number(requests.unwrap_or(0) as u64),
-        )),
-        separator(),
-        text(format!(
-            "### Blacklist\n**{}** active tags\n{tag_display}",
-            format_number(tags.unwrap_or(0) as u64),
-        )),
-        separator(),
-        text(format!(
-            "### Guild Cache | `{}`\n**{}** guilds tracked\n**{}** snapshots",
-            bytes(guild_storage.unwrap_or(0)),
-            format_number(guilds_tracked.unwrap_or(0) as u64),
-            format_number(guild_snapshots.unwrap_or(0) as u64),
-        )),
-        separator(),
-        text(format!(
-            "### Player Cache | `{}`\n**{}** players tracked\n**{}** snapshots",
-            bytes(storage.unwrap_or(0)),
-            format_number(tracked.unwrap_or(0) as u64),
-            format_number(snapshots.unwrap_or(0) as u64),
-        )),
+        collapsible(vec![
+            CreateCollapsibleItem::new(
+                "Members",
+                vec![item_text(format!(
+                    "**{}** trusted\n**{}** lifetime requests",
+                    format_number(trusted.unwrap_or(0) as u64),
+                    format_number(requests.unwrap_or(0) as u64),
+                ))],
+            )
+            .description(format!(
+                "{} registered",
+                format_number(registered.unwrap_or(0) as u64)
+            )),
+            CreateCollapsibleItem::new("Blacklist", vec![item_text(tag_display)]).description(
+                format!("{} active tags", format_number(tags.unwrap_or(0) as u64)),
+            ),
+            CreateCollapsibleItem::new(
+                "Guild Cache",
+                vec![item_text(format!(
+                    "**{}** snapshots\n**{}** stored",
+                    format_number(guild_snapshots.unwrap_or(0) as u64),
+                    bytes(guild_storage.unwrap_or(0)),
+                ))],
+            )
+            .description(format!(
+                "{} guilds tracked",
+                format_number(guilds_tracked.unwrap_or(0) as u64)
+            )),
+            CreateCollapsibleItem::new(
+                "Player Cache",
+                vec![item_text(format!(
+                    "**{}** snapshots\n**{}** stored",
+                    format_number(snapshots.unwrap_or(0) as u64),
+                    bytes(storage.unwrap_or(0)),
+                ))],
+            )
+            .description(format!(
+                "{} players tracked",
+                format_number(tracked.unwrap_or(0) as u64)
+            )),
+        ]),
     ];
 
     vec![CreateComponent::Container(CreateContainer::new(parts))]

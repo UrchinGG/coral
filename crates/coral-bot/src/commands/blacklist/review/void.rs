@@ -20,9 +20,10 @@ pub fn register() -> CreateCommand<'static> {
 }
 
 pub async fn run(ctx: &Context, command: &CommandInteraction, data: &Data) -> Result<()> {
+    command.defer_ephemeral(&ctx.http).await?;
     let review = match check(data, command.user.id.get(), command.channel_id.get() as i64).await? {
         Ok(review) => review,
-        Err(refusal) => return interact::send_error(ctx, command, "Error", refusal).await,
+        Err(refusal) => return interact::send_deferred_error(ctx, command, "Error", refusal).await,
     };
     let player = player_name(ctx, data, &review).await?;
     let mut parts = vec![text(format!(
@@ -42,15 +43,13 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, data: &Data) -> Re
         ]),
     ));
     command
-        .create_response(
+        .edit_response(
             &ctx.http,
-            CreateInteractionResponse::Message(
-                CreateInteractionResponseMessage::new()
-                    .flags(MessageFlags::IS_COMPONENTS_V2 | MessageFlags::EPHEMERAL)
-                    .components(vec![CreateComponent::Container(CreateContainer::new(
-                        parts,
-                    ))]),
-            ),
+            EditInteractionResponse::new()
+                .flags(MessageFlags::IS_COMPONENTS_V2)
+                .components(vec![CreateComponent::Container(CreateContainer::new(
+                    parts,
+                ))]),
         )
         .await?;
     Ok(())
@@ -107,7 +106,10 @@ pub async fn confirm(
 
 async fn check(data: &Data, user: u64, channel_id: i64) -> Result<Result<Review, &'static str>> {
     if super::super::tag::get_rank(data, user).await? < AccessRank::Helper {
-        return Ok(Err("Only helpers and above can use /void"));
+        return Ok(Err(
+            "Only helpers and above can use /void. If this is your own review and nobody has voted \
+             yet, press Edit on the post, then Withdraw review.",
+        ));
     }
     let Some(review) = ReviewRepository::new(data.db.pool())
         .get_by_thread(channel_id)

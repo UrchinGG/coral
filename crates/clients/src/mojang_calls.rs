@@ -17,6 +17,7 @@ pub enum MojangEndpoint {
     Profile,
     /// sessionserver hasJoined checks.
     Session,
+    Fallback,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -28,13 +29,14 @@ pub enum MojangOutcome {
 }
 
 impl MojangEndpoint {
-    pub const ALL: [Self; 3] = [Self::Names, Self::Profile, Self::Session];
+    pub const ALL: [Self; 4] = [Self::Names, Self::Profile, Self::Session, Self::Fallback];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Names => "names",
             Self::Profile => "profile",
             Self::Session => "session",
+            Self::Fallback => "fallback",
         }
     }
 }

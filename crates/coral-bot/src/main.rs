@@ -8,31 +8,40 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::Result;
 use serenity::all::*;
-use tracing_subscriber::EnvFilter;
+use tokio::sync::mpsc;
+use tracing_subscriber::filter::filter_fn;
+use tracing_subscriber::prelude::*;
+use tracing_subscriber::{EnvFilter, fmt};
 
 use clients::{LocalSkinProvider, MojangClient, SkinProvider};
 use coral_redis::{EventPublisher, RedisPool, SyncEventPublisher};
 use database::Database;
 
 use coral_bot::api::CoralApiClient;
+use coral_bot::failure_log::{self, Failure};
 use coral_bot::framework::{Data, Handler};
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    init_logging();
+    let failures = init_logging();
     let data = init_data().await?;
-    let mut client = build_client(data).await?;
+    let mut client = build_client(data, failures).await?;
     tracing::info!("Starting Coral Bot");
     client.start_autosharded().await?;
     Ok(())
 }
 
-fn init_logging() {
+fn init_logging() -> mpsc::Receiver<Failure> {
     dotenvy::dotenv().ok();
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         EnvFilter::new("info,wgpu_core=error,wgpu_hal=error,naga=error,serenity=warn")
     });
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    let (failure_layer, failures) = failure_log::channel();
+    tracing_subscriber::registry()
+        .with(fmt::layer().with_filter(filter))
+        .with(failure_layer.with_filter(filter_fn(failure_log::is_reported)))
+        .init();
+    failures
 }
 
 async fn init_data() -> Result<Data> {
@@ -124,7 +133,7 @@ fn parse_guild_id(name: &str) -> Option<GuildId> {
     Some(GuildId::new(id))
 }
 
-async fn build_client(data: Data) -> Result<Client> {
+async fn build_client(data: Data, failures: mpsc::Receiver<Failure>) -> Result<Client> {
     let token = Token::from_env("DISCORD_TOKEN").expect("Invalid DISCORD_TOKEN");
     let intents = GatewayIntents::GUILDS | GatewayIntents::GUILD_MESSAGES;
 
@@ -135,6 +144,6 @@ async fn build_client(data: Data) -> Result<Client> {
 
     Ok(Client::builder(token, intents)
         .cache_settings(cache_settings)
-        .event_handler(Arc::new(Handler::new(data)))
+        .event_handler(Arc::new(Handler::new(data, failures)))
         .await?)
 }

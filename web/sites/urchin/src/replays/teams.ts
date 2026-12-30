@@ -1,3 +1,5 @@
+import { TEAM_COLORS, type TeamName } from "@shared/teams";
+
 export interface Team {
   name: string;
   color: string;
@@ -5,26 +7,20 @@ export interface Team {
   known: boolean;
 }
 
-const TEAMS = [
-  { name: "Red", color: "#ff5555", dyes: ["#ff0000", "#ff5555", "#aa0000"] },
-  { name: "Blue", color: "#5555ff", dyes: ["#0000ff", "#5555ff", "#0000aa"] },
-  {
-    name: "Green",
-    color: "#55ff55",
-    dyes: ["#48cc18", "#55ff55", "#00aa00", "#008000"],
-  },
-  { name: "Yellow", color: "#ffff55", dyes: ["#ffff00", "#ffff55"] },
-  { name: "Aqua", color: "#55ffff", dyes: ["#00ffff", "#55ffff", "#00aaaa"] },
-  { name: "White", color: "#ffffff", dyes: ["#ffffff"] },
-  {
-    name: "Pink",
-    color: "#ff55ff",
-    dyes: ["#ef83a4", "#ff55ff", "#aa00aa", "#800080"],
-  },
-  { name: "Gray", color: "#555555", dyes: ["#808080", "#555555", "#aaaaaa"] },
-].map(({ name, color, dyes }, order) => ({
-  team: { name, color, order, known: true },
-  dyes,
+const DYES: Record<TeamName, string[]> = {
+  Red: ["#ff0000", "#ff5555", "#aa0000"],
+  Blue: ["#0000ff", "#5555ff", "#0000aa"],
+  Green: ["#48cc18", "#55ff55", "#00aa00", "#008000"],
+  Yellow: ["#ffff00", "#ffff55"],
+  Aqua: ["#00ffff", "#55ffff", "#00aaaa"],
+  White: ["#ffffff"],
+  Pink: ["#ef83a4", "#ff55ff", "#aa00aa", "#800080"],
+  Gray: ["#808080", "#555555", "#aaaaaa"],
+};
+
+const TEAMS = (Object.keys(TEAM_COLORS) as TeamName[]).map((name, order) => ({
+  team: { name, color: TEAM_COLORS[name], order, known: true },
+  dyes: DYES[name],
 }));
 
 export const teamDyed = (color: string): Team =>

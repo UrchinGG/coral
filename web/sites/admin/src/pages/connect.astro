@@ -1,0 +1,131 @@
+---
+import Admin from "@/layouts/Admin.astro";
+---
+
+<Admin title="Connect an app" crumbs={false}>
+  <section class="connect" aria-live="polite">
+    <h1>Connect an app</h1>
+    <p class="message">Loading…</p>
+    <div class="details" hidden>
+      <p class="target"></p>
+      <ul>
+        <li>It can read what your staff rank can see in the dashboard.</li>
+        <li>It can't change anything, and never sees API keys or IPs.</li>
+        <li>You can disconnect it on your account page at any time.</li>
+      </ul>
+      <p class="warning">Only allow this if you just started it yourself.</p>
+      <div class="actions">
+        <button type="button" class="button" data-answer="deny">
+          Deny
+        </button>
+        <button type="button" class="button primary" data-answer="approve">
+          Allow
+        </button>
+      </div>
+    </div>
+  </section>
+</Admin>
+
+<script>
+  import { call, load } from "@/lib/api";
+  import { can, session } from "@/lib/session";
+
+  interface SignIn {
+    app: string;
+    site: string | null;
+  }
+
+  const message = document.querySelector<HTMLElement>(".message")!;
+  const details = document.querySelector<HTMLElement>(".details")!;
+  const buttons = details.querySelectorAll<HTMLButtonElement>("[data-answer]");
+  const id = new URLSearchParams(location.search).get("request") ?? "";
+  const request = `/connections/requests/${encodeURIComponent(id)}`;
+
+  const EXPIRED =
+    "This sign-in has expired or was already answered. Start again from your app.";
+
+  async function answer(choice: string) {
+    for (const button of buttons) button.disabled = true;
+    try {
+      const { redirect_to } = await call<{ redirect_to: string }>(
+        `${request}/${choice}`,
+        "POST",
+      );
+      details.hidden = true;
+      message.textContent = "Done. You can go back to your app.";
+      message.hidden = false;
+      location.assign(redirect_to);
+    } catch (error) {
+      details.hidden = true;
+      message.textContent = (error as Error).message;
+      message.hidden = false;
+    }
+  }
+
+  if (!can(await session(), "staff")) {
+    message.textContent = "Only Urchin staff can connect apps.";
+  } else {
+    const signIn = id
+      ? await load<SignIn>(request).catch(() => undefined)
+      : undefined;
+    if (signIn) {
+      details.querySelector(".target")!.textContent = signIn.site
+        ? `An app calling itself “${signIn.app}” wants to connect through ${signIn.site}.`
+        : `An app on this computer calling itself “${signIn.app}” wants to connect.`;
+      for (const button of buttons)
+        button.addEventListener("click", () => answer(button.dataset.answer!));
+      message.hidden = true;
+      details.hidden = false;
+    } else {
+      message.textContent = EXPIRED;
+    }
+  }
+</script>
+
+<style>
+  .connect {
+    display: grid;
+    gap: 1rem;
+    max-width: 32rem;
+    padding: 1.25rem;
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius);
+    background: var(--color-panel);
+
+    & h1 {
+      color: var(--color-text-strong);
+      font-size: var(--text-lg);
+      font-weight: 600;
+    }
+  }
+
+  .details:not([hidden]) {
+    display: grid;
+    gap: 1rem;
+
+    & ul {
+      display: grid;
+      gap: 0.375rem;
+      padding-left: 1.25rem;
+      color: var(--color-text-secondary);
+      font-size: var(--text-sm);
+      list-style: disc;
+    }
+  }
+
+  .target {
+    color: var(--color-text-strong);
+    overflow-wrap: anywhere;
+  }
+
+  .warning {
+    color: var(--color-warning);
+    font-size: var(--text-sm);
+  }
+
+  .actions {
+    display: flex;
+    gap: 0.5rem;
+    justify-content: flex-end;
+  }
+</style>

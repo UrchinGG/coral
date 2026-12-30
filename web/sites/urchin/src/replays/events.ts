@@ -1,4 +1,4 @@
-import type { ChatLine } from "../viewer/pkg/replay_viewer.js";
+import type { Bridge, ChatLine } from "../viewer/pkg/replay_viewer.js";
 import type { Player } from "./match";
 import { colored, withoutPictographs } from "./mctext";
 import { teamNamed, type Team } from "./teams";
@@ -7,7 +7,8 @@ export type GameEvent =
   | { t: number; kind: "kill"; victim: Player; actor: Player }
   | { t: number; kind: "final"; victim: Player; actor?: Player }
   | { t: number; kind: "bed"; team: Team; actor?: Player }
-  | { t: number; kind: "eliminated"; team: Team };
+  | { t: number; kind: "eliminated"; team: Team }
+  | { t: number; kind: "bridge"; actor: Player; blocks: number };
 
 export type EventKind = GameEvent["kind"];
 
@@ -16,6 +17,7 @@ export const EVENT_LABELS: Record<EventKind, string> = {
   final: "Final Kill",
   bed: "Bed Broken",
   eliminated: "Team Eliminated",
+  bridge: "Bridge",
 };
 
 const BED = /^BED DESTRUCTION > (\w+) Bed\b/;
@@ -23,7 +25,11 @@ const ELIMINATED = /^TEAM ELIMINATED > (\w+) Team has been eliminated/;
 const FINAL = /^(?:\[[^\]]+\] )?(\S+) (.*?)FINAL KILL!?$/;
 const DEATH = /\b(?:was|fell|slipped|be)\b/i;
 
-export const readEvents = (chat: ChatLine[], players: Player[]) => {
+export const readEvents = (
+  chat: ChatLine[],
+  bridges: Bridge[],
+  players: Player[],
+) => {
   const patterns = players.map((player) => ({
     player,
     pattern: new RegExp(
@@ -65,7 +71,13 @@ export const readEvents = (chat: ChatLine[], players: Player[]) => {
   };
 
   const events = chat.flatMap((line) => read(line) ?? []);
-  return [...events, ...eliminations(events, players)].sort(
+  const built = bridges.map(({ player, startMs, blocks }): GameEvent => ({
+    t: startMs,
+    kind: "bridge",
+    actor: players[player],
+    blocks,
+  }));
+  return [...events, ...eliminations(events, players), ...built].sort(
     (a, b) => a.t - b.t,
   );
 };
@@ -100,7 +112,7 @@ const eliminations = (events: GameEvent[], players: Player[]): GameEvent[] => {
 export const involved = (event: GameEvent) =>
   event.kind === "eliminated"
     ? undefined
-    : event.kind === "bed"
+    : event.kind === "bed" || event.kind === "bridge"
       ? event.actor
       : (event.actor ?? event.victim);
 
@@ -120,5 +132,7 @@ export const feedText = (event: GameEvent) => {
         : [team(event.team), " bed was broken"];
     case "eliminated":
       return [team(event.team), " team was eliminated"];
+    case "bridge":
+      return [player(event.actor), ` bridged ${event.blocks} blocks`];
   }
 };

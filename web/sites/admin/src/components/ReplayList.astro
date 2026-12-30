@@ -1,0 +1,474 @@
+<section id="replay-list" class="list">
+  <div data-filters></div>
+  <p class="bad" data-unavailable role="status" hidden></p>
+  <div class="table">
+    <div class="table-row replay-row head">
+      <span>Map</span>
+      <span>Players</span>
+      <span class="num">Length</span>
+      <span>Played</span>
+      <span>State</span>
+      <span></span>
+    </div>
+    <div data-rows></div>
+  </div>
+  <p class="muted" data-status role="status">
+    Loading replays…
+  </p>
+  <button type="button" class="button" data-more hidden>
+    Load more
+  </button>
+</section>
+
+<style is:global>
+  .table-row.replay-row {
+    grid-template-columns:
+      minmax(150px, 1fr) minmax(260px, 3.4fr) 56px
+      96px 76px 62px;
+    min-width: 800px;
+
+    &:not(.head) {
+      cursor: pointer;
+
+      &:hover,
+      &:has([aria-expanded="true"]) {
+        background: var(--color-surface-hover);
+      }
+    }
+  }
+
+  .replay:first-child .replay-row {
+    border-top: 1px solid var(--color-divider);
+  }
+
+  .replay-toggle {
+    display: grid;
+    gap: 2px;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+
+    & span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    & .strong {
+      font-weight: 600;
+    }
+
+    & .dim {
+      font-size: var(--text-xs);
+    }
+  }
+
+  .replay-names {
+    & > span:not(:last-child) {
+      margin-right: 9px;
+    }
+
+    & .count {
+      display: inline-block;
+      min-width: 18px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    & .searched {
+      font-weight: 700;
+    }
+
+    & .tagged::before {
+      content: "";
+      display: inline-block;
+      width: 13px;
+      height: 13px;
+      margin-right: 3px;
+      vertical-align: -2px;
+      background: var(--tag-color);
+      mask: var(--tag-icon) center / contain no-repeat;
+    }
+  }
+
+  .replay .row-detail {
+    gap: 14px;
+    padding: 14px;
+    font-size: var(--text-sm);
+  }
+
+  .replay-match {
+    display: grid;
+    grid-template-columns: minmax(0, 1.7fr) minmax(260px, 1fr);
+    gap: 24px;
+    align-items: start;
+
+    @media (max-width: 1000px) {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  .replay-teams {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(270px, 1fr));
+    gap: 14px 24px;
+  }
+
+  .replay-player {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 20px 20px 20px;
+    gap: 6px;
+    align-items: center;
+    min-height: 26px;
+
+    & .who {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 3px 8px;
+      align-items: center;
+      min-width: 0;
+    }
+
+    & .face {
+      flex: none;
+      width: 18px;
+      height: 18px;
+      border-radius: 3px;
+      background: var(--color-border);
+      color: var(--color-text-muted);
+      font-size: var(--text-xs);
+      line-height: 18px;
+      text-align: center;
+      image-rendering: pixelated;
+    }
+
+    &.replay-team-head {
+      border-bottom: 1px solid var(--color-divider);
+      font-size: var(--text-xs);
+      font-weight: 600;
+    }
+  }
+
+  .replay-events {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+
+    & ol {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      max-height: 340px;
+      margin: 0;
+      padding: 0;
+      overflow-y: auto;
+      list-style: none;
+    }
+
+    & li {
+      display: grid;
+      grid-template-columns: 44px minmax(0, 1fr);
+      color: var(--color-text-secondary);
+      overflow-wrap: anywhere;
+    }
+
+    & a {
+      color: var(--color-text-muted);
+      font-variant-numeric: tabular-nums;
+      text-decoration: none;
+
+      &:hover {
+        color: var(--color-text-strong);
+        text-decoration: underline;
+      }
+    }
+  }
+
+  .replay-foot {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 20px;
+    padding-top: 12px;
+    border-top: 1px solid var(--color-divider);
+  }
+</style>
+
+<script>
+  import { load } from "@/lib/api";
+  import {
+    filterBar,
+    rangeStart,
+    TIME_RANGES,
+    type FilterField,
+    type FilterState,
+    type Pick,
+  } from "@/lib/filterbar";
+  import { titleCase } from "@/lib/format";
+  import type { Labels } from "@/lib/members";
+  import {
+    replayEntry,
+    URCHIN,
+    type Replay,
+    type TagLabel,
+  } from "@/lib/replays";
+  import { can, session } from "@/lib/session";
+  import { moment } from "@/lib/time";
+
+  interface Page {
+    items: Replay[];
+    next_cursor: string | null;
+    labels: Labels;
+  }
+
+  interface Facets {
+    maps: string[];
+    modes: { game: string; mode: string }[];
+    requesters: string[];
+    tags: TagLabel[];
+    labels: Labels;
+  }
+
+  type Params = Record<string, string>;
+  type Filter = FilterField & { params: (value: string) => Params };
+
+  const ALL = "all";
+  const NO_FACETS: Facets = {
+    maps: [],
+    modes: [],
+    requesters: [],
+    tags: [],
+    labels: { discord: {}, minecraft: {} },
+  };
+  /** Filters kept from a link even when nothing on offer matches them, so it never shows more. */
+  const FROM_FACETS = new Set(["mode", "map", "tag", "by"]);
+  const LENGTHS = [5, 10, 15, 20, 30].map(minutes);
+  const STATES = ["ready", "recording", "queued", "failed"].map((state) => ({
+    value: state,
+    label: titleCase(state),
+  }));
+  const staff = can(await session(), "staff");
+  /** Staff start from what can be watched; others see everything they submitted. */
+  const FIRST_STATE = staff ? STATES[0] : undefined;
+
+  const root = document.getElementById("replay-list")!;
+  const part = <T extends HTMLElement>(name: string) =>
+    root.querySelector<T>(`[data-${name}]`)!;
+  const same = (label: string): Pick => ({ value: label, label });
+
+  function minutes(count: number): Pick {
+    return { value: String(count), label: `${count} min` };
+  }
+
+  function parseMinutes(raw: string) {
+    const count = Number.parseInt(raw, 10);
+    return count > 0 && count <= 600 ? minutes(count) : null;
+  }
+
+  function parseDate(raw: string): Pick | null {
+    const at = new Date(raw);
+    if (Number.isNaN(at.getTime())) return null;
+    const value = at.toISOString();
+    return { value, label: moment(value) };
+  }
+
+  const requestedBy = (facets: Facets): Filter => ({
+    key: "by",
+    label: "Requested By",
+    values: () =>
+      facets.requesters.map((id) => ({
+        value: id,
+        label: id === URCHIN ? "Urchin" : (facets.labels.discord[id] ?? id),
+      })),
+    params: (requested_by) => ({ requested_by }),
+  });
+
+  const filtersOf = (facets: Facets): Filter[] => [
+    {
+      key: "mode",
+      label: "Mode",
+      values: () =>
+        facets.modes.map(({ game, mode }) => ({
+          value: `${game}/${mode}`,
+          label: `${game} ${mode}`,
+        })),
+      params: (value) => {
+        const [game, mode = ""] = value.split("/");
+        return { game, mode };
+      },
+    },
+    {
+      key: "map",
+      label: "Map",
+      values: () => facets.maps.map(same),
+      params: (map) => ({ map }),
+    },
+    {
+      key: "tag",
+      label: "Tagged Player",
+      values: () => [
+        { value: "any", label: "Any tag" },
+        ...facets.tags.map((tag) => ({
+          value: tag.tag_type,
+          label: tag.display_name,
+        })),
+      ],
+      params: (tag) => ({ tag }),
+    },
+    {
+      key: "from",
+      label: "Played After",
+      input: "datetime-local",
+      parse: parseDate,
+      params: (from) => ({ from }),
+    },
+    {
+      key: "to",
+      label: "Played Before",
+      input: "datetime-local",
+      parse: parseDate,
+      params: (to) => ({ to }),
+    },
+    {
+      key: "longer",
+      label: "At Least",
+      values: () => LENGTHS,
+      parse: parseMinutes,
+      params: (min_minutes) => ({ min_minutes }),
+    },
+    {
+      key: "shorter",
+      label: "At Most",
+      values: () => LENGTHS,
+      parse: parseMinutes,
+      params: (max_minutes) => ({ max_minutes }),
+    },
+    ...(staff ? [requestedBy(facets)] : []),
+    {
+      key: "source",
+      label: "Source",
+      values: () => [
+        { value: "review", label: "Tag review" },
+        { value: "other", label: "Not in a review" },
+      ],
+      params: (source) => ({ reviewed: String(source === "review") }),
+    },
+    {
+      key: "state",
+      label: "State",
+      values: () => STATES,
+      params: (state) => ({ state }),
+    },
+  ];
+
+  const facets = await load<Facets>("/recorder/replays/facets").catch(
+    (error: Error) => {
+      const unavailable = part("unavailable");
+      unavailable.textContent = `Some filters could not be loaded: ${error.message}`;
+      unavailable.hidden = false;
+      return NO_FACETS;
+    },
+  );
+  const filters = filtersOf(facets);
+  const state: FilterState = { q: "", picks: {}, range: ALL };
+  let cursor: string | null = null;
+  let generation = 0;
+
+  function params() {
+    const query = new URLSearchParams();
+    if (state.q) query.set("q", state.q);
+    const start = rangeStart(state.range);
+    if (start) query.set("from", start);
+    for (const filter of filters) {
+      const pick = state.picks[filter.key];
+      if (!pick) continue;
+      for (const [name, value] of Object.entries(filter.params(pick.value)))
+        query.set(name, value);
+    }
+    return query;
+  }
+
+  async function fetchPage(reset: boolean) {
+    const mine = reset ? ++generation : generation;
+    if (reset) cursor = null;
+    const query = params();
+    if (cursor) query.set("cursor", cursor);
+    const terms = state.q.toLowerCase().split(/\s+/).filter(Boolean);
+    part("status").textContent = "Loading replays…";
+    part("more").hidden = true;
+    try {
+      const page = await load<Page>(`/recorder/replays?${query}`);
+      if (mine !== generation) return;
+      const entries = page.items.map((replay) =>
+        replayEntry(replay, { labels: page.labels, terms, staff }),
+      );
+      if (reset) part("rows").replaceChildren(...entries);
+      else part("rows").append(...entries);
+      cursor = page.next_cursor;
+      part("status").textContent = part("rows").children.length
+        ? ""
+        : query.size || staff
+          ? "No replay matches these filters."
+          : "You haven't submitted any replays yet.";
+    } catch (error) {
+      if (mine !== generation) return;
+      part("status").textContent = (error as Error).message;
+    }
+    part("more").hidden = cursor === null;
+  }
+
+  function syncUrl() {
+    const query = new URLSearchParams();
+    if (state.q) query.set("q", state.q);
+    if (state.range && state.range !== ALL) query.set("range", state.range);
+    for (const [key, pick] of Object.entries(state.picks))
+      if (key !== "state" || pick.value !== FIRST_STATE?.value)
+        query.set(key, pick.value);
+    if (FIRST_STATE && !state.picks.state) query.set("state", ALL);
+    history.replaceState(
+      null,
+      "",
+      `${location.pathname}${query.size ? `?${query}` : ""}`,
+    );
+  }
+
+  async function restore() {
+    const query = new URLSearchParams(location.search);
+    state.q = query.get("q") ?? "";
+    const range = query.get("range");
+    if (TIME_RANGES.some(([key]) => key === range)) state.range = range;
+    if (FIRST_STATE && !query.has("state")) state.picks.state = FIRST_STATE;
+    for (const { key, values, parse } of filters) {
+      const value = query.get(key);
+      if (!value) continue;
+      const known = (await values?.())?.find((pick) => pick.value === value);
+      const pick =
+        known ??
+        parse?.(value) ??
+        (FROM_FACETS.has(key) ? { value, label: value } : null);
+      if (pick) state.picks[key] = pick;
+    }
+  }
+
+  await restore();
+  part("filters").replaceWith(
+    filterBar({
+      placeholder: "Search player, map, mode or replay ID",
+      state,
+      fields: filters,
+      ranges: TIME_RANGES,
+      onChange: () => {
+        syncUrl();
+        fetchPage(true);
+      },
+    }).element,
+  );
+  part("more").addEventListener("click", () => fetchPage(false));
+  fetchPage(true);
+</script>

@@ -181,6 +181,6 @@ impl Sidebar {
     }
 }
 
-fn is_emoji(character: char) -> bool {
+pub fn is_emoji(character: char) -> bool {
     matches!(character, '\u{200D}' | '\u{FE0F}' | '\u{2600}'..='\u{27BF}' | '\u{2B00}'..='\u{2BFF}' | '\u{1F000}'..='\u{1FAFF}')
 }

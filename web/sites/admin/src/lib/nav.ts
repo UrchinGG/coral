@@ -31,6 +31,7 @@ export const SECTIONS: Section[] = [
         needs: "reviews_manage",
       },
       { title: "Shared Accounts", path: "/urchin/shared", needs: "staff" },
+      { title: "Replays", path: "/urchin/replays", needs: "signed_in" },
       { title: "Replay Bots", path: "/urchin/recorder", needs: "staff" },
     ],
   },

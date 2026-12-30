@@ -1,9 +1,11 @@
 import type { Camera, Viewer } from "../viewer/pkg/replay_viewer.js";
 import { CAMERAS } from "./cameras";
 import { bindCanvas } from "./canvas";
+import { bindClip } from "./clip";
 import { $, afterPaint, clock, h } from "./dom";
 import { fileSource, startViewer } from "./engine";
 import { EVENT_LABELS, feedText, involved, type GameEvent } from "./events";
+import { reopenWithWebGl, takeWebGpuFailure, watchWebGpu } from "./gpu";
 import { bindHud } from "./hud";
 import { bindKeys } from "./keys";
 import { bindLibrary } from "./library";
@@ -51,14 +53,18 @@ const cameras = matchMedia("(any-pointer: fine)").matches
   ? CAMERAS
   : CAMERAS.filter(({ id }) => id !== "fly");
 const requestedRecording = requested.id
-  ? recordingSource(requested.id, requested.key)
+  ? recordingSource(requested.id)
   : undefined;
+
+const requestedHref = location.href;
+let reopenHref = () => requestedHref;
 
 const run = async (viewer: Viewer) => {
   const stage = $("#stage");
   const help = $<HTMLDialogElement>("#help");
   const copy = $("#copy-moment");
   let session: Session | undefined;
+  let source: SourceLink | undefined;
   let opening = 0;
   let ticked = 0;
 
@@ -130,6 +136,7 @@ const run = async (viewer: Viewer) => {
       const state = player && stateOf(match, player, presence, time);
       const finalDeath =
         player &&
+        !clip.isOpen() &&
         state === "out" &&
         last.player === player &&
         last.state !== "out";
@@ -176,6 +183,7 @@ const run = async (viewer: Viewer) => {
 
   const open = async (input: File | NonNullable<typeof requestedRecording>) => {
     const current = ++opening;
+    clip.cancel();
     const restoreTitle = showLoadingTitle();
     hideError();
     loading.progress(null);
@@ -203,20 +211,27 @@ const run = async (viewer: Viewer) => {
       session = {
         match,
         everyFrame: [
-          showTimeline(
+          timeline.show(
             match,
             input === requestedRecording ? requested.marks : [],
           ),
           hud.show(match),
           sound.show(viewer.soundNames),
         ],
-        everyTick: [panel.show(match), showPill(match), watchAfterFinal(match)],
+        everyTick: [
+          panel.show(match),
+          showPill(match),
+          timeline.showBridges(match),
+          watchAfterFinal(match),
+        ],
       };
       showSkins(viewer, match.info.skins);
       showSummary(match, name, bytes);
+      clip.show(match);
       copy.hidden = !link;
       copy.onclick = link ? () => copyMoment(link) : null;
       keepSource(link);
+      source = link;
       stage.toggleAttribute("data-empty", false);
       library.setOpen(false);
       loading.progress(DECODED);
@@ -233,7 +248,7 @@ const run = async (viewer: Viewer) => {
 
   const playback = bindPlayback(viewer, seekBy, setCamera);
   const sound = bindSound(viewer);
-  const showTimeline = bindTimeline(seek);
+  const timeline = bindTimeline(seek);
   const hud = bindHud(() => stage.toggleAttribute("data-chat", false));
   const panel = bindPanel({ seekBefore, jump, follow, step: stepEvent });
   const showPill = bindPill(stepPlayer, {
@@ -245,6 +260,8 @@ const run = async (viewer: Viewer) => {
     if (tags.length) showTagTip(tags, clientX, clientY);
     else hideTagTip();
   });
+  const clip = bindClip(viewer, () => library.setOpen(false));
+  $("#library-toggle").addEventListener("click", clip.close);
   bindTooltips();
   if (viewer.adapter.software) showGpuNotice();
   $("#help-toggle").addEventListener("click", () => help.showModal());
@@ -263,14 +280,23 @@ const run = async (viewer: Viewer) => {
     Comma: () => stepPlayer(-1),
     Period: () => stepPlayer(1),
     KeyT: openChat,
+    KeyI: () => clip.mark("start"),
+    KeyO: () => clip.mark("end"),
     KeyP: () => viewer.toggle(),
     "?": () => help.showModal(),
-    Escape: () => (hud.isOpen() ? hud.close() : library.setOpen(false)),
+    Escape: () => {
+      if (hud.isOpen()) return hud.close();
+      library.setOpen(false);
+      clip.close();
+    },
   });
 
   const frame = (time: number) => {
+    requestAnimationFrame(frame);
+    if (clip.isRendering()) return;
     viewer.frame(time);
     playback.update();
+    clip.update();
     if (session) {
       for (const update of session.everyFrame) update(viewer.time);
       if (time - ticked > TICK_MS) {
@@ -281,15 +307,20 @@ const run = async (viewer: Viewer) => {
         }
       }
     }
-    requestAnimationFrame(frame);
   };
   requestAnimationFrame(frame);
+
+  const momentHref = () =>
+    source
+      ? momentLink(source, now(), viewer.camera, watched())
+      : location.href;
 
   const { time, camera, player, chat, autoplay } = requested;
   const match = requestedRecording ? await open(requestedRecording) : undefined;
   if (!match) {
     loading.done();
     library.setOpen(true);
+    reopenHref = momentHref;
     return open;
   }
   const suspect = match.players.find(({ suspect }) => suspect);
@@ -310,8 +341,13 @@ const run = async (viewer: Viewer) => {
   }
   if (chat) openChat();
   if (autoplay) viewer.toggle();
+  reopenHref = momentHref;
   return open;
 };
+
+watchWebGpu((reason) => reopenWithWebGl(reopenHref(), reason));
+const failure = takeWebGpuFailure();
+if (failure) toast(`WebGPU failed, so this is using WebGL: ${failure}`, 12000);
 
 const started = startViewer($<HTMLCanvasElement>("#view")).then(run);
 const library = bindLibrary((input) => started.then((open) => open(input)));

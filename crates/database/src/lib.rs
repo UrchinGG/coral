@@ -21,6 +21,7 @@ mod periods;
 mod plugin_registry;
 mod pool;
 mod recorder;
+mod replay_library;
 mod replay_recordings;
 mod review_guide;
 mod review_rules;
@@ -64,19 +65,25 @@ pub use minecraft_clients::{CLIENT_RETENTION_DAYS, MinecraftClient, MinecraftCli
 pub use periods::{Period, to_eastern, yearly_reset};
 pub use plugin_registry::{
     DisabledEntry, InstalledWithLatest, NewPlugin, NewRelease, OwnedPluginSummary, Plugin,
-    PluginInstall, PluginRating, PluginRegistryRepository, PluginRelease, PluginSortConfig,
-    PluginSortMode, PluginSummary, ReleaseBody,
+    PluginInstall, PluginRating, PluginRegistryRepository, PluginRelease, PluginSortMode,
+    PluginSummary, ReleaseBody,
 };
 pub use pool::{Database, PoolSettings};
 pub use recorder::{RecorderAccount, RecorderProxy, RecorderRepository, RecorderState};
-pub use replay_recordings::{ReplayRecording, ReplayRecordingRepository, suspect_watch_url};
+pub use replay_library::{
+    GameMode, LibraryReplay, MomentKind, ReplayFacets, ReplayFilter, ReplayLibrary, ReplayMoment,
+    ReplayPage, ReplayPlayer, ReplayPosition, ReplaySummary, TaggedWith,
+};
+pub use replay_recordings::{
+    REPLAY_NOT_FOUND_DETAIL, ReplayRecording, ReplayRecordingRepository, suspect_watch_url,
+};
 pub use review_guide::{ReviewGuideConfig, ReviewGuideRepository};
 pub use review_rules::{ReviewRules, ReviewRulesRepository};
 pub use reviews::{
-    CastOutcome, ConfirmState, ContributedMedia, Evidence, EvidenceKind, EvidencePrompt,
-    PlayerSnapshot, PromptOutcome, PromptTally, PublishedAttachment, RequestStatus, RequestTally,
-    RequestVoteChange, Review, ReviewError, ReviewRepository, ReviewStatus, Revision,
-    RevisionRequest, StagedMedia, Tally, Vote, VoteKind,
+    CastOutcome, ConfirmState, ContributedMedia, EditLock, Evidence, EvidenceKind,
+    EvidenceProgress, EvidencePrompt, PlayerSnapshot, PromptOutcome, PromptTally,
+    PublishedAttachment, RequestStatus, RequestTally, RequestVoteChange, Review, ReviewError,
+    ReviewRepository, ReviewStatus, Revision, RevisionRequest, StagedMedia, Tally, Vote, VoteKind,
 };
 pub use sessions::{SessionMarker, SessionRepository};
 pub use sqlx::{Error as SqlxError, PgConnection, Postgres, Transaction};

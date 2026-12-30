@@ -10,7 +10,7 @@ services and [PRODUCT.md](PRODUCT.md) covers the product and its rules for the w
 crates/coral-api        axum HTTP API behind everything else; OpenAPI at its root
 crates/coral-bot        main Discord bot (serenity): stats, tags, evidence, reviews
 crates/coral-sync       second bot: account linking and Minecraft verification
-crates/coral-admin      staff dashboard backend; embeds web/sites/admin/dist
+crates/coral-admin      staff dashboard backend and MCP server; embeds web/sites/admin/dist
 crates/mc-verify        1.8 Minecraft server players join to prove account ownership
 crates/database         most Postgres queries, and the migration runner
 crates/coral-redis      Redis: rate limits, sessions, events, call history
@@ -20,9 +20,8 @@ crates/blacklist        tag rules, permissions and scoring
 crates/reqlog           API request log: entries, partitions, rollups
 crates/render           rendered image cards and skins
 crates/expr             small expression evaluator over JSON values
-crates/mc-proto         Minecraft protocol codec, compression, crypto
+crates/mc-proto         encryption for the Minecraft login handshake
 crates/starfish-crypto  Starfish tokens, unlock keys and attestation
-crates/migration        one-off MongoDB to Postgres importer, not schema migrations
 migrations/             Postgres schema, applied by crates/database on connect
 web/                    Astro sites: urchin.gg, Starfish, admin dashboard (web/README.md)
 replay/                 separate Cargo workspace: wasm replay viewer and recorder (replay/README.md)

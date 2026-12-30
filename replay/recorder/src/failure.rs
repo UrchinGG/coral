@@ -64,7 +64,7 @@ impl Failure {
         if starts_with_any(&REPLAY_NOT_FOUND) {
             return Some(Failure::new(
                 FailureCode::InvalidReplay,
-                "Replay was not found on Hypixel.",
+                database::REPLAY_NOT_FOUND_DETAIL,
             ));
         }
         if starts_with_any(&NO_PERMISSION) {

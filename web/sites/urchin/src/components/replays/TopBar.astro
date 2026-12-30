@@ -26,6 +26,18 @@ import Icon from "./Icon.astro";
   </div>
   <nav class="actions card" aria-label="Replay">
     <button
+      id="clip-toggle"
+      class="icon-button"
+      type="button"
+      aria-label="Make a Clip"
+      aria-controls="clip"
+      aria-expanded="false"
+      data-tip
+      hidden
+    >
+      <Icon name="clip" />
+    </button>
+    <button
       id="copy-moment"
       class="icon-button"
       type="button"

@@ -13,9 +13,7 @@ pub enum SnapshotResult {
 }
 
 #[derive(Debug, FromRow)]
-#[allow(dead_code)]
 struct SnapshotRow {
-    id: i64,
     is_baseline: bool,
     data: Value,
     timestamp: DateTime<Utc>,
@@ -137,7 +135,7 @@ impl<'a> CacheRepository<'a> {
     ) -> Result<Option<Value>, sqlx::Error> {
         let timestamp = with_millis_tolerance(timestamp);
         let baseline: Option<SnapshotRow> = sqlx::query_as(
-            "SELECT id, is_baseline, data, timestamp FROM player_snapshots
+            "SELECT is_baseline, data, timestamp FROM player_snapshots
              WHERE uuid = $1 AND is_baseline = true AND timestamp <= $2
              ORDER BY timestamp DESC LIMIT 1",
         )
@@ -154,7 +152,7 @@ impl<'a> CacheRepository<'a> {
         }
 
         let first: Option<SnapshotRow> = sqlx::query_as(
-            "SELECT id, is_baseline, data, timestamp FROM player_snapshots
+            "SELECT is_baseline, data, timestamp FROM player_snapshots
              WHERE uuid = $1 AND is_baseline = true AND timestamp > $2
              ORDER BY timestamp ASC LIMIT 1",
         )
@@ -288,7 +286,7 @@ impl<'a> CacheRepository<'a> {
         map: impl Fn(&Value) -> Option<T>,
     ) -> Result<Vec<(DateTime<Utc>, T)>, sqlx::Error> {
         let mut stream = sqlx::query_as::<_, SnapshotRow>(
-            "SELECT id, is_baseline, data, timestamp FROM player_snapshots
+            "SELECT is_baseline, data, timestamp FROM player_snapshots
              WHERE uuid = $1 ORDER BY timestamp ASC",
         )
         .bind(uuid)
@@ -329,7 +327,7 @@ impl<'a> CacheRepository<'a> {
         };
 
         let mut stream = sqlx::query_as::<_, SnapshotRow>(
-            "SELECT id, is_baseline, data, timestamp FROM player_snapshots
+            "SELECT is_baseline, data, timestamp FROM player_snapshots
              WHERE uuid = $1 AND timestamp > $2 AND timestamp <= $3
              ORDER BY timestamp ASC",
         )
@@ -374,7 +372,7 @@ impl<'a> CacheRepository<'a> {
         target: DateTime<Utc>,
     ) -> Result<Option<SnapshotRow>, sqlx::Error> {
         let recent: Option<SnapshotRow> = sqlx::query_as(
-            "SELECT id, is_baseline, data, timestamp FROM player_snapshots
+            "SELECT is_baseline, data, timestamp FROM player_snapshots
              WHERE uuid = $1 AND is_baseline = true AND timestamp <= $2
              ORDER BY timestamp DESC LIMIT 1",
         )
@@ -388,7 +386,7 @@ impl<'a> CacheRepository<'a> {
         }
 
         sqlx::query_as(
-            "SELECT id, is_baseline, data, timestamp FROM player_snapshots
+            "SELECT is_baseline, data, timestamp FROM player_snapshots
              WHERE uuid = $1 AND is_baseline = true
              ORDER BY timestamp ASC LIMIT 1",
         )
@@ -444,7 +442,7 @@ impl<'a> CacheRepository<'a> {
 
     async fn get_latest_baseline(&self, uuid: &str) -> Result<Option<SnapshotRow>, sqlx::Error> {
         sqlx::query_as(
-            "SELECT id, is_baseline, data, timestamp FROM player_snapshots
+            "SELECT is_baseline, data, timestamp FROM player_snapshots
              WHERE uuid = $1 AND is_baseline = true
              ORDER BY timestamp DESC LIMIT 1",
         )

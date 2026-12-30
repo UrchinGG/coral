@@ -4,13 +4,13 @@ use serenity::all::*;
 
 use database::{BlacklistRepository, EvidencePostRepository, NewPost, Origin, PostStatus};
 
-use super::media::{current_media, gallery_files};
 use super::ops;
 use crate::framework::Data;
 
 const BASE_TAGS: &[&str] = &["closet_cheater", "blatant_cheater"];
 
 pub async fn reconcile(ctx: &Context, data: &Data) {
+    let listed_at = chrono::Utc::now();
     let Some(threads) = list_forum_threads(ctx, data).await else {
         return;
     };
@@ -33,10 +33,13 @@ pub async fn reconcile(ctx: &Context, data: &Data) {
         }
     }
     let present: Vec<i64> = threads.iter().map(|t| t.id.get() as i64).collect();
-    let removed = repo.delete_missing(&present).await.unwrap_or_else(|e| {
-        tracing::error!("Evidence index reconcile could not prune rows: {e}");
-        0
-    });
+    let removed = repo
+        .delete_missing(&present, listed_at)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!("Evidence index reconcile could not prune rows: {e}");
+            0
+        });
     tracing::info!(
         "evidence index: {} threads, {added} added, {removed} removed",
         threads.len()
@@ -46,7 +49,7 @@ pub async fn reconcile(ctx: &Context, data: &Data) {
 
 pub async fn archive_orphans(ctx: &Context, data: &Data) {
     let orphans = match EvidencePostRepository::new(data.db.pool())
-        .confirmed_without_tag()
+        .live_without_tag()
         .await
     {
         Ok(orphans) => orphans,
@@ -149,17 +152,8 @@ async fn classify(ctx: &Context, data: &Data, thread: &GuildThread, uuid: &str) 
     if holds(&["confirmed_cheater"]) {
         return PostStatus::Confirmed;
     }
-    let thread_id = thread.id.get() as i64;
-    let no_media = current_media(ctx, thread_id)
-        .await
-        .map(|media| gallery_files(&media).is_empty())
-        .unwrap_or(true);
-    let no_replays = EvidencePostRepository::new(data.db.pool())
-        .replays(thread_id)
-        .await
-        .map(|replays| replays.is_empty())
-        .unwrap_or(true);
-    if holds(BASE_TAGS) && no_media && no_replays {
+    // Accepted reviews post their evidence before the tag is confirmed.
+    if holds(BASE_TAGS) {
         PostStatus::Pending
     } else {
         PostStatus::Confirmed

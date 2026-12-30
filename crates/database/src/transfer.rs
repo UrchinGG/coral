@@ -22,6 +22,7 @@ const SNOWFLAKE_COLUMNS: &[(&str, &str)] = &[
     ("review", "voided_by"),
     ("review_evidence", "added_by"),
     ("evidence_post", "pending_by"),
+    ("replay_recordings", "requested_by"),
     ("api_request_subject", "actor_id"),
 ];
 
@@ -783,8 +784,11 @@ async fn log_transfer(
 
 #[cfg(test)]
 mod tests {
+    use uuid::Uuid;
+
     use super::*;
-    use crate::MemberRepository;
+    use crate::replay_recordings::QUEUE;
+    use crate::{MemberRepository, ReplayRecordingRepository};
 
     #[test]
     fn reattributes_only_the_source_strikes() {
@@ -850,6 +854,7 @@ mod tests {
             ("guild_subscriptions", "discord_id"),
             ("session_markers", "discord_id"),
             ("starfish_users", "discord_id"),
+            ("replay_recordings", "requested_by"),
         ] {
             sqlx::query(&format!("DELETE FROM {table} WHERE {column} = ANY($1)"))
                 .bind(&ids[..])
@@ -892,12 +897,18 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+        let _queue = QUEUE.lock().await;
+        let replay = Uuid::new_v4();
+        let recordings = ReplayRecordingRepository::new(&pool);
+        recordings.enqueue(replay, source).await.unwrap();
 
         let outcome = TransferRepository::new(&pool)
             .transfer(source, target, 1)
             .await
             .unwrap();
         assert_eq!(outcome.dropped, vec!["api_key", "uuid"]);
+        let moved = recordings.get(replay).await.unwrap().unwrap();
+        assert_eq!(moved.requested_by, target);
 
         let (remaining,): (i64,) =
             sqlx::query_as("SELECT COUNT(*) FROM members WHERE discord_id = ANY($1)")

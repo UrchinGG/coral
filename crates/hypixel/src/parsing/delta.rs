@@ -1,6 +1,4 @@
-use chrono::{DateTime, Utc};
-
-use super::bedwars::{Mode, ModeStats, Stats, ratio};
+use super::bedwars::{ModeStats, ratio};
 
 #[derive(Clone, Default)]
 pub struct SessionStats {
@@ -43,36 +41,5 @@ impl SessionStats {
     }
     pub fn bblr(&self) -> f64 {
         ratio(self.beds_broken, self.beds_lost)
-    }
-}
-
-pub struct SessionPlayerStats {
-    pub username: String,
-    pub display_name: String,
-    pub rank_prefix: Option<String>,
-    pub experience: u64,
-    pub level_progress: f64,
-    pub games_played: u64,
-    pub started: DateTime<Utc>,
-    pub session_stats: SessionStats,
-}
-
-impl SessionPlayerStats {
-    pub fn from_snapshots(old: &Stats, new: &Stats, mode: Mode, started: DateTime<Utc>) -> Self {
-        let mut session_stats =
-            SessionStats::from_mode_stats(&old.get_mode_stats(mode), &new.get_mode_stats(mode));
-        session_stats.experience = new.experience.saturating_sub(old.experience);
-        session_stats.games_played = new.games_played.saturating_sub(old.games_played);
-
-        Self {
-            username: new.username.clone(),
-            display_name: new.display_name.clone(),
-            rank_prefix: new.rank_prefix.clone(),
-            experience: session_stats.experience,
-            level_progress: session_stats.experience as f64 / 5000.0,
-            games_played: session_stats.games_played,
-            started,
-            session_stats,
-        }
     }
 }

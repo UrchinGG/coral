@@ -1,0 +1,23 @@
+name: Discord problem
+description: Something is wrong with the Discord bot or server
+labels: [bug, discord bot]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Where is the problem?
+      options:
+        - Bot
+        - Server
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What went wrong?
+      description: What you did, what happened, and what you expected instead. For the bot, include the command you ran. Screenshots help, but issues are public, so hide anything private.
+      placeholder: |
+        I ran /session for player "Notch" and the stars gained were the wrong color.
+        I expected them to match their prestige.
+    validations:
+      required: true

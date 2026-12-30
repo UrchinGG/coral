@@ -1,15 +1,15 @@
-use std::collections::HashMap;
-
 use anyhow::Result;
 use blacklist::EMOTE_TAG;
+use chrono::{Duration, Utc};
 use serenity::all::*;
 
 use database::{
-    BlacklistRepository, EvidenceKind, PublishedAttachment, ReviewError, ReviewRepository,
-    ReviewStatus,
+    BlacklistRepository, Evidence, EvidenceKind, PublishedAttachment, ReviewError,
+    ReviewRepository, ReviewStatus,
 };
 
 use super::super::channel::player_snapshot;
+use super::posted::{Matched, match_media, media_urls};
 use super::render::{self, MediaUrls, PostState};
 use super::{ForumTags, Loaded, custom_id, deadline, face_attachment, face_filename, load_live};
 use crate::framework::Data;
@@ -17,6 +17,7 @@ use crate::interact;
 use crate::utils::discord_media::message_media;
 use crate::utils::{separator, text};
 
+const UPLOAD_WINDOW: Duration = Duration::minutes(5);
 const CARD_FILENAME: &str = "bedwars.png";
 const CONFIRMED_REFUSAL: &str =
     "This player is a confirmed cheater. Only staff can change a confirmed tag.";
@@ -206,8 +207,15 @@ pub async fn submit(
         repo.set_player_snapshot(review.id, snapshot).await?;
         review.player = Some(snapshot);
     }
-    let loaded = Loaded { review, ..loaded };
-    let result = create_post(ctx, data, &loaded).await;
+    let mut loaded = Loaded { review, ..loaded };
+    let result = async {
+        // An upload may have finished after the button was pressed. None can be added any more.
+        loaded.evidence = repo
+            .evidence(loaded.review.id, loaded.revision.revision)
+            .await?;
+        create_post(ctx, data, &loaded).await
+    }
+    .await;
     let reply = match result {
         Ok(thread_id) => {
             tokio::spawn(post_followups(
@@ -257,12 +265,10 @@ async fn create_post(ctx: &Context, data: &Data, loaded: &Loaded) -> Result<Thre
     let post = render::public_post(
         loaded,
         &PostState {
-            tally: Default::default(),
             revise_supporters: 0,
             votes: &[],
             paused: false,
             edited_at: None,
-            rules: crate::utils::standing::rules(data).await?,
         },
         &MediaUrls::attached(),
     );
@@ -326,14 +332,14 @@ pub async fn rerender_post(ctx: &Context, data: &Data, review_id: i64) {
 }
 
 pub async fn try_rerender_post(ctx: &Context, data: &Data, review_id: i64) -> Result<()> {
-    let Some(loaded) = load_live(ctx, data, review_id).await? else {
+    let _updating = super::post::lock(review_id).await;
+    let Some(mut loaded) = load_live(ctx, data, review_id).await? else {
         return Ok(());
     };
     let Some(thread_id) = loaded.review.thread_id else {
         return Ok(());
     };
     let repo = ReviewRepository::new(data.db.pool());
-    let tally = repo.tally(review_id).await?;
     let revise_supporters = repo.revise_supporters(review_id).await?;
     let votes = repo.active_votes(review_id).await?;
     let paused = repo.edit_session(review_id).await?.is_some();
@@ -344,33 +350,17 @@ pub async fn try_rerender_post(ctx: &Context, data: &Data, review_id: i64) -> Re
     let channel_id = GenericChannelId::new(thread_id as u64);
     let message_id = MessageId::new(thread_id as u64);
     let media = message_media(&ctx.http, channel_id, message_id).await?;
-    let by_attachment: HashMap<u64, String> = media
-        .iter()
-        .map(|m| (m.attachment_id.get(), m.url.clone()))
-        .collect();
-    let urls = MediaUrls {
-        evidence: loaded
-            .evidence
-            .iter()
-            .filter_map(|e| {
-                let url = by_attachment.get(&(e.attachment_id? as u64))?;
-                Some((e.id, url.clone()))
-            })
-            .collect(),
-        face: media
-            .iter()
-            .find(|m| !m.in_gallery && m.filename == face_filename(&loaded.review.player_uuid))
-            .map(|m| m.url.clone()),
-    };
+    let matched = match_media(&loaded.evidence, &media, &[]);
+    let urls = media_urls(&matched, &media, &loaded.review.player_uuid);
+    save_found_ids(&repo, &loaded.evidence, &matched, thread_id).await;
+    loaded.evidence.retain(|e| !matched.absent.contains(&e.id));
     let components = render::public_post(
         &loaded,
         &PostState {
-            tally,
             revise_supporters,
             votes: &votes,
             paused,
             edited_at,
-            rules: crate::utils::standing::rules(data).await?,
         },
         &urls,
     );
@@ -378,18 +368,50 @@ pub async fn try_rerender_post(ctx: &Context, data: &Data, review_id: i64) -> Re
     for item in &media {
         keep = keep.keep(item.attachment_id);
     }
-    ctx.http
-        .edit_message(
-            channel_id,
-            message_id,
-            &EditMessage::new()
-                .flags(MessageFlags::IS_COMPONENTS_V2)
-                .components(components)
-                .attachments(keep),
-            Vec::new(),
-        )
-        .await?;
+    super::post::edit_message(
+        ctx,
+        &loaded.review,
+        thread_id,
+        &EditMessage::new()
+            .flags(MessageFlags::IS_COMPONENTS_V2)
+            .components(components)
+            .attachments(keep),
+        Vec::new(),
+    )
+    .await?;
     Ok(())
+}
+
+/// Saves the ids of files that were found by name without one. A file added just now may still be
+/// uploading, and one found by its place is only a guess.
+pub async fn save_found_ids(
+    repo: &ReviewRepository<'_>,
+    evidence: &[Evidence],
+    matched: &Matched<'_>,
+    thread_id: i64,
+) {
+    let Some(review_id) = evidence.first().map(|e| e.review_id) else {
+        return;
+    };
+    let settled = Utc::now() - UPLOAD_WINDOW;
+    let found: Vec<(String, i64)> = evidence
+        .iter()
+        .filter(|e| e.attachment_id.is_none() && e.added_at < settled)
+        .filter_map(|e| {
+            let file = matched.files.get(&e.id)?;
+            (e.filename.as_deref() == Some(file.filename.as_str()))
+                .then(|| (file.filename.clone(), file.attachment_id.get() as i64))
+        })
+        .collect();
+    if found.is_empty() {
+        return;
+    }
+    if let Err(e) = repo
+        .attach_contributed_media(review_id, thread_id, &found)
+        .await
+    {
+        tracing::warn!("Failed to save file ids of review {review_id}: {e}");
+    }
 }
 
 pub async fn set_forum_tags(
@@ -451,7 +473,8 @@ async fn ping_reviewers(ctx: &Context, data: &Data, thread_id: ThreadId) {
     }
     lines.push(
         ">>> Vote on the validity of the above tag. If the player is not cheating, reject it. \
-         If the player is cheating but the tag type or reason is wrong, request a revision."
+         If the player is cheating but the tag type or reason is wrong, request a revision. \
+         Judge the evidence yourself and don't share your vote here until the review is resolved."
             .to_string(),
     );
     let notice = CreateMessage::new()

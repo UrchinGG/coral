@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: API docs
+    url: https://urchin.gg/docs
+    about: Endpoints, authentication, rate limits and error codes

@@ -13,6 +13,7 @@ use url::Url;
 
 use crate::auth::AuthConfig;
 use crate::discord::DiscordContext;
+use crate::mcp::McpState;
 use crate::state::{AppState, Connections};
 
 mod audit;
@@ -26,6 +27,7 @@ mod flags;
 mod jobs;
 mod layers;
 mod maintenance;
+mod mcp;
 mod names;
 mod perimeter;
 mod permissions;
@@ -78,7 +80,8 @@ async fn main() -> Result<()> {
     name_workers.spawn();
     state.rollups.clone().supervise(state.jobs.clone());
     let api = routes::api_router(state.clone());
-    let app = perimeter::router(auth, state.boot.clone(), api);
+    let mcp = McpState::new(auth.clone(), Arc::new(redis), state.db.pool().clone());
+    let app = perimeter::router(auth, state.boot.clone(), api, mcp);
 
     let port: u16 = env::var("ADMIN_PORT")
         .unwrap_or_else(|_| "8080".into())

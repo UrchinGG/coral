@@ -25,6 +25,7 @@ mod platform;
 mod players;
 mod recorder;
 mod ref_labels;
+mod replays;
 mod request_log;
 mod search;
 mod session;

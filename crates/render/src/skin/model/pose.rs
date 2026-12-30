@@ -55,18 +55,6 @@ impl Pose {
         }
     }
 
-    pub fn walking(t: f32) -> Self {
-        let swing = (t * std::f32::consts::PI * 2.0).sin() * 30.0;
-        Self {
-            head: Rotation::ZERO,
-            body: Rotation::ZERO,
-            left_arm: Rotation::new(-swing, 0.0, -3.0),
-            right_arm: Rotation::new(swing, 0.0, 3.0),
-            left_leg: Rotation::new(swing, 0.0, 0.0),
-            right_leg: Rotation::new(-swing, 0.0, 0.0),
-        }
-    }
-
     pub fn custom() -> PoseBuilder {
         PoseBuilder::default()
     }

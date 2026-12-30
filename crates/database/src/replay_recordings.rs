@@ -2,7 +2,7 @@ use chrono::{DateTime, Duration, Utc};
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
-const COLUMNS: &str = "replay_id, requested_by, public, share_key, state, state_detail, account_id, attempts, \
+pub(crate) const COLUMNS: &str = "replay_id, requested_by, state, state_detail, account_id, attempts, \
      needs_rank_above, duration_ms, size_bytes, played_before, recorded_ms, ready_estimate, queued_at, started_at, finished_at";
 const RANK_ORDER: &str = "ARRAY['none', 'vip', 'vip_plus', 'mvp', 'mvp_plus', 'mvp_plus_plus']";
 const VIEWING_MINUTES: &str = "CASE $2 WHEN 'none' THEN 30 WHEN 'vip' THEN 1440 WHEN 'vip_plus' THEN 2880 WHEN 'mvp' THEN 4320 END";
@@ -17,6 +17,10 @@ const RANKS: [&str; 6] = [
 const VIEWING_MINUTES_BY_RANK: [Option<i64>; 6] =
     [Some(30), Some(1440), Some(2880), Some(4320), None, None];
 const WATCH_PAGE: &str = "https://urchin.gg/replays";
+/// The failure detail of a replay that Hypixel does not have.
+pub const REPLAY_NOT_FOUND_DETAIL: &str = "Replay was not found on Hypixel.";
+/// Hypixel deletes replays after this long, so one not recorded by then is gone.
+const REPLAY_KEPT_DAYS: i32 = 4;
 const ESTIMATE_DRIFT_SECONDS: i32 = 5;
 const DASHED_UUID: &str = "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$";
 
@@ -24,8 +28,6 @@ const DASHED_UUID: &str = "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$";
 pub struct ReplayRecording {
     pub replay_id: Uuid,
     pub requested_by: i64,
-    pub public: bool,
-    pub share_key: String,
     pub state: String,
     pub state_detail: String,
     pub account_id: Option<i64>,
@@ -79,12 +81,7 @@ impl ReplayRecording {
     }
 
     pub fn watch_url(&self) -> String {
-        let page = format!("{WATCH_PAGE}?id={}", self.replay_id);
-        if self.public {
-            page
-        } else {
-            format!("{page}&key={}", self.share_key)
-        }
+        format!("{WATCH_PAGE}?id={}", self.replay_id)
     }
 }
 
@@ -93,38 +90,36 @@ impl<'a> ReplayRecordingRepository<'a> {
         Self { pool }
     }
 
-    pub async fn enqueue(
-        &self,
-        replay_id: Uuid,
-        requested_by: i64,
-        public: bool,
-    ) -> Result<bool, sqlx::Error> {
+    pub async fn enqueue(&self, replay_id: Uuid, requested_by: i64) -> Result<bool, sqlx::Error> {
         let inserted = sqlx::query(
-            "INSERT INTO replay_recordings (replay_id, requested_by, public) VALUES ($1, $2, $3)
+            "INSERT INTO replay_recordings (replay_id, requested_by) VALUES ($1, $2)
              ON CONFLICT (replay_id) DO NOTHING",
         )
         .bind(replay_id)
         .bind(requested_by)
-        .bind(public)
         .execute(self.pool)
         .await?;
         Ok(inserted.rows_affected() == 1)
     }
 
-    pub async fn enqueue_public(
+    /// Queues a replay that reviews cite. It is at least as old as its first citation, which decides
+    /// how soon it is recorded.
+    pub async fn enqueue_cited(
         &self,
         replay_id: Uuid,
         requested_by: i64,
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "INSERT INTO replay_recordings (replay_id, requested_by, public) VALUES ($1, $2, TRUE)
-             ON CONFLICT (replay_id) DO UPDATE SET public = TRUE",
+    ) -> Result<bool, sqlx::Error> {
+        let inserted = sqlx::query(
+            "INSERT INTO replay_recordings (replay_id, requested_by, played_before)
+             SELECT $1, $2, COALESCE(MIN(added_at), NOW()) FROM review_evidence
+             WHERE LOWER(replay_id) = $1::text
+             ON CONFLICT (replay_id) DO NOTHING",
         )
         .bind(replay_id)
         .bind(requested_by)
         .execute(self.pool)
         .await?;
-        Ok(())
+        Ok(inserted.rows_affected() == 1)
     }
 
     pub async fn enqueue_from_reviews(
@@ -141,10 +136,6 @@ impl<'a> ReplayRecordingRepository<'a> {
                  JOIN review_revision v ON v.review_id = e.review_id AND v.revision = e.revision
                  WHERE e.kind = 'replay' AND v.published_at IS NOT NULL
                    AND e.added_at > NOW() - make_interval(days => $1)
-             ),
-             opened AS (
-                 UPDATE replay_recordings r SET public = TRUE
-                 FROM cited WHERE r.replay_id = cited.replay_id AND NOT r.public
              ),
              fresh AS (
                  SELECT DISTINCT ON (replay_id) replay_id, added_by, added_at
@@ -163,8 +154,8 @@ impl<'a> ReplayRecordingRepository<'a> {
                            AND r.state IN ('queued', 'recording')) AS waiting
                  FROM fresh
              )
-             INSERT INTO replay_recordings (replay_id, requested_by, public, played_before)
-             SELECT replay_id, added_by, TRUE, added_at FROM placed WHERE place + waiting <= $2
+             INSERT INTO replay_recordings (replay_id, requested_by, played_before)
+             SELECT replay_id, added_by, added_at FROM placed WHERE place + waiting <= $2
              ON CONFLICT (replay_id) DO NOTHING"
         ))
         .bind(added_within_days)
@@ -336,26 +327,6 @@ impl<'a> ReplayRecordingRepository<'a> {
         .await
     }
 
-    pub async fn set_public(&self, replay_id: Uuid, public: bool) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE replay_recordings SET public = $2 WHERE replay_id = $1")
-            .bind(replay_id)
-            .bind(public)
-            .execute(self.pool)
-            .await?;
-        Ok(())
-    }
-
-    pub async fn reset_share_key(&self, replay_id: Uuid) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "UPDATE replay_recordings SET share_key = replace(gen_random_uuid()::text, '-', '')
-             WHERE replay_id = $1",
-        )
-        .bind(replay_id)
-        .execute(self.pool)
-        .await?;
-        Ok(())
-    }
-
     pub async fn get(&self, replay_id: Uuid) -> Result<Option<ReplayRecording>, sqlx::Error> {
         sqlx::query_as(&format!(
             "SELECT {COLUMNS} FROM replay_recordings WHERE replay_id = $1"
@@ -388,35 +359,33 @@ impl<'a> ReplayRecordingRepository<'a> {
             .collect())
     }
 
-    pub async fn set_players(
-        &self,
-        replay_id: Uuid,
-        players: &[String],
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "INSERT INTO replay_recording_players (replay_id, uuid)
-             SELECT $1, UNNEST($2::text[]) ON CONFLICT DO NOTHING",
+    /// Those of `replays` that can't be watched: not recorded, and either missing
+    /// from Hypixel or first seen here longer ago than Hypixel keeps replays.
+    pub async fn invalid_among(&self, replays: &[Uuid]) -> Result<Vec<Uuid>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT id FROM UNNEST($1::uuid[]) AS id
+             LEFT JOIN replay_recordings r ON r.replay_id = id
+             WHERE COALESCE(r.state, '') NOT IN ('ready', 'recording')
+               AND ((r.state = 'failed' AND r.state_detail = $2)
+                    OR LEAST(r.played_before,
+                             (SELECT MIN(e.added_at) FROM review_evidence e
+                              WHERE LOWER(e.replay_id) = id::text),
+                             (SELECT MIN(p.added_at) FROM evidence_post_replays p
+                              WHERE p.replay_id = id))
+                       < NOW() - make_interval(days => $3))",
         )
-        .bind(replay_id)
-        .bind(players)
-        .execute(self.pool)
-        .await?;
-        Ok(())
+        .bind(replays)
+        .bind(REPLAY_NOT_FOUND_DETAIL)
+        .bind(REPLAY_KEPT_DAYS)
+        .fetch_all(self.pool)
+        .await
     }
 
     pub async fn players(&self, replay_id: Uuid) -> Result<Vec<String>, sqlx::Error> {
-        sqlx::query_scalar("SELECT uuid FROM replay_recording_players WHERE replay_id = $1")
-            .bind(replay_id)
-            .fetch_all(self.pool)
-            .await
-    }
-
-    pub async fn ready_without_players(&self) -> Result<Vec<Uuid>, sqlx::Error> {
         sqlx::query_scalar(
-            "SELECT replay_id FROM replay_recordings recording WHERE state = 'ready'
-             AND NOT EXISTS (SELECT 1 FROM replay_recording_players
-                             WHERE replay_id = recording.replay_id)",
+            "SELECT uuid FROM replay_recording_players WHERE replay_id = $1 AND NOT unidentified",
         )
+        .bind(replay_id)
         .fetch_all(self.pool)
         .await
     }
@@ -472,12 +441,14 @@ impl<'a> ReplayRecordingRepository<'a> {
     }
 }
 
+/// Held by every test that adds recordings, as some of them expect the whole queue to be theirs.
+#[cfg(test)]
+pub(crate) static QUEUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::RecorderRepository;
-
-    static QUEUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    use crate::{RecorderRepository, ReplayLibrary, ReplayPlayer, ReplaySummary};
 
     async fn test_pool() -> Option<PgPool> {
         dotenvy::dotenv().ok();
@@ -535,8 +506,8 @@ mod tests {
         let submitter = Utc::now().timestamp_micros();
         let mut cited: Vec<String> = (0..3).map(|_| Uuid::new_v4().to_string()).collect();
         cited.push("not-a-replay-id".to_owned());
-        let recorded_privately = Uuid::parse_str(&cited[0]).unwrap();
-        assert!(repo.enqueue(recorded_privately, 0, false).await.unwrap());
+        let already_recorded = Uuid::parse_str(&cited[0]).unwrap();
+        assert!(repo.enqueue(already_recorded, 0).await.unwrap());
         let review = publish_review_citing(&pool, submitter, &cited).await;
 
         repo.enqueue_from_reviews(3, 2).await.unwrap();
@@ -548,13 +519,10 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(queued, 2);
-        let opened = repo.get(recorded_privately).await.unwrap().unwrap();
-        assert!(opened.public);
-        assert!(!opened.watch_url().contains("key="));
 
         sqlx::query("DELETE FROM replay_recordings WHERE requested_by = $1 OR replay_id = $2")
             .bind(submitter)
-            .bind(recorded_privately)
+            .bind(already_recorded)
             .execute(&pool)
             .await
             .unwrap();
@@ -573,27 +541,100 @@ mod tests {
         let _queue = QUEUE.lock().await;
         let repo = ReplayRecordingRepository::new(&pool);
         let replay = Uuid::new_v4();
-        repo.enqueue(replay, 46, false).await.unwrap();
+        repo.enqueue(replay, 46).await.unwrap();
         repo.mark_ready(replay, None, 1_000, 10).await.unwrap();
-        assert!(
-            repo.ready_without_players()
-                .await
-                .unwrap()
-                .contains(&replay)
-        );
+        let library = ReplayLibrary::new(&pool);
+        assert!(library.unsummarized().await.unwrap().contains(&replay));
 
-        let player = Uuid::new_v4().simple().to_string();
-        repo.set_players(replay, &[player.clone(), player.clone()])
+        let player = |unidentified| ReplayPlayer {
+            uuid: Uuid::new_v4().simple().to_string(),
+            unidentified,
+            ..ReplayPlayer::default()
+        };
+        let (real, nick) = (player(false), player(true));
+        let summary = ReplaySummary {
+            players: vec![real.clone(), real.clone(), nick],
+            ..ReplaySummary::default()
+        };
+        library.store_summary(replay, &summary).await.unwrap();
+        assert_eq!(repo.players(replay).await.unwrap(), [real.uuid]);
+        assert!(!library.unsummarized().await.unwrap().contains(&replay));
+    }
+
+    #[tokio::test]
+    async fn missing_and_expired_replays_are_invalid_unless_recorded() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let _queue = QUEUE.lock().await;
+        let repo = ReplayRecordingRepository::new(&pool);
+        let [
+            missing,
+            kicked,
+            waiting,
+            expired,
+            recorded,
+            recording,
+            unknown,
+        ] = std::array::from_fn(|_| Uuid::new_v4());
+        for replay in [missing, kicked, waiting, expired, recorded, recording] {
+            repo.enqueue(replay, 47).await.unwrap();
+        }
+        sqlx::query(
+            "UPDATE replay_recordings SET played_before = NOW() - INTERVAL '5 days'
+             WHERE replay_id = ANY($1)",
+        )
+        .bind([expired, recorded, recording])
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE replay_recordings SET state = 'recording' WHERE replay_id = $1")
+            .bind(recording)
+            .execute(&pool)
             .await
             .unwrap();
-        assert_eq!(repo.players(replay).await.unwrap(), [player]);
-        assert!(
-            !repo
-                .ready_without_players()
-                .await
-                .unwrap()
-                .contains(&replay)
-        );
+        repo.mark_ready(recorded, None, 1_000, 10).await.unwrap();
+        repo.mark_failed(missing, None, REPLAY_NOT_FOUND_DETAIL)
+            .await
+            .unwrap();
+        repo.mark_failed(kicked, None, "Kicked.").await.unwrap();
+        let mut invalid = repo
+            .invalid_among(&[
+                missing, kicked, waiting, expired, recorded, recording, unknown,
+            ])
+            .await
+            .unwrap();
+        invalid.sort();
+        let mut expected = [missing, expired];
+        expected.sort();
+        assert_eq!(invalid, expected);
+    }
+
+    #[tokio::test]
+    async fn a_cited_replay_is_queued_as_old_as_its_first_citation() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let _queue = QUEUE.lock().await;
+        let repo = ReplayRecordingRepository::new(&pool);
+        let (cited, uncited) = (Uuid::new_v4(), Uuid::new_v4());
+        publish_review_citing(&pool, 48, &[cited.to_string()]).await;
+        sqlx::query(
+            "UPDATE review_evidence SET added_at = NOW() - INTERVAL '3 days'
+             WHERE replay_id = $1",
+        )
+        .bind(cited.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        for replay in [cited, uncited] {
+            assert!(repo.enqueue_cited(replay, 48).await.unwrap());
+            assert!(!repo.enqueue_cited(replay, 48).await.unwrap());
+        }
+        let age =
+            async |replay| Utc::now() - repo.get(replay).await.unwrap().unwrap().played_before;
+        assert_eq!(age(cited).await.num_days(), 3);
+        assert_eq!(age(uncited).await.num_hours(), 0);
     }
 
     #[tokio::test]
@@ -605,7 +646,7 @@ mod tests {
         let repo = ReplayRecordingRepository::new(&pool);
         let (finished, waiting, unknown) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
         for replay in [finished, waiting] {
-            repo.enqueue(replay, 45, false).await.unwrap();
+            repo.enqueue(replay, 45).await.unwrap();
         }
         repo.mark_ready(finished, None, 1_000, 10).await.unwrap();
         assert_eq!(
@@ -630,18 +671,8 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        assert!(repo.enqueue(replay, 42, false).await.unwrap());
-        assert!(!repo.enqueue(replay, 42, true).await.unwrap());
-        let private = repo.get(replay).await.unwrap().unwrap();
-        assert!(
-            private
-                .watch_url()
-                .ends_with(&format!("key={}", private.share_key))
-        );
-        repo.reset_share_key(replay).await.unwrap();
-        repo.set_public(replay, true).await.unwrap();
-        let shared = repo.get(replay).await.unwrap().unwrap();
-        assert!(shared.public && shared.share_key != private.share_key);
+        assert!(repo.enqueue(replay, 42).await.unwrap());
+        assert!(!repo.enqueue(replay, 42).await.unwrap());
 
         let claimed = repo.claim(account.id, "vip").await.unwrap().unwrap();
         assert_eq!((claimed.replay_id, claimed.attempts), (replay, 1));
@@ -706,7 +737,7 @@ mod tests {
         let mut replays = Vec::new();
         for _ in 0..6 {
             let replay = Uuid::new_v4();
-            repo.enqueue(replay, 44, false).await.unwrap();
+            repo.enqueue(replay, 44).await.unwrap();
             replays.push(replay);
         }
         for settled in &replays[..3] {
@@ -742,7 +773,7 @@ mod tests {
         listener.listen("recorder_work").await.unwrap();
         let repo = ReplayRecordingRepository::new(&pool);
         let replay = Uuid::new_v4();
-        repo.enqueue(replay, 44, false).await.unwrap();
+        repo.enqueue(replay, 44).await.unwrap();
         let heard = tokio::time::timeout(std::time::Duration::from_secs(5), listener.recv());
         assert!(heard.await.unwrap().is_ok());
         repo.requeue(replay, None, "", 30.0, None).await.unwrap();
@@ -759,7 +790,7 @@ mod tests {
         let _whole_queue = QUEUE.lock().await;
         let repo = ReplayRecordingRepository::new(&pool);
         let replay = Uuid::new_v4();
-        repo.enqueue(replay, 44, false).await.unwrap();
+        repo.enqueue(replay, 44).await.unwrap();
         sqlx::query("UPDATE replay_recordings SET state = 'recording' WHERE replay_id = $1")
             .bind(replay)
             .execute(&pool)
@@ -804,7 +835,7 @@ mod tests {
         let mut replays = Vec::new();
         for hours_old in [1, 12, 30, 80] {
             let replay = Uuid::new_v4();
-            repo.enqueue(replay, 43, false).await.unwrap();
+            repo.enqueue(replay, 43).await.unwrap();
             sqlx::query(
                 "UPDATE replay_recordings SET played_before = NOW() - make_interval(hours => $2)
                  WHERE replay_id = $1",

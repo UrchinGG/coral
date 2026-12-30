@@ -24,10 +24,6 @@ pub struct RenderOutput {
 }
 
 impl RenderOutput {
-    pub fn into_image(self) -> RgbaImage {
-        self.image
-    }
-
     pub fn to_png_bytes(&self) -> Result<Vec<u8>, ImageError> {
         let mut bytes = Vec::new();
         image::codecs::png::PngEncoder::new(&mut bytes).write_image(

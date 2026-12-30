@@ -268,21 +268,6 @@ pub async fn shadow_guild(http: &Http, data: &Data, guild_id: GuildId) -> Result
     }
 }
 
-/// The shadow run for settings given directly, with no external sources: for checking
-/// a server before its settings live in this build's tables.
-pub async fn shadow_settings(
-    http: &Http,
-    data: &Data,
-    guild_id: GuildId,
-    settings: Settings,
-) -> Result<Shadow> {
-    let server = ServerSync {
-        settings,
-        sources: Vec::new(),
-    };
-    shadow(http, data, guild_id, server).await
-}
-
 async fn shadow(http: &Http, data: &Data, guild_id: GuildId, server: ServerSync) -> Result<Shadow> {
     let members: Vec<Member> = fetch_all_members(http, guild_id)
         .await?
