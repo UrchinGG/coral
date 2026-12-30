@@ -209,7 +209,7 @@ fn push_term(sql: &mut QueryBuilder<'_, Postgres>, term: String) {
     .push_bind(term.clone())
     .push(") OR p.uuid = ")
     .push_bind(term.replace('-', ""))
-    .push(" OR p.uuid IN (SELECT uuid FROM player_snapshots WHERE LOWER(username) = ")
+    .push(" OR p.uuid IN (SELECT uuid FROM player_history_with_legacy WHERE LOWER(username) = ")
     .push_bind(term)
     .push("))))");
 }
@@ -531,14 +531,12 @@ mod tests {
             ..player("OldName", "Blue")
         };
         let new_name = unique("New");
-        sqlx::query(
-            "INSERT INTO player_snapshots (uuid, username, is_baseline, data) VALUES ($1, $2, TRUE, '{}')",
-        )
-        .bind(&renamed.uuid)
-        .bind(&new_name)
-        .execute(&pool)
-        .await
-        .unwrap();
+        sqlx::query("INSERT INTO player_history (uuid, username, data) VALUES ($1, $2, '{}')")
+            .bind(&renamed.uuid)
+            .bind(&new_name)
+            .execute(&pool)
+            .await
+            .unwrap();
         let game = |map: &str, players: Vec<ReplayPlayer>, day| ReplaySummary {
             game: Some("Bed Wars".into()),
             mode: Some("Doubles".into()),
@@ -575,7 +573,7 @@ mod tests {
         assert_eq!(search(&command).await, replays[2..]);
 
         forget(&pool, requester).await;
-        sqlx::query("DELETE FROM player_snapshots WHERE uuid = $1")
+        sqlx::query("DELETE FROM player_history WHERE uuid = $1")
             .bind(&renamed.uuid)
             .execute(&pool)
             .await

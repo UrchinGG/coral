@@ -1096,6 +1096,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "zstd-safe",
 ]
 
 [[package]]

@@ -68,6 +68,7 @@ pub const ROUTE_TEMPLATES: &[&str] = &[
     "/api/v1/plugins/{slug}/releases/{version}",
     "/api/v1/plugins/{slug}/releases/{version}/yank",
     "/api/v1/plugins/{slug}/releases/{version}/unyank",
+    "/v3/player/search",
 ];
 
 const PLAYER_LOOKUP_TEMPLATES: &[&str] = &[
