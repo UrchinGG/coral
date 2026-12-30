@@ -1,6 +1,7 @@
 {
   "setup": [
     "[ ! -f \"$SUPERSET_ROOT_PATH/.env\" ] || cp \"$SUPERSET_ROOT_PATH/.env\" .env",
+    "printf '\\nCOMPOSE_PROJECT_NAME=coral-ws-%s\\n' \"$(basename \"$PWD\" | tr A-Z a-z)\" >> .env",
     "npm ci --prefix web",
     "cargo fetch"
   ],
