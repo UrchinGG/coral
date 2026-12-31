@@ -225,9 +225,7 @@ impl Handler {
                     InteractionContext::PrivateChannel,
                 ])
         })
-        .chain(std::iter::once(
-            commands::blacklist::review::void::register(),
-        ))
+        .chain(std::iter::once(commands::blacklist::review::register()))
         .collect();
 
         cmds
@@ -298,8 +296,8 @@ impl Handler {
             "confirm" => {
                 commands::blacklist::evidence_post::confirm::run(ctx, command, &self.data).await
             }
-            commands::blacklist::review::void::COMMAND_NAME => {
-                commands::blacklist::review::void::run(ctx, command, &self.data).await
+            commands::blacklist::review::COMMAND_NAME => {
+                commands::blacklist::review::run(ctx, command, &self.data).await
             }
             "guild" => commands::blacklist::guild::run(ctx, command, &self.data).await,
             "watch" => commands::blacklist::watch::run(ctx, command, &self.data).await,

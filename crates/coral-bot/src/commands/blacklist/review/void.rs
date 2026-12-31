@@ -10,22 +10,31 @@ use crate::framework::{AccessRank, Data};
 use crate::interact;
 use crate::utils::text;
 
-pub const COMMAND_NAME: &str = "void";
+pub const SUBCOMMAND_NAME: &str = "void";
 
-pub fn register() -> CreateCommand<'static> {
-    CreateCommand::new(COMMAND_NAME)
-        .description("Void the tag review in this thread")
-        .integration_types(vec![InstallationContext::Guild])
-        .contexts(vec![InteractionContext::Guild])
+pub fn register() -> CreateCommandOption<'static> {
+    CreateCommandOption::new(
+        CommandOptionType::SubCommand,
+        SUBCOMMAND_NAME,
+        "Void the tag review in this thread",
+    )
 }
 
-pub async fn run(ctx: &Context, command: &CommandInteraction, data: &Data) -> Result<()> {
-    command.defer_ephemeral(&ctx.http).await?;
-    let review = match check(data, command.user.id.get(), command.channel_id.get() as i64).await? {
-        Ok(review) => review,
-        Err(refusal) => return interact::send_deferred_error(ctx, command, "Error", refusal).await,
+pub async fn run(
+    ctx: &Context,
+    command: &CommandInteraction,
+    data: &Data,
+    review: &Review,
+) -> Result<()> {
+    let refusal = match review.status {
+        ReviewStatus::Open => None,
+        ReviewStatus::Voided => Some("This review was already voided."),
+        _ => Some("Only open reviews can be voided."),
     };
-    let player = player_name(ctx, data, &review).await?;
+    if let Some(refusal) = refusal {
+        return interact::send_deferred_error(ctx, command, "Error", refusal).await;
+    }
+    let player = player_name(ctx, data, review).await?;
     let mut parts = vec![text(format!(
         "Void this review of `{player}`? It will close without applying the tag, and nobody will be scored."
     ))];
@@ -69,7 +78,7 @@ pub async fn confirm(
         return interact::edit_component(
             ctx,
             component,
-            render::simple("Only helpers and above can use /void"),
+            render::simple("Only helpers and above can use /review void"),
         )
         .await;
     }
@@ -102,28 +111,6 @@ pub async fn confirm(
         Err(e) => return Err(anyhow::anyhow!("{e:?}")),
     };
     interact::edit_component(ctx, component, render::simple(message)).await
-}
-
-async fn check(data: &Data, user: u64, channel_id: i64) -> Result<Result<Review, &'static str>> {
-    if super::super::tag::get_rank(data, user).await? < AccessRank::Helper {
-        return Ok(Err(
-            "Only helpers and above can use /void. If this is your own review and nobody has voted \
-             yet, press Edit on the post, then Withdraw review.",
-        ));
-    }
-    let Some(review) = ReviewRepository::new(data.db.pool())
-        .get_by_thread(channel_id)
-        .await?
-    else {
-        return Ok(Err(
-            "Run /void inside the thread of the review you want to void.",
-        ));
-    };
-    Ok(match review.status {
-        ReviewStatus::Voided => Err("This review was already voided."),
-        ReviewStatus::Open => Ok(review),
-        _ => Err("Only open reviews can be voided."),
-    })
 }
 
 async fn player_name(ctx: &Context, data: &Data, review: &Review) -> Result<String> {
