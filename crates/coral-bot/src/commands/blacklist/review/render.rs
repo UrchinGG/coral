@@ -7,8 +7,8 @@ use chrono::{DateTime, Utc};
 use serenity::all::*;
 
 use database::{
-    ConfirmState, Evidence, EvidenceKind, PromptTally, Review, ReviewStatus, RevisionRequest, Vote,
-    VoteKind,
+    ConfirmState, Evidence, EvidenceKind, Member, PromptTally, Review, ReviewStatus,
+    RevisionRequest, Vote, VoteKind,
 };
 
 use super::super::channel::{format_ign, format_tag_block};
@@ -397,6 +397,131 @@ pub fn public_post(
         None => submitted,
     }));
     vec![CreateComponent::Container(CreateContainer::new(parts))]
+}
+
+pub struct ReviewInfo {
+    pub submitter: Option<Member>,
+    pub votes: Vec<Vote>,
+    pub requests: Vec<RevisionRequest>,
+    pub edits: i64,
+    pub paused: bool,
+}
+
+pub fn review_info(loaded: &Loaded, info: &ReviewInfo) -> Vec<CreateComponent<'static>> {
+    let review = &loaded.review;
+    let tag = format_tag_block(
+        &loaded.revision.tag_type,
+        &sanitize_reason(&loaded.revision.reason),
+        "",
+        None,
+        None,
+        false,
+    );
+    let ign = format_ign(&loaded.username, review.player);
+    let mut parts = vec![
+        text(format!("## {EMOTE_TAG} Review Info\n{ign}\n{tag}")),
+        separator(),
+        text(submission_text(loaded, info)),
+        separator(),
+        text(status_text(loaded, info)),
+    ];
+    if review.status != ReviewStatus::Voided {
+        for (heading, kind) in [
+            (format!("{EMOTE_EVIDENCE} Accept"), VoteKind::Accept),
+            (format!("{EMOTE_NO_EVIDENCE} Reject"), VoteKind::Reject),
+        ] {
+            parts.push(text(side_text(
+                &heading,
+                kind,
+                &info.votes,
+                loaded.revision.revision,
+            )));
+        }
+    }
+    if !info.requests.is_empty() {
+        parts.push(separator());
+        parts.push(text(format!(
+            "### {EMOTE_EDITTAG} Open Revisions [{}]",
+            info.requests.len()
+        )));
+        let skipped = info.requests.len().saturating_sub(MAX_LISTED_REQUESTS);
+        parts.extend(info.requests[skipped..].iter().map(|request| {
+            text(format!(
+                "{}\n-# Suggested by <@{}>. {} yes, {} no",
+                request_summary(request),
+                request.author_id,
+                request.tally.yes,
+                request.tally.no
+            ))
+        }));
+    }
+    vec![CreateComponent::Container(CreateContainer::new(parts))]
+}
+
+fn submission_text(loaded: &Loaded, info: &ReviewInfo) -> String {
+    let review = &loaded.review;
+    let anonymous = if review.hide_username {
+        " anonymously"
+    } else {
+        ""
+    };
+    let mut lines = vec![format!(
+        "Submitted{anonymous} by <@{}> <t:{}:R>",
+        review.submitter_id,
+        review.created_at.timestamp()
+    )];
+    if let Some(member) = &info.submitter {
+        let mut record = format!(
+            "-# Submissions: {} accepted, {} rejected",
+            member.accepted_tags, member.rejected_tags
+        );
+        if let Some(strikes) = counted(database::standing::strike_count(member), "active strike") {
+            record.push_str(&format!(", {strikes}"));
+        }
+        lines.push(record);
+    }
+    if let Some(edits) = counted(info.edits.max(0) as usize, "edit") {
+        let last = loaded
+            .revision
+            .published_at
+            .map(|at| format!(", last <t:{}:R>", at.timestamp()))
+            .unwrap_or_default();
+        lines.push(format!("-# {edits}{last}"));
+    }
+    lines.join("\n")
+}
+
+fn status_text(loaded: &Loaded, info: &ReviewInfo) -> String {
+    let review = &loaded.review;
+    if review.status == ReviewStatus::Open {
+        return if info.paused {
+            "### Open\n-# Voting is paused while the submitter is editing.".to_string()
+        } else {
+            "### Open".to_string()
+        };
+    }
+    let closed = review
+        .resolved_at
+        .or(review.voided_at)
+        .map(|at| format!("\n-# Closed <t:{}:R>", at.timestamp()))
+        .unwrap_or_default();
+    format!("{}{closed}", outcome_text(loaded, &info.votes))
+}
+
+fn side_text(heading: &str, kind: VoteKind, votes: &[Vote], live_revision: i32) -> String {
+    let side: Vec<&Vote> = votes.iter().filter(|v| v.kind == kind).collect();
+    let mut lines = vec![format!("### {heading} [{}]", side.len())];
+    lines.extend(side.into_iter().map(|vote| {
+        let mut line = format!("<@{}> <t:{}:R>", vote.voter_id, vote.cast_at.timestamp());
+        if vote.first_kind != vote.kind {
+            line.push_str(", switched sides");
+        }
+        if vote.revision < live_revision {
+            line.push_str(", before the last edit");
+        }
+        line
+    }));
+    lines.join("\n")
 }
 
 fn confirm_section(review_id: i64) -> Vec<CreateContainerComponent<'static>> {
@@ -971,6 +1096,63 @@ mod tests {
             &[vote(2, VoteKind::Accept)],
         );
         assert!(!shown.contains("<@2>") && shown.contains("Voided by <@9>"));
+    }
+
+    fn info(loaded: &Loaded, votes: Vec<Vote>) -> String {
+        let request = RevisionRequest {
+            id: 1,
+            review_id: 1,
+            author_id: 7,
+            tag_type: "sniper".into(),
+            reason: "r".repeat(120),
+            message_id: None,
+            status: database::RequestStatus::Open,
+            applied_by: None,
+            created_at: Utc::now(),
+            resolved_at: None,
+            tally: database::RequestTally { yes: 2, no: 1 },
+        };
+        let view = review_info(
+            loaded,
+            &ReviewInfo {
+                submitter: None,
+                votes,
+                requests: vec![request; MAX_LISTED_REQUESTS + 1],
+                edits: 1,
+                paused: false,
+            },
+        );
+        assert_sendable(&view);
+        serde_json::to_string(&view).unwrap()
+    }
+
+    #[test]
+    fn review_info_names_an_anonymous_submitter_and_open_voters() {
+        let mut review = loaded(ReviewStatus::Open, evidence());
+        review.review.hide_username = true;
+        review.revision.revision = 2;
+        let mut switched = vote(3, VoteKind::Reject);
+        switched.first_kind = VoteKind::Accept;
+        switched.revision = 2;
+        let shown = info(&review, vec![vote(2, VoteKind::Accept), switched]);
+        assert!(shown.contains("Submitted anonymously by <@1>"));
+        let (accepts, rejects) = shown.split_once("Reject [1]").unwrap();
+        assert!(accepts.contains("Accept [1]") && accepts.contains("<@2>"));
+        assert!(accepts.contains("before the last edit") && !accepts.contains("switched sides"));
+        assert!(rejects.contains("<@3>") && rejects.contains("switched sides"));
+        assert!(rejects.contains("Open Revisions [5]"));
+        assert!(rejects.contains("Suggested by <@7>. 2 yes, 1 no"));
+    }
+
+    #[test]
+    fn review_info_says_how_a_closed_review_ended() {
+        let accepted = info(
+            &loaded(ReviewStatus::Accepted, evidence()),
+            vec![vote(2, VoteKind::Accept)],
+        );
+        assert!(accepted.contains("Resolved by <@9>. 1 accept") && accepted.contains("<@2>"));
+        let voided = info(&loaded(ReviewStatus::Voided, evidence()), Vec::new());
+        assert!(voided.contains("Voided by <@9>") && !voided.contains("Accept ["));
     }
 
     #[test]

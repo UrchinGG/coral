@@ -5,7 +5,8 @@ use serenity::all::*;
 
 use database::{Evidence, Review, ReviewRepository, Revision};
 
-use crate::framework::Data;
+use crate::framework::{AccessRank, Data};
+use crate::interact;
 use crate::utils::resolve_username_or_fetch;
 
 pub mod community;
@@ -13,6 +14,7 @@ pub mod console;
 pub mod deadline;
 pub mod edit;
 pub mod guide;
+pub mod info;
 pub mod post;
 pub mod posted;
 pub mod publish;
@@ -24,6 +26,7 @@ pub mod staff_ping;
 pub mod void;
 pub mod vote;
 
+pub const COMMAND_NAME: &str = "review";
 pub const ID_PREFIX: &str = "rv:";
 pub const REVIEW_TAGS: &[&str] = &["closet_cheater", "blatant_cheater"];
 pub const REVISION_TAGS: &[&str] = &["closet_cheater", "blatant_cheater", "sniper"];
@@ -73,6 +76,46 @@ pub fn parse_id(custom_id: &str) -> Option<ParsedId<'_>> {
         review_id: parts.next()?.parse().ok()?,
         extra: parts.next(),
     })
+}
+
+pub fn register() -> CreateCommand<'static> {
+    CreateCommand::new(COMMAND_NAME)
+        .description("Staff tools for the tag review in this thread")
+        .integration_types(vec![InstallationContext::Guild])
+        .contexts(vec![InteractionContext::Guild])
+        .add_option(info::register())
+        .add_option(void::register())
+}
+
+pub async fn run(ctx: &Context, command: &CommandInteraction, data: &Data) -> anyhow::Result<()> {
+    command.defer_ephemeral(&ctx.http).await?;
+    if super::tag::get_rank(data, command.user.id.get()).await? < AccessRank::Helper {
+        return interact::send_deferred_error(
+            ctx,
+            command,
+            "Error",
+            "Only helpers and above can use /review. If this is your own review and nobody has \
+             voted yet, you can press Edit on the post, then Withdraw review.",
+        )
+        .await;
+    }
+    let Some(review) = ReviewRepository::new(data.db.pool())
+        .get_by_thread(command.channel_id.get() as i64)
+        .await?
+    else {
+        return interact::send_deferred_error(
+            ctx,
+            command,
+            "Error",
+            "Run /review inside the thread of a tag review.",
+        )
+        .await;
+    };
+    match command.data.options.first().map(|o| o.name.as_str()) {
+        Some(info::SUBCOMMAND_NAME) => info::run(ctx, command, data, &review).await,
+        Some(void::SUBCOMMAND_NAME) => void::run(ctx, command, data, &review).await,
+        _ => Ok(()),
+    }
 }
 
 const VOTE_ACTIONS: &[&str] = &["accept", "reject", "switch", "addvote", "resolve"];
