@@ -166,7 +166,7 @@ async fn build(data: &Data, view: View) -> Page {
             Utc::now().timestamp()
         )),
         separator(),
-        text(format_rows(&rows)),
+        text(format_rows(board, &rows)),
         separator(),
         board_select(view),
     ];
@@ -179,7 +179,7 @@ async fn build(data: &Data, view: View) -> Page {
     vec![CreateComponent::Container(CreateContainer::new(parts))]
 }
 
-fn format_rows(rows: &[LeaderboardRow]) -> String {
+fn format_rows(board: Leaderboard, rows: &[LeaderboardRow]) -> String {
     if rows.is_empty() {
         return "-# No data yet".into();
     }
@@ -192,14 +192,26 @@ fn format_rows(rows: &[LeaderboardRow]) -> String {
                 .map(|name| format!(" `{name}`"))
                 .unwrap_or_default();
             format!(
-                "`#{}` **{}** · <@{}>{name}",
+                "`#{}` {} · <@{}>{name}",
                 i + 1,
-                format_number(row.total as u64),
+                format_total(board, row),
                 row.discord_id
             )
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn format_total(board: Leaderboard, row: &LeaderboardRow) -> String {
+    match (board, row.correct_votes, row.scored_votes) {
+        (Leaderboard::VoteAccuracy, Some(correct), Some(scored)) => format!(
+            "**{:.1}%** ({}/{})",
+            row.total as f64 / 10.0,
+            format_number(correct as u64),
+            format_number(scored as u64)
+        ),
+        _ => format!("**{}**", format_number(row.total as u64)),
+    }
 }
 
 fn period_key(period: Option<Period>) -> &'static str {
