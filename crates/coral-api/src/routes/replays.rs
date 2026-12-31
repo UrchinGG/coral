@@ -109,7 +109,7 @@ pub fn router() -> Router<AppState> {
     responses(
         (status = 200, description = "The replay's recording", body = ReplayRecordingResponse),
         (status = 400, description = "Not a replay ID", body = ErrorResponse),
-        (status = 403, description = "Neither Helper or above nor a developer key with the Replays permission", body = ErrorResponse),
+        (status = 403, description = "Your key is not from a Helper or above, or is a developer key without the Replays permission", body = ErrorResponse),
     ),
     tag = "Replays",
     security(("api_key" = []))
@@ -134,7 +134,7 @@ pub async fn submit_replay(
     params(("replay_id" = String, Path, description = "Hypixel replay ID")),
     responses(
         (status = 200, description = "The replay's recording", body = ReplayRecordingResponse),
-        (status = 403, description = "Neither Helper or above nor a developer key with the Replays permission", body = ErrorResponse),
+        (status = 403, description = "Your key is not from a Helper or above, or is a developer key without the Replays permission", body = ErrorResponse),
         (status = 404, description = "Never submitted", body = ErrorResponse),
     ),
     tag = "Replays",
@@ -155,7 +155,7 @@ pub async fn replay_status(
     params(("replay_id" = String, Path, description = "Hypixel replay ID")),
     responses(
         (status = 200, description = "The `.mcpr` archive", content_type = "application/zip"),
-        (status = 403, description = "Neither Helper or above nor a developer key with the Replays permission", body = ErrorResponse),
+        (status = 403, description = "Your key is not from a Helper or above, or is a developer key without the Replays permission", body = ErrorResponse),
         (status = 404, description = "Never submitted, or not recorded yet", body = ErrorResponse),
     ),
     tag = "Replays",
