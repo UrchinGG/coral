@@ -1,5 +1,6 @@
 import type { Bridge } from "../viewer/pkg/replay_viewer.js";
 import { $, clock, h } from "./dom";
+import { bridgeSize } from "./events";
 import type { Match } from "./match";
 
 export const bindTimeline = (seek: (time: number) => void) => {
@@ -33,7 +34,7 @@ export const bindTimeline = (seek: (time: number) => void) => {
       ({ startMs, endMs }) => startMs <= time && time <= endMs,
     );
     tip.textContent = bridge
-      ? `${clock(time)}, bridged ${bridge.blocks} blocks`
+      ? `${clock(time)}, bridged ${bridgeSize(bridge)}`
       : clock(time);
     tip.hidden = false;
     const room = track.clientWidth - tip.offsetWidth;

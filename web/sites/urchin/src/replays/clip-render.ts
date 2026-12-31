@@ -22,6 +22,7 @@ export interface ClipOptions {
   fps: number;
   speed: number;
   sound: boolean;
+  recorded: boolean;
   /** The most bytes the file may have. */
   limit?: number;
 }
@@ -106,7 +107,7 @@ const encode = async (
 ) => {
   const { start, end, width, height, fps, speed, limit } = options;
   const canShrink = Math.min(width, height) > SMALLEST_SIDE;
-  const mark = await watermark(width, height);
+  const mark = await watermark(width, height, options.recorded);
   const target = new BufferTarget();
   const output = new Output({ format: container, target });
   const pictures = new EncodedVideoPacketSource(video);

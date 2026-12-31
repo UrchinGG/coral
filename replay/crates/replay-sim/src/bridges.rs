@@ -2,7 +2,7 @@ use glam::{IVec3, Vec2, Vec3};
 use replay_model::BlockChanges;
 use replay_world::WorldState;
 
-use crate::{Players, latest};
+use crate::{Players, SNEAKING, latest};
 
 const PAUSE_MS: u32 = 2000;
 const SWITCH_MS: f32 = 300.0;
@@ -21,6 +21,7 @@ pub struct Bridge {
     pub start: u32,
     pub end: u32,
     pub blocks: usize,
+    pub sneaks: usize,
 }
 
 struct Building {
@@ -73,6 +74,7 @@ pub fn bridges(players: &Players, changes: &BlockChanges, world: &mut WorldState
                     start: t,
                     end: t,
                     blocks: 1,
+                    sneaks: 0,
                 },
                 first: block,
                 last: block,
@@ -82,12 +84,25 @@ pub fn bridges(players: &Players, changes: &BlockChanges, world: &mut WorldState
         }
     }
     found.extend(building.into_iter().flatten().filter_map(Building::finish));
+    for bridge in &mut found {
+        bridge.sneaks = players.sneaks(bridge.player, bridge.start, bridge.end);
+    }
     found.sort_by_key(|bridge| bridge.start);
     world.seek(0);
     found
 }
 
 impl Players {
+    /// How many separate times a player sneaked, one already held at the start included.
+    fn sneaks(&self, index: usize, start: u32, end: u32) -> usize {
+        let states = &self.tracks[index].states;
+        let until = |t| states.partition_point(|&(at, _)| at <= t);
+        states[until(start).saturating_sub(1)..until(end)]
+            .chunk_by(|(_, a), (_, b)| (a.flags ^ b.flags) & SNEAKING == 0)
+            .filter(|run| run[0].1.flags & SNEAKING != 0)
+            .count()
+    }
+
     fn placed_underfoot(&self, t: f32, block: IVec3, id: u16) -> Option<usize> {
         let top = block.as_vec3() + Vec3::new(0.5, 1.0, 0.5);
         (0..self.tracks.len())
@@ -112,4 +127,43 @@ impl Players {
 fn across(a: IVec3, b: IVec3) -> f32 {
     let offset = (b - a).as_vec3();
     Vec2::new(offset.x, offset.z).length()
+}
+
+#[cfg(test)]
+mod tests {
+    use replay_model::EntityState;
+
+    use super::*;
+    use crate::{INVISIBLE, Track};
+
+    #[test]
+    fn sneaks_are_counted_once_however_long_they_are_held() {
+        let states = [
+            (0, 0),
+            (100, SNEAKING),
+            (200, SNEAKING | INVISIBLE),
+            (300, 0),
+            (400, SNEAKING),
+            (500, 0),
+        ];
+        let state = |(t, flags)| {
+            let state = EntityState {
+                flags,
+                ..EntityState::default()
+            };
+            (t, state)
+        };
+        let players = Players {
+            tracks: vec![Track {
+                states: states.map(state).to_vec(),
+                ..Track::default()
+            }],
+            items: Vec::new(),
+        };
+
+        assert_eq!(players.sneaks(0, 50, 450), 2);
+        assert_eq!(players.sneaks(0, 150, 250), 1);
+        assert_eq!(players.sneaks(0, 300, 399), 0);
+        assert_eq!(players.sneaks(0, 600, 700), 0);
+    }
 }

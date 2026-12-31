@@ -252,6 +252,11 @@ fn fs_cuboid(in: CuboidOut) -> @location(0) vec4<f32> {
     return vec4<f32>(fogged(lit, in.relative), coverage(in.tint.a));
 }
 
+@fragment
+fn fs_silhouette(in: CuboidOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(linear(in.tint.rgb), 1.0);
+}
+
 struct MeshIn {
     @location(0) position: vec3<f32>,
     @location(1) uv: vec2<f32>,

@@ -14,6 +14,7 @@ export interface Player extends ReplayPlayer {
 
 export interface Match {
   info: ReplayInfo;
+  recorded: boolean;
   players: Player[];
   roster: Player[];
   events: GameEvent[];
@@ -45,6 +46,7 @@ export const readMatch = async (
   const events = readEvents(info.chat, info.bridges, players);
   return {
     info,
+    recorded: link !== undefined,
     players,
     roster: players.toSorted(
       (a, b) =>

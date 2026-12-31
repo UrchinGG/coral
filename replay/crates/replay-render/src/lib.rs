@@ -564,6 +564,10 @@ impl Renderer {
             }
         }
 
+        // Before anything else writes depth, so that only blocks count as in the way.
+        pipelines
+            .silhouettes
+            .draw_instances(&mut pass, CUBOID_VERTICES);
         pipelines.cuboids.draw_instances(&mut pass, CUBOID_VERTICES);
         pass.set_index_buffer(self.quads.slice(..), wgpu::IndexFormat::Uint32);
         pipelines.solid.draw_quads(&mut pass);
@@ -589,6 +593,9 @@ impl Renderer {
     fn upload(&mut self, scene: &Scene) {
         let (device, queue) = (&self.device, &self.queue);
         let pipelines = &mut self.pipelines;
+        pipelines
+            .silhouettes
+            .upload(device, queue, &scene.silhouettes);
         pipelines.cuboids.upload(device, queue, &scene.cuboids);
         pipelines
             .glint_cuboids

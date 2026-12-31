@@ -30,6 +30,7 @@ enum Depth {
     Write,
     Test,
     Equal,
+    Behind,
     Ignore,
 }
 
@@ -117,6 +118,7 @@ impl PipelineBuilder<'_> {
                     depth_compare: Some(match depth {
                         Depth::Ignore => wgpu::CompareFunction::Always,
                         Depth::Equal => wgpu::CompareFunction::Equal,
+                        Depth::Behind => wgpu::CompareFunction::Less,
                         Depth::Write | Depth::Test => wgpu::CompareFunction::GreaterEqual,
                     }),
                     stencil: Default::default(),
@@ -153,6 +155,7 @@ impl PipelineBuilder<'_> {
 pub(crate) struct Pipelines {
     pub(crate) opaque: wgpu::RenderPipeline,
     pub(crate) translucent: wgpu::RenderPipeline,
+    pub(crate) silhouettes: Batch,
     pub(crate) cuboids: Batch,
     pub(crate) glint_cuboids: Batch,
     pub(crate) solid: Batch,
@@ -242,6 +245,13 @@ impl Pipelines {
                 ALPHA,
                 Depth::Test,
                 None,
+            ),
+            silhouettes: instanced(
+                "vs_cuboid",
+                "fs_silhouette",
+                &cuboid_instances,
+                None,
+                Depth::Behind,
             ),
             cuboids: instanced(
                 "vs_cuboid",

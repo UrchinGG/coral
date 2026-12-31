@@ -52,7 +52,7 @@ export const momentLink = (
   player?: number,
 ) => {
   const url = linked(link);
-  url.searchParams.set("time", String(Math.round(time / 100) * 100));
+  url.searchParams.set("time", String(Math.round(time)));
   if (camera !== "map") url.searchParams.set("camera", camera);
   if (player !== undefined) url.searchParams.set("player", String(player));
   return url.href;
