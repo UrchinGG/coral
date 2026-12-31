@@ -2,7 +2,7 @@ import type { Viewer } from "../viewer/pkg/replay_viewer.js";
 
 type Shortcuts = Record<string, (event: KeyboardEvent) => void>;
 
-const SEEKING = new Set(["ArrowLeft", "ArrowRight"]);
+const SEEKING = new Set(["ArrowLeft", "ArrowRight", "KeyQ", "KeyE"]);
 
 export const bindKeys = (viewer: Viewer, shortcuts: Shortcuts) => {
   addEventListener("keydown", (event) => {

@@ -112,6 +112,17 @@ import Icon from "./Icon.astro";
 
     <div class="options">
       <button
+        id="walls"
+        class="walls"
+        type="button"
+        aria-label="Players Through Walls"
+        aria-pressed="false"
+        data-tip
+        data-key="X"
+      >
+        <Icon name="walls" />
+      </button>
+      <button
         id="sound"
         class="sound"
         type="button"
@@ -124,7 +135,7 @@ import Icon from "./Icon.astro";
       </button>
       <label class="speed" data-tip="Playback Speed" data-key="− +">
         <select id="speed" aria-label="Playback Speed">
-          {[0.25, 0.5, 1, 2, 4].map((speed) => (
+          {[0.1, 0.25, 0.5, 1, 2, 4].map((speed) => (
             <option value={speed} selected={speed === 1}>
               {speed}×
             </option>
@@ -398,6 +409,7 @@ import Icon from "./Icon.astro";
   }
 
   .step,
+  .walls,
   .sound,
   .speed select {
     height: 2rem;
@@ -485,11 +497,19 @@ import Icon from "./Icon.astro";
     gap: 0.25rem;
   }
 
+  .walls,
   .sound {
     display: grid;
     place-items: center;
     width: 2rem;
+  }
 
+  .walls[aria-pressed="true"] {
+    background: var(--color-surface-raised);
+    color: var(--color-text);
+  }
+
+  .sound {
     & :global(svg:last-child),
     &[aria-pressed="false"] :global(svg:first-child) {
       display: none;
@@ -533,6 +553,7 @@ import Icon from "./Icon.astro";
     }
 
     .step,
+    .walls,
     .sound,
     .speed select {
       height: 2.75rem;
@@ -542,6 +563,7 @@ import Icon from "./Icon.astro";
       font-size: var(--text-base);
     }
 
+    .walls,
     .sound {
       width: 2.75rem;
     }

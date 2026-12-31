@@ -48,6 +48,7 @@ export const showSummary = (
   const stamp = [date, time].filter(Boolean).join(" ");
   const played = date && time ? hypixelTime(date, time) : undefined;
   const when = played ? LOCAL_TIME.format(played) : stamp;
+  const noun = match.recorded ? "players" : "Players";
 
   document.title = `${heading} | Urchin`;
   $("#title").textContent = [game, mode].filter(Boolean).join(" ") || name;
@@ -56,7 +57,7 @@ export const showSummary = (
     ...(map ? [h("span", { className: "map", textContent: map })] : []),
     h("span", {
       className: "details",
-      textContent: [`${players.length} players`, when]
+      textContent: [`${players.length} ${noun}`, when]
         .filter(Boolean)
         .join(" · "),
     }),

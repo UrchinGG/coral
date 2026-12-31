@@ -38,6 +38,7 @@ export interface Bridge {
     startMs: number;
     endMs: number;
     blocks: number;
+    sneaks: number;
 }
 
 export interface ChatLine {
@@ -70,7 +71,10 @@ export class Viewer {
     frame(now: number): void;
     input(event: Event): void;
     loadAssets(files: any): void;
-    load(bytes: Uint8Array): ReplayInfo;
+    /**
+     * Opens a replay. Its picture is watermarked unless Urchin `recorded` it.
+     */
+    load(bytes: Uint8Array, recorded: boolean): ReplayInfo;
     pickPlayer(x: number, y: number, radius: number): number | undefined;
     presence(): Uint8Array;
     /**
@@ -109,6 +113,10 @@ export class Viewer {
     nameTags: boolean;
     readonly pendingSections: number;
     readonly playing: boolean;
+    /**
+     * Shows players behind blocks in their team's color.
+     */
+    throughWalls: boolean;
     readonly soundNames: string[];
     readonly time: number;
 }
@@ -132,7 +140,7 @@ export interface InitOutput {
     readonly viewer_heard: (a: number) => [number, number];
     readonly viewer_input: (a: number, b: any) => void;
     readonly viewer_listener: (a: number) => [number, number];
-    readonly viewer_load: (a: number, b: number, c: number) => [number, number, number];
+    readonly viewer_load: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly viewer_loadAssets: (a: number, b: any) => [number, number];
     readonly viewer_nameTags: (a: number) => number;
     readonly viewer_pendingSections: (a: number) => number;
@@ -152,17 +160,19 @@ export interface InitOutput {
     readonly viewer_set_autoCamera: (a: number, b: number) => void;
     readonly viewer_set_followDistance: (a: number, b: number) => void;
     readonly viewer_set_nameTags: (a: number, b: number) => void;
+    readonly viewer_set_throughWalls: (a: number, b: number) => void;
     readonly viewer_soundNames: (a: number) => [number, number];
     readonly viewer_startCapture: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number];
     readonly viewer_stopCapture: (a: number) => void;
     readonly viewer_takeCaptured: (a: number, b: any) => [number, number, number];
+    readonly viewer_throughWalls: (a: number) => number;
     readonly viewer_time: (a: number) => number;
     readonly viewer_toggle: (a: number) => void;
     readonly wasm_bindgen__convert__closures_____invoke__h0336e21b40292da5: (a: number, b: number, c: any, d: any) => void;
     readonly wasm_bindgen__convert__closures_____invoke__h874035d0ffbb1438: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen__convert__closures_____invoke__h874035d0ffbb1438_42: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen__convert__closures_____invoke__h874035d0ffbb1438_43: (a: number, b: number, c: any) => [number, number];
     readonly wasm_bindgen__convert__closures_____invoke__h874035d0ffbb1438_44: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen__convert__closures_____invoke__h874035d0ffbb1438_45: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen__convert__closures_____invoke__h874035d0ffbb1438_46: (a: number, b: number, c: any) => [number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_exn_store: (a: number) => void;

@@ -44,12 +44,30 @@ pub fn name_tag(draw: &mut Draw, anchor: Vec3, text: &str, color: u32, sneaking:
     };
     faint.extend(background);
     let first = faint.len();
+    write(faint, &draw.assets.glyphs, &segments, FAINT, |x, y| {
+        at(x - half, y)
+    });
+    if let Some(solid) = solid {
+        solid.extend(faint[first..].iter().map(|vertex| MeshVertex {
+            tint: vertex.tint | OPAQUE,
+            ..*vertex
+        }));
+    }
+}
 
-    let mut x = -half;
+/// Writes text from the origin of `at`, which places the font's pixels in the world.
+pub fn write(
+    out: &mut Vec<MeshVertex>,
+    glyphs: &Glyphs,
+    segments: &[Segment],
+    alpha: u32,
+    at: impl Fn(f32, f32) -> Vec3,
+) {
+    let mut x = 0.0;
     for segment in segments {
         let style = segment.style;
         for c in segment.text.chars() {
-            let Some(glyph) = draw.assets.glyphs.get(c, style.bold) else {
+            let Some(glyph) = glyphs.get(c, style.bold) else {
                 continue;
             };
             let width = f32::from(glyph.width) / TEXELS_PER_PIXEL as f32;
@@ -62,15 +80,9 @@ pub fn name_tag(draw: &mut Draw, anchor: Vec3, text: &str, color: u32, sneaking:
             let [u, v] = [glyph.x, glyph.y].map(f32::from);
             let [u1, v1] = [u + f32::from(glyph.width), v + GLYPH_HEIGHT as f32];
             let uv = [vec2(u, v), vec2(u1, v), vec2(u1, v1), vec2(u, v1)];
-            faint.extend(quad(corners, uv, SHEET, style.color << 8 | FAINT));
+            out.extend(quad(corners, uv, SHEET, style.color << 8 | alpha));
             x += f32::from(glyph.advance) / TEXELS_PER_PIXEL as f32;
         }
-    }
-    if let Some(solid) = solid {
-        solid.extend(faint[first..].iter().map(|vertex| MeshVertex {
-            tint: vertex.tint | OPAQUE,
-            ..*vertex
-        }));
     }
 }
 

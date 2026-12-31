@@ -8,6 +8,7 @@ mod draw;
 mod effects;
 mod info;
 mod items;
+mod local;
 mod mobs;
 mod model;
 mod objects;
@@ -76,6 +77,7 @@ struct Session {
     lighting: Lighting,
     daytime: Vec<(u32, u16)>,
     pending: HashSet<[i32; 3]>,
+    recorded: bool,
 }
 
 #[wasm_bindgen]
@@ -110,8 +112,9 @@ impl Viewer {
         Ok(())
     }
 
+    /// Opens a replay. Its picture is watermarked unless Urchin `recorded` it.
     #[wasm_bindgen(unchecked_return_type = "ReplayInfo")]
-    pub fn load(&mut self, bytes: &[u8]) -> Result<JsValue, JsError> {
+    pub fn load(&mut self, bytes: &[u8], recorded: bool) -> Result<JsValue, JsError> {
         let assets = self
             .assets
             .as_ref()
@@ -144,6 +147,7 @@ impl Viewer {
             lighting,
             daytime: replay.daytime,
             pending: HashSet::new(),
+            recorded,
         };
         session.refresh();
         self.session = Some(session);
@@ -256,6 +260,17 @@ impl Viewer {
     #[wasm_bindgen(setter, js_name = nameTags)]
     pub fn set_name_tags(&mut self, shown: bool) {
         self.names = shown;
+    }
+
+    #[wasm_bindgen(getter, js_name = throughWalls)]
+    pub fn through_walls(&self) -> bool {
+        self.scene.through_walls
+    }
+
+    /// Shows players behind blocks in their team's color.
+    #[wasm_bindgen(setter, js_name = throughWalls)]
+    pub fn set_through_walls(&mut self, shown: bool) {
+        self.scene.through_walls = shown;
     }
 
     #[wasm_bindgen(getter)]
@@ -691,6 +706,9 @@ impl Session {
             &mut draw,
             particles.iter().copied().chain(swirls).chain(trails),
         );
+        if !self.recorded {
+            local::mark(&mut draw);
+        }
     }
 
     fn hear(

@@ -43,6 +43,8 @@ pub struct Billboard {
 pub struct Scene {
     pub time: f32,
     pub focus: Option<(Vec3, f32)>,
+    pub through_walls: bool,
+    pub silhouettes: Vec<Cuboid>,
     pub cuboids: Vec<Cuboid>,
     pub glint_cuboids: Vec<Cuboid>,
     pub solid: Vec<MeshVertex>,
@@ -55,6 +57,7 @@ pub struct Scene {
 
 impl Scene {
     pub fn clear(&mut self) {
+        self.silhouettes.clear();
         self.cuboids.clear();
         self.glint_cuboids.clear();
         self.particles.clear();

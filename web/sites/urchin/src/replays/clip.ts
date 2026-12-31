@@ -1,6 +1,7 @@
 import { account } from "@shared/account";
 import type { Viewer } from "../viewer/pkg/replay_viewer.js";
 import { $, clock, h, safely } from "./dom";
+import { bridgeSize } from "./events";
 import type { Match } from "./match";
 import { toast } from "./overlays";
 
@@ -175,7 +176,7 @@ export const bindClip = (viewer: Viewer, onOpen: () => void) => {
           h("time", { textContent: clock(bridge.startMs) }),
           name,
           h("span", {
-            textContent: `${bridge.blocks} blocks, ${seconds.toFixed(1)} s`,
+            textContent: `${bridgeSize(bridge)}, ${seconds.toFixed(1)} s`,
           }),
         );
         button.dataset.start = String(start);
@@ -351,6 +352,7 @@ export const bindClip = (viewer: Viewer, onOpen: () => void) => {
           fps,
           speed: Number(option("speed")),
           sound: checked("sound"),
+          recorded: clipped.recorded,
           limit: limited ? DISCORD_LIMIT : undefined,
         },
         showProgress,

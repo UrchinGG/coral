@@ -44,6 +44,7 @@ interface Session {
 }
 
 const TICK_MS = 250;
+const GAME_TICK_MS = 50;
 const DOWNLOADED = 0.5;
 const DECODED = 0.6;
 const LEAD_MS = 3000;
@@ -63,6 +64,7 @@ const run = async (viewer: Viewer) => {
   const stage = $("#stage");
   const help = $<HTMLDialogElement>("#help");
   const copy = $("#copy-moment");
+  const walls = $("#walls");
   let session: Session | undefined;
   let source: SourceLink | undefined;
   let opening = 0;
@@ -72,6 +74,13 @@ const run = async (viewer: Viewer) => {
   const seek = (time: number) => viewer.seek(time);
   const seekBefore = (time: number) => seek(time - LEAD_MS);
   const seekBy = (ms: number) => seek(now() + ms);
+  const stepTick = (direction: 1 | -1) => {
+    if (!session) return;
+    if (viewer.playing) viewer.toggle();
+    seekBy(direction * GAME_TICK_MS);
+    const hundredths = Math.floor((now() % 1000) / 10);
+    toast(`${clock(now())}.${String(hundredths).padStart(2, "0")}`, 1200);
+  };
   const follow = (index: number) => viewer.follow(index);
   const setCamera = (camera: Camera) => viewer.setCamera(camera);
   const watched = () =>
@@ -197,7 +206,7 @@ const run = async (viewer: Viewer) => {
       loading.progress(DOWNLOADED);
       await afterPaint();
       const match = await readMatch(
-        viewer.load(bytes),
+        viewer.load(bytes, link !== undefined),
         await nickSkins,
         link,
         requested.suspect,
@@ -265,6 +274,10 @@ const run = async (viewer: Viewer) => {
   bindTooltips();
   if (viewer.adapter.software) showGpuNotice();
   $("#help-toggle").addEventListener("click", () => help.showModal());
+  walls.addEventListener("click", () => {
+    viewer.throughWalls = !viewer.throughWalls;
+    walls.ariaPressed = String(viewer.throughWalls);
+  });
 
   bindKeys(viewer, {
     Space: () => {
@@ -272,6 +285,9 @@ const run = async (viewer: Viewer) => {
     },
     ArrowLeft: (event) => seekBy(event.shiftKey ? -10000 : -1000),
     ArrowRight: (event) => seekBy(event.shiftKey ? 10000 : 1000),
+    KeyQ: () => stepTick(-1),
+    KeyE: () => stepTick(1),
+    KeyX: () => walls.click(),
     KeyC: cycleCamera,
     Minus: () => stepSpeed(-1),
     Equal: () => stepSpeed(1),

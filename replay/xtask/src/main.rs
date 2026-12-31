@@ -122,11 +122,12 @@ fn print_bridges(replay: &Replay) {
     println!("bridges        {}", bridges.len());
     for bridge in bridges {
         println!(
-            "  {} to {} {:<16} {} blocks",
+            "  {} to {} {:<16} {} blocks, {} sneaks",
             clock(bridge.start),
             clock(bridge.end),
             replay.players[bridge.player].username,
             bridge.blocks,
+            bridge.sneaks,
         );
     }
 }

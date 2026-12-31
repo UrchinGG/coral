@@ -42,6 +42,7 @@ export interface Bridge {
     startMs: number;
     endMs: number;
     blocks: number;
+    sneaks: number;
 }
 
 export interface ChatLine {
@@ -107,6 +108,7 @@ pub fn json(replay: &Replay, skins: &[String], bridges: &[Bridge]) -> String {
                 "startMs": bridge.start,
                 "endMs": bridge.end,
                 "blocks": bridge.blocks,
+                "sneaks": bridge.sneaks,
             })
         })
         .collect();

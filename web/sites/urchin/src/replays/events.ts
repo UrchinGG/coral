@@ -8,7 +8,9 @@ export type GameEvent =
   | { t: number; kind: "final"; victim: Player; actor?: Player }
   | { t: number; kind: "bed"; team: Team; actor?: Player }
   | { t: number; kind: "eliminated"; team: Team }
-  | { t: number; kind: "bridge"; actor: Player; blocks: number };
+  | ({ t: number; kind: "bridge"; actor: Player } & BridgeSize);
+
+type BridgeSize = Pick<Bridge, "blocks" | "sneaks">;
 
 export type EventKind = GameEvent["kind"];
 
@@ -71,12 +73,15 @@ export const readEvents = (
   };
 
   const events = chat.flatMap((line) => read(line) ?? []);
-  const built = bridges.map(({ player, startMs, blocks }): GameEvent => ({
-    t: startMs,
-    kind: "bridge",
-    actor: players[player],
-    blocks,
-  }));
+  const built = bridges.map(
+    ({ player, startMs, blocks, sneaks }): GameEvent => ({
+      t: startMs,
+      kind: "bridge",
+      actor: players[player],
+      blocks,
+      sneaks,
+    }),
+  );
   return [...events, ...eliminations(events, players), ...built].sort(
     (a, b) => a.t - b.t,
   );
@@ -116,6 +121,9 @@ export const involved = (event: GameEvent) =>
       ? event.actor
       : (event.actor ?? event.victim);
 
+export const bridgeSize = ({ blocks, sneaks }: BridgeSize) =>
+  `${blocks} blocks, ${sneaks} ${sneaks === 1 ? "sneak" : "sneaks"}`;
+
 export const feedText = (event: GameEvent) => {
   const player = ({ username, team }: Player) => colored(username, team.color);
   const team = ({ name, color }: Team) => colored(name, color);
@@ -133,6 +141,6 @@ export const feedText = (event: GameEvent) => {
     case "eliminated":
       return [team(event.team), " team was eliminated"];
     case "bridge":
-      return [player(event.actor), ` bridged ${event.blocks} blocks`];
+      return [player(event.actor), ` bridged ${bridgeSize(event)}`];
   }
 };

@@ -1,5 +1,6 @@
 use glam::{Mat4, Vec3};
 use replay_model::{Equipment, Item, Material};
+use replay_render::{Cuboid, Scene};
 use replay_sim::{INVISIBLE, PLAYER_HEIGHT, PLAYER_WIDTH, PlayerFrame, Pose, SNEAK_DROP};
 
 use crate::draw::Draw;
@@ -99,6 +100,7 @@ pub fn draw(draw: &mut Draw, frame: &PlayerFrame, person: &Person, named: bool) 
     let pose = &frame.pose;
     let hurt = frame.hurt.is_some() || frame.death.is_some();
     let invisible = frame.state.flags & INVISIBLE != 0;
+    let start = draw.scene.cuboids.len();
     if !invisible {
         let parts = if person.slim { &SLIM } else { &CLASSIC };
         let paint = Paint::skin(person.skin).flashed(if hurt { HURT } else { 0 });
@@ -107,6 +109,17 @@ pub fn draw(draw: &mut Draw, frame: &PlayerFrame, person: &Person, named: bool) 
         }
     }
     wear(draw, pose, &frame.equipment, hurt);
+    if draw.scene.through_walls {
+        let Scene {
+            cuboids,
+            silhouettes,
+            ..
+        } = &mut *draw.scene;
+        silhouettes.extend(cuboids[start..].iter().map(|cuboid| Cuboid {
+            tint: person.color << 8 | 0xFF,
+            ..*cuboid
+        }));
+    }
     if frame.state.flags & ON_FIRE != 0 {
         effects::fire(draw, frame.position, PLAYER_WIDTH, PLAYER_HEIGHT);
     }

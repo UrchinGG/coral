@@ -27,7 +27,7 @@ if [ "$replay" = true ]; then
     cargo fmt --all -- --check
     cargo clippy --workspace --exclude xtask --exclude replay-recorder --target wasm32-unknown-unknown
     cargo clippy -p xtask -p replay-recorder --all-targets
-    cargo test -p replay-recorder
+    cargo test -p replay-recorder -p replay-sim
   )
 fi
 
