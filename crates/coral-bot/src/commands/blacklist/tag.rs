@@ -8,7 +8,9 @@ use coral_redis::BlacklistEvent;
 use database::{BlacklistRepository, MemberRepository, TagOp, TagOpError};
 use serenity::all::*;
 
-use super::channel::{COLOR_ERROR, evidence_indicator, format_added_line, format_tag_block};
+use super::channel::{
+    COLOR_ERROR, evidence_indicator, format_added_line, format_tag_block, ign_line,
+};
 use super::tag_form::{self, Answers, TagEdit};
 use crate::framework::{AccessRank, AccessRankExt, Data};
 use crate::interact;
@@ -475,10 +477,11 @@ async fn run_view(ctx: &Context, command: &CommandInteraction, data: &Data) -> R
     };
 
     let repo = BlacklistRepository::new(data.db.pool());
-    let (lock_state, player_tags, face) = tokio::join!(
+    let (lock_state, player_tags, face, ign) = tokio::join!(
         repo.get_lock_state(&player_info.uuid),
         repo.get_active_tags(&player_info.uuid),
         face_attachment(data, &player_info.uuid),
+        ign_line(data, &player_info.uuid, &player_info.username),
     );
     let lock_state = lock_state?;
     let player_tags = player_tags?;
@@ -489,10 +492,7 @@ async fn run_view(ctx: &Context, command: &CommandInteraction, data: &Data) -> R
     if player_tags.is_empty() {
         let container = CreateContainer::new(vec![
             face_section(vec![
-                format!(
-                    "## {} No Tags\n`{}` is not tagged.",
-                    EMOTE_TAG, player_info.username
-                ),
+                format!("## {EMOTE_TAG} No Tags\n{ign}"),
                 format!("-# UUID: {dashed_uuid}"),
             ]),
             CreateContainerComponent::Separator(CreateSeparator::new(true)),
@@ -514,10 +514,7 @@ async fn run_view(ctx: &Context, command: &CommandInteraction, data: &Data) -> R
         .filter_map(|t| t.author);
     let resolved_names = resolve_names(&ctx.http, adders).await;
 
-    let header = format!(
-        "## {} Tagged User{}\nIGN - `{}`\n",
-        EMOTE_TAG, lock_indicator, player_info.username
-    );
+    let header = format!("## {EMOTE_TAG} Tagged User{lock_indicator}\n{ign}\n");
 
     let mut tag_texts = vec![];
     for tag in &player_tags {
