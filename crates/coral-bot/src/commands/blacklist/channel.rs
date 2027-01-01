@@ -10,6 +10,7 @@ use database::{
     standing::StandingChange,
 };
 use hypixel::BedwarsPlayerStats;
+use mctext::MCText;
 
 use super::appeal;
 use super::evidence_post::evidence_thread_url;
@@ -400,14 +401,23 @@ pub async fn format_reviewed_line(ctx: &Context, reviewed_by: Option<&[i64]>) ->
     Some(format!("> -# **\\- Reviewed by {}**", names.join(", ")))
 }
 
-pub fn format_ign(name: &str, player: Option<PlayerSnapshot>) -> String {
-    match player {
-        Some(p) => format!(
-            "IGN - `[{}\u{272B}]` **`{name}`** `({:.2} fkdr)`",
-            p.star, p.fkdr
-        ),
-        None => format!("IGN - `{name}`"),
+pub fn format_ign(name: &str, rank: Option<&str>, player: Option<PlayerSnapshot>) -> String {
+    let star = player.map(|p| format!("[{}\u{272B}]", p.star));
+    let prefix: Vec<&str> = star.as_deref().into_iter().chain(rank).collect();
+    if prefix.is_empty() {
+        return format!("IGN - `{name}`");
     }
+    let mut line = format!("IGN - `{}` **`{name}`**", prefix.join(" "));
+    if let Some(p) = player {
+        line.push_str(&format!(" `({:.2} fkdr)`", p.fkdr));
+    }
+    line
+}
+
+fn rank_label(player: &serde_json::Value) -> Option<String> {
+    let prefix = MCText::parse(&hypixel::extract_rank_prefix(player)?).plain_text();
+    let label = prefix.trim();
+    (!label.is_empty()).then(|| label.to_string())
 }
 
 pub fn player_snapshot(stats: &BedwarsPlayerStats) -> PlayerSnapshot {
@@ -417,15 +427,17 @@ pub fn player_snapshot(stats: &BedwarsPlayerStats) -> PlayerSnapshot {
     }
 }
 
-async fn ign_line(data: &Data, uuid: &str, name: &str) -> String {
-    format_ign(name, fetch_player_snapshot(data, uuid).await)
-}
-
-async fn fetch_player_snapshot(data: &Data, uuid: &str) -> Option<PlayerSnapshot> {
-    let response = data.api.get_player_stats(uuid).await.ok()?;
-    let stats =
-        hypixel::extract_bedwars_stats(&response.username, response.hypixel.as_ref()?, None)?;
-    Some(player_snapshot(&stats))
+pub async fn ign_line(data: &Data, uuid: &str, name: &str) -> String {
+    let profile = data.api.get_player_stats(uuid).await.ok();
+    let Some(player) = profile.and_then(|p| p.hypixel) else {
+        return format_ign(name, None, None);
+    };
+    let stats = hypixel::extract_bedwars_stats(name, &player, None);
+    format_ign(
+        name,
+        rank_label(&player).as_deref(),
+        stats.as_ref().map(player_snapshot),
+    )
 }
 
 fn tag_footer(dashed_uuid: &str, review_url: Option<&str>, evidence_url: Option<&str>) -> String {
@@ -1123,6 +1135,29 @@ mod tests {
         let names = HashMap::from([(AUTHOR, "aiden".to_string())]);
         let rendered = render_history_entry(event, &[], &names, reveal_hidden);
         rendered.lines().last().unwrap().to_string()
+    }
+
+    #[test]
+    fn ign_shows_whatever_is_known_about_the_player() {
+        let ign = |player: serde_json::Value, snapshot| {
+            format_ign("aiden", rank_label(&player).as_deref(), snapshot)
+        };
+        let snapshot = Some(PlayerSnapshot {
+            star: 52,
+            fkdr: 5.3,
+        });
+        let mvp = serde_json::json!({"newPackageRank": "MVP_PLUS", "rankPlusColor": "BLACK"});
+        let unranked = serde_json::json!({});
+        assert_eq!(
+            ign(mvp.clone(), snapshot),
+            "IGN - `[52\u{272B}] [MVP+]` **`aiden`** `(5.30 fkdr)`"
+        );
+        assert_eq!(ign(mvp, None), "IGN - `[MVP+]` **`aiden`**");
+        assert_eq!(
+            ign(unranked.clone(), snapshot),
+            "IGN - `[52\u{272B}]` **`aiden`** `(5.30 fkdr)`"
+        );
+        assert_eq!(ign(unranked, None), "IGN - `aiden`");
     }
 
     #[test]

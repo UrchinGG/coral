@@ -342,7 +342,7 @@ pub fn public_post(
         .unwrap_or_else(|| format!("attachment://{}", face_filename(&review.player_uuid)));
     let open = review.status == ReviewStatus::Open;
     let mut folded = false;
-    let ign = format_ign(&loaded.username, review.player);
+    let ign = format_ign(&loaded.username, None, review.player);
     let mut parts = vec![text(format!("## {EMOTE_TAG} Tag Review")), separator()];
     if open {
         parts.push(text(ign));
@@ -417,7 +417,7 @@ pub fn review_info(loaded: &Loaded, info: &ReviewInfo) -> Vec<CreateComponent<'s
         None,
         false,
     );
-    let ign = format_ign(&loaded.username, review.player);
+    let ign = format_ign(&loaded.username, None, review.player);
     let mut parts = vec![
         text(format!("## {EMOTE_TAG} Review Info\n{ign}\n{tag}")),
         separator(),
