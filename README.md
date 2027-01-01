@@ -39,7 +39,7 @@ Additional Section 7 notices:
    or logos of "Urchin", "Coral", or "Starfish".
 
 Excluded Materials:
-- Brand and visual identity assets are Copyright (c) 2026 Urchin,
+- Brand and visual identity assets are Copyright (c) 2027 Urchin,
   All Rights Reserved, and are not licensed under AGPL-3.0.
   Forks and derivative deployments must remove or replace these assets
   unless granted written permission.
